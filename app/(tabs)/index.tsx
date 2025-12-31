@@ -151,15 +151,24 @@ export default function DashboardScreen() {
         }
       >
         {/* Header */}
-        <View className="pt-4 pb-6">
-          <Text className="text-2xl font-bold text-foreground">Dashboard</Text>
-          <Text className="text-base text-muted mt-1">
-            {new Date().toLocaleDateString("en-US", {
-              weekday: "long",
-              month: "long",
-              day: "numeric",
-            })}
-          </Text>
+        <View className="pt-4 pb-6 flex-row justify-between items-start">
+          <View>
+            <Text className="text-2xl font-bold text-foreground">Dashboard</Text>
+            <Text className="text-base text-muted mt-1">
+              {new Date().toLocaleDateString("en-US", {
+                weekday: "long",
+                month: "long",
+                day: "numeric",
+              })}
+            </Text>
+          </View>
+          <Pressable
+            onPress={() => router.push("/notifications")}
+            style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+            className="w-10 h-10 rounded-full bg-surface items-center justify-center border border-border"
+          >
+            <IconSymbol name="bell.fill" size={20} color={colors.foreground} />
+          </Pressable>
         </View>
 
         {/* Stats Cards */}

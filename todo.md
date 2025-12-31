@@ -67,3 +67,16 @@
 - [x] Add business profile management
 - [x] Implement notification preferences
 - [x] Add service categories management
+
+
+## Push Notifications
+- [x] Read server documentation for push notification setup
+- [x] Create notification database table and schema
+- [x] Implement backend notification service
+- [x] Add notification API routes
+- [x] Create notification preferences screen
+- [x] Implement useNotifications hook
+- [x] Add job assignment notification triggers
+- [x] Add appointment reminder notification triggers
+- [x] Add payment confirmation notification triggers
+- [x] Create notifications list/history screen

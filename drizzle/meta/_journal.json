@@ -15,6 +15,13 @@
       "when": 1767197105441,
       "tag": "0001_hot_ben_urich",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "5",
+      "when": 1767198367649,
+      "tag": "0002_polite_rictor",
+      "breakpoints": true
     }
   ]
 }

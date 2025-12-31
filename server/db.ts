@@ -27,6 +27,15 @@ import {
   businessSettings,
   InsertBusinessSettings,
   BusinessSettings,
+  notifications,
+  InsertNotification,
+  Notification,
+  notificationPreferences,
+  InsertNotificationPreferences,
+  NotificationPreferences,
+  pushTokens,
+  InsertPushToken,
+  PushToken,
 } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 
@@ -519,4 +528,374 @@ export async function getDashboardStats() {
     completedJobs: completedResult[0]?.count || 0,
     totalRevenue: revenueResult[0]?.total || "0.00",
   };
+}
+
+
+// ============ NOTIFICATION FUNCTIONS ============
+export async function getNotifications(filters?: {
+  recipientType?: string;
+  recipientId?: number;
+  isRead?: boolean;
+  type?: string;
+}) {
+  const db = await getDb();
+  if (!db) return [];
+
+  const conditions = [];
+
+  if (filters?.recipientType) {
+    conditions.push(eq(notifications.recipientType, filters.recipientType as any));
+  }
+  if (filters?.recipientId) {
+    conditions.push(eq(notifications.recipientId, filters.recipientId));
+  }
+  if (filters?.isRead !== undefined) {
+    conditions.push(eq(notifications.isRead, filters.isRead));
+  }
+  if (filters?.type) {
+    conditions.push(eq(notifications.type, filters.type as any));
+  }
+
+  if (conditions.length > 0) {
+    return db
+      .select()
+      .from(notifications)
+      .where(and(...conditions))
+      .orderBy(desc(notifications.createdAt))
+      .limit(100);
+  }
+
+  return db.select().from(notifications).orderBy(desc(notifications.createdAt)).limit(100);
+}
+
+export async function getNotificationById(id: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db.select().from(notifications).where(eq(notifications.id, id)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function createNotification(data: InsertNotification) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const result = await db.insert(notifications).values(data);
+  return result[0].insertId;
+}
+
+export async function markNotificationRead(id: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db
+    .update(notifications)
+    .set({ isRead: true, readAt: new Date() })
+    .where(eq(notifications.id, id));
+}
+
+export async function markAllNotificationsRead(recipientType: string, recipientId: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db
+    .update(notifications)
+    .set({ isRead: true, readAt: new Date() })
+    .where(
+      and(
+        eq(notifications.recipientType, recipientType as any),
+        eq(notifications.recipientId, recipientId),
+        eq(notifications.isRead, false)
+      )
+    );
+}
+
+export async function getUnreadNotificationCount(recipientType: string, recipientId: number) {
+  const db = await getDb();
+  if (!db) return 0;
+
+  const result = await db
+    .select({ count: sql<number>`COUNT(*)` })
+    .from(notifications)
+    .where(
+      and(
+        eq(notifications.recipientType, recipientType as any),
+        eq(notifications.recipientId, recipientId),
+        eq(notifications.isRead, false)
+      )
+    );
+
+  return result[0]?.count || 0;
+}
+
+export async function deleteNotification(id: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.delete(notifications).where(eq(notifications.id, id));
+}
+
+// ============ NOTIFICATION PREFERENCES FUNCTIONS ============
+export async function getNotificationPreferences(recipientType: string, recipientId: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db
+    .select()
+    .from(notificationPreferences)
+    .where(
+      and(
+        eq(notificationPreferences.recipientType, recipientType as any),
+        eq(notificationPreferences.recipientId, recipientId)
+      )
+    )
+    .limit(1);
+
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function upsertNotificationPreferences(
+  recipientType: string,
+  recipientId: number,
+  data: Partial<InsertNotificationPreferences>
+) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const existing = await getNotificationPreferences(recipientType, recipientId);
+
+  if (existing) {
+    await db
+      .update(notificationPreferences)
+      .set(data)
+      .where(eq(notificationPreferences.id, existing.id));
+  } else {
+    await db.insert(notificationPreferences).values({
+      recipientType: recipientType as any,
+      recipientId,
+      ...data,
+    });
+  }
+}
+
+// ============ PUSH TOKEN FUNCTIONS ============
+export async function getPushTokens(recipientType: string, recipientId: number) {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db
+    .select()
+    .from(pushTokens)
+    .where(
+      and(
+        eq(pushTokens.recipientType, recipientType as any),
+        eq(pushTokens.recipientId, recipientId),
+        eq(pushTokens.isActive, true)
+      )
+    );
+}
+
+export async function registerPushToken(data: InsertPushToken) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  // Check if token already exists
+  const existing = await db
+    .select()
+    .from(pushTokens)
+    .where(eq(pushTokens.token, data.token))
+    .limit(1);
+
+  if (existing.length > 0) {
+    // Update existing token
+    await db
+      .update(pushTokens)
+      .set({
+        recipientType: data.recipientType,
+        recipientId: data.recipientId,
+        platform: data.platform,
+        isActive: true,
+        updatedAt: new Date(),
+      })
+      .where(eq(pushTokens.id, existing[0].id));
+    return existing[0].id;
+  }
+
+  const result = await db.insert(pushTokens).values(data);
+  return result[0].insertId;
+}
+
+export async function deactivatePushToken(token: string) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.update(pushTokens).set({ isActive: false }).where(eq(pushTokens.token, token));
+}
+
+// ============ NOTIFICATION SERVICE ============
+export async function sendNotification(params: {
+  recipientType: "technician" | "client" | "admin";
+  recipientId: number;
+  type: "job_assignment" | "appointment_reminder" | "payment_confirmation" | "status_update" | "general";
+  title: string;
+  message: string;
+  relatedEntityType?: string;
+  relatedEntityId?: number;
+}) {
+  // Check notification preferences
+  const prefs = await getNotificationPreferences(params.recipientType, params.recipientId);
+
+  // If preferences exist, check if this notification type is enabled
+  if (prefs) {
+    if (params.type === "job_assignment" && !prefs.jobAssignments) return null;
+    if (params.type === "appointment_reminder" && !prefs.appointmentReminders) return null;
+    if (params.type === "payment_confirmation" && !prefs.paymentConfirmations) return null;
+    if (params.type === "status_update" && !prefs.statusUpdates) return null;
+  }
+
+  // Create the notification record
+  const notificationId = await createNotification({
+    recipientType: params.recipientType,
+    recipientId: params.recipientId,
+    type: params.type,
+    title: params.title,
+    message: params.message,
+    relatedEntityType: params.relatedEntityType,
+    relatedEntityId: params.relatedEntityId,
+  });
+
+  // Get push tokens for the recipient
+  const tokens = await getPushTokens(params.recipientType, params.recipientId);
+
+  // In a production app, you would send push notifications here using Expo's push notification service
+  // For now, we just log the notification
+  if (tokens.length > 0) {
+    console.log(`[Notification] Would send push to ${tokens.length} device(s):`, {
+      title: params.title,
+      body: params.message,
+      data: {
+        type: params.type,
+        relatedEntityType: params.relatedEntityType,
+        relatedEntityId: params.relatedEntityId,
+      },
+    });
+  }
+
+  return notificationId;
+}
+
+// ============ NOTIFICATION TRIGGERS ============
+export async function notifyJobAssignment(serviceRequestId: number, technicianId: number) {
+  const request = await getServiceRequestById(serviceRequestId);
+  const technician = await getTechnicianById(technicianId);
+  const client = request?.clientId ? await getClientById(request.clientId) : null;
+
+  if (!request || !technician) return;
+
+  // Notify technician
+  await sendNotification({
+    recipientType: "technician",
+    recipientId: technicianId,
+    type: "job_assignment",
+    title: "New Job Assignment",
+    message: `You have been assigned to: ${request.title}${client ? ` for ${client.name}` : ""}`,
+    relatedEntityType: "serviceRequest",
+    relatedEntityId: serviceRequestId,
+  });
+}
+
+export async function notifyAppointmentReminder(serviceRequestId: number) {
+  const request = await getServiceRequestById(serviceRequestId);
+  if (!request) return;
+
+  const client = await getClientById(request.clientId);
+  const technician = request.technicianId ? await getTechnicianById(request.technicianId) : null;
+
+  // Notify client
+  if (client) {
+    await sendNotification({
+      recipientType: "client",
+      recipientId: request.clientId,
+      type: "appointment_reminder",
+      title: "Upcoming Appointment",
+      message: `Reminder: ${request.title} is scheduled for ${
+        request.scheduledDate ? new Date(request.scheduledDate).toLocaleDateString() : "soon"
+      }${request.scheduledStartTime ? ` at ${request.scheduledStartTime}` : ""}`,
+      relatedEntityType: "serviceRequest",
+      relatedEntityId: serviceRequestId,
+    });
+  }
+
+  // Notify technician
+  if (technician && request.technicianId) {
+    await sendNotification({
+      recipientType: "technician",
+      recipientId: request.technicianId,
+      type: "appointment_reminder",
+      title: "Upcoming Job",
+      message: `Reminder: ${request.title}${client ? ` for ${client.name}` : ""} is scheduled for ${
+        request.scheduledDate ? new Date(request.scheduledDate).toLocaleDateString() : "soon"
+      }${request.scheduledStartTime ? ` at ${request.scheduledStartTime}` : ""}`,
+      relatedEntityType: "serviceRequest",
+      relatedEntityId: serviceRequestId,
+    });
+  }
+}
+
+export async function notifyPaymentConfirmation(invoiceId: number, paymentId: number) {
+  const invoice = await getInvoiceById(invoiceId);
+  if (!invoice) return;
+
+  const client = await getClientById(invoice.clientId);
+
+  // Notify client
+  if (client) {
+    await sendNotification({
+      recipientType: "client",
+      recipientId: invoice.clientId,
+      type: "payment_confirmation",
+      title: "Payment Received",
+      message: `Thank you! Your payment of $${parseFloat(invoice.total).toFixed(2)} for invoice ${invoice.invoiceNumber} has been received.`,
+      relatedEntityType: "invoice",
+      relatedEntityId: invoiceId,
+    });
+  }
+
+  // Notify admin (business owner)
+  await sendNotification({
+    recipientType: "admin",
+    recipientId: 1, // Default admin ID
+    type: "payment_confirmation",
+    title: "Payment Received",
+    message: `Payment of $${parseFloat(invoice.total).toFixed(2)} received from ${client?.name || "Unknown"} for invoice ${invoice.invoiceNumber}`,
+    relatedEntityType: "invoice",
+    relatedEntityId: invoiceId,
+  });
+}
+
+export async function notifyStatusUpdate(serviceRequestId: number, newStatus: string) {
+  const request = await getServiceRequestById(serviceRequestId);
+  if (!request) return;
+
+  const client = await getClientById(request.clientId);
+
+  const statusMessages: Record<string, string> = {
+    scheduled: "Your service request has been scheduled",
+    in_progress: "Work has started on your service request",
+    completed: "Your service request has been completed",
+    cancelled: "Your service request has been cancelled",
+  };
+
+  // Notify client
+  if (client) {
+    await sendNotification({
+      recipientType: "client",
+      recipientId: request.clientId,
+      type: "status_update",
+      title: "Service Update",
+      message: `${statusMessages[newStatus] || `Status updated to ${newStatus}`}: ${request.title}`,
+      relatedEntityType: "serviceRequest",
+      relatedEntityId: serviceRequestId,
+    });
+  }
 }

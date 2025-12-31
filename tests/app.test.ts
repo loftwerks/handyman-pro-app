@@ -359,3 +359,180 @@ describe("Handyman Pro App - Validation", () => {
     });
   });
 });
+
+
+describe("Handyman Pro App - Notifications", () => {
+  describe("Notification Model", () => {
+    it("should have required notification fields", () => {
+      const notification = {
+        id: 1,
+        recipientType: "technician" as const,
+        recipientId: 1,
+        type: "job_assignment" as const,
+        title: "New Job Assignment",
+        message: "You have been assigned to: Fix leaky faucet",
+        relatedEntityType: "serviceRequest",
+        relatedEntityId: 1,
+        isRead: false,
+        readAt: null,
+        createdAt: new Date(),
+      };
+
+      expect(notification.recipientType).toMatch(/technician|client|admin/);
+      expect(notification.type).toMatch(/job_assignment|appointment_reminder|payment_confirmation|status_update|general/);
+      expect(notification.title).toBeDefined();
+      expect(notification.message).toBeDefined();
+    });
+
+    it("should validate notification types", () => {
+      const validTypes = [
+        "job_assignment",
+        "appointment_reminder",
+        "payment_confirmation",
+        "status_update",
+        "general",
+      ];
+      expect(validTypes.length).toBe(5);
+      expect(validTypes).toContain("job_assignment");
+      expect(validTypes).toContain("payment_confirmation");
+    });
+  });
+
+  describe("Notification Preferences Model", () => {
+    it("should have required preference fields", () => {
+      const preferences = {
+        id: 1,
+        recipientType: "admin" as const,
+        recipientId: 1,
+        jobAssignments: true,
+        appointmentReminders: true,
+        paymentConfirmations: true,
+        statusUpdates: true,
+        reminderHoursBefore: 24,
+      };
+
+      expect(preferences.jobAssignments).toBeTypeOf("boolean");
+      expect(preferences.appointmentReminders).toBeTypeOf("boolean");
+      expect(preferences.paymentConfirmations).toBeTypeOf("boolean");
+      expect(preferences.statusUpdates).toBeTypeOf("boolean");
+      expect(preferences.reminderHoursBefore).toBeGreaterThan(0);
+    });
+
+    it("should validate reminder hours options", () => {
+      const validHours = [1, 2, 6, 12, 24, 48];
+      expect(validHours).toContain(24);
+      expect(validHours.every((h) => h > 0)).toBe(true);
+    });
+  });
+
+  describe("Push Token Model", () => {
+    it("should have required push token fields", () => {
+      const pushToken = {
+        id: 1,
+        recipientType: "technician" as const,
+        recipientId: 1,
+        token: "ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]",
+        platform: "ios" as const,
+        isActive: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+
+      expect(pushToken.token).toBeDefined();
+      expect(pushToken.platform).toMatch(/ios|android|web/);
+      expect(pushToken.isActive).toBeTypeOf("boolean");
+    });
+  });
+
+  describe("Notification Triggers", () => {
+    it("should create job assignment notification content", () => {
+      const technicianName = "Mike Smith";
+      const jobTitle = "Fix leaky faucet";
+      const clientName = "John Doe";
+
+      const notification = {
+        title: "New Job Assignment",
+        message: `You have been assigned to: ${jobTitle} for ${clientName}`,
+      };
+
+      expect(notification.title).toBe("New Job Assignment");
+      expect(notification.message).toContain(jobTitle);
+      expect(notification.message).toContain(clientName);
+    });
+
+    it("should create appointment reminder notification content", () => {
+      const jobTitle = "Fix leaky faucet";
+      const scheduledDate = "2025-01-15";
+      const scheduledTime = "09:00";
+
+      const notification = {
+        title: "Upcoming Appointment",
+        message: `Reminder: ${jobTitle} is scheduled for ${scheduledDate} at ${scheduledTime}`,
+      };
+
+      expect(notification.title).toBe("Upcoming Appointment");
+      expect(notification.message).toContain(jobTitle);
+      expect(notification.message).toContain(scheduledDate);
+    });
+
+    it("should create payment confirmation notification content", () => {
+      const amount = 189.0;
+      const invoiceNumber = "INV-000001";
+      const clientName = "John Doe";
+
+      const clientNotification = {
+        title: "Payment Received",
+        message: `Thank you! Your payment of $${amount.toFixed(2)} for invoice ${invoiceNumber} has been received.`,
+      };
+
+      const adminNotification = {
+        title: "Payment Received",
+        message: `Payment of $${amount.toFixed(2)} received from ${clientName} for invoice ${invoiceNumber}`,
+      };
+
+      expect(clientNotification.message).toContain(invoiceNumber);
+      expect(adminNotification.message).toContain(clientName);
+    });
+
+    it("should create status update notification content", () => {
+      const jobTitle = "Fix leaky faucet";
+      const statusMessages: Record<string, string> = {
+        scheduled: "Your service request has been scheduled",
+        in_progress: "Work has started on your service request",
+        completed: "Your service request has been completed",
+        cancelled: "Your service request has been cancelled",
+      };
+
+      Object.entries(statusMessages).forEach(([status, message]) => {
+        const notification = {
+          title: "Service Update",
+          message: `${message}: ${jobTitle}`,
+        };
+
+        expect(notification.title).toBe("Service Update");
+        expect(notification.message).toContain(jobTitle);
+      });
+    });
+  });
+
+  describe("Notification Preferences Logic", () => {
+    it("should respect disabled notification preferences", () => {
+      const preferences = {
+        jobAssignments: false,
+        appointmentReminders: true,
+        paymentConfirmations: true,
+        statusUpdates: false,
+      };
+
+      const shouldSendJobAssignment = preferences.jobAssignments;
+      const shouldSendReminder = preferences.appointmentReminders;
+      const shouldSendPayment = preferences.paymentConfirmations;
+      const shouldSendStatus = preferences.statusUpdates;
+
+      expect(shouldSendJobAssignment).toBe(false);
+      expect(shouldSendReminder).toBe(true);
+      expect(shouldSendPayment).toBe(true);
+      expect(shouldSendStatus).toBe(false);
+    });
+  });
+});

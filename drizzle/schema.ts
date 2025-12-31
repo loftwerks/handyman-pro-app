@@ -198,3 +198,59 @@ export const businessSettings = mysqlTable("businessSettings", {
 
 export type BusinessSettings = typeof businessSettings.$inferSelect;
 export type InsertBusinessSettings = typeof businessSettings.$inferInsert;
+
+
+/**
+ * Notifications table - stores all notifications sent to users
+ */
+export const notifications = mysqlTable("notifications", {
+  id: int("id").autoincrement().primaryKey(),
+  recipientType: mysqlEnum("recipientType", ["technician", "client", "admin"]).notNull(),
+  recipientId: int("recipientId").notNull(),
+  type: mysqlEnum("type", ["job_assignment", "appointment_reminder", "payment_confirmation", "status_update", "general"]).notNull(),
+  title: varchar("title", { length: 255 }).notNull(),
+  message: text("message").notNull(),
+  relatedEntityType: varchar("relatedEntityType", { length: 50 }),
+  relatedEntityId: int("relatedEntityId"),
+  isRead: boolean("isRead").default(false).notNull(),
+  readAt: timestamp("readAt"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export type Notification = typeof notifications.$inferSelect;
+export type InsertNotification = typeof notifications.$inferInsert;
+
+/**
+ * Notification preferences table - stores user notification settings
+ */
+export const notificationPreferences = mysqlTable("notificationPreferences", {
+  id: int("id").autoincrement().primaryKey(),
+  recipientType: mysqlEnum("recipientType", ["technician", "client", "admin"]).notNull(),
+  recipientId: int("recipientId").notNull(),
+  jobAssignments: boolean("jobAssignments").default(true).notNull(),
+  appointmentReminders: boolean("appointmentReminders").default(true).notNull(),
+  paymentConfirmations: boolean("paymentConfirmations").default(true).notNull(),
+  statusUpdates: boolean("statusUpdates").default(true).notNull(),
+  reminderHoursBefore: int("reminderHoursBefore").default(24).notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type NotificationPreferences = typeof notificationPreferences.$inferSelect;
+export type InsertNotificationPreferences = typeof notificationPreferences.$inferInsert;
+
+/**
+ * Push tokens table - stores device push notification tokens
+ */
+export const pushTokens = mysqlTable("pushTokens", {
+  id: int("id").autoincrement().primaryKey(),
+  recipientType: mysqlEnum("recipientType", ["technician", "client", "admin"]).notNull(),
+  recipientId: int("recipientId").notNull(),
+  token: varchar("token", { length: 500 }).notNull(),
+  platform: mysqlEnum("platform", ["ios", "android", "web"]).notNull(),
+  isActive: boolean("isActive").default(true).notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type PushToken = typeof pushTokens.$inferSelect;
+export type InsertPushToken = typeof pushTokens.$inferInsert;

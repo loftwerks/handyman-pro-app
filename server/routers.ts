@@ -214,13 +214,30 @@ export const appRouter = router({
           completionNotes: z.string().optional().nullable(),
         })
       )
-      .mutation(({ input }) => {
+      .mutation(async ({ input }) => {
         const { id, scheduledDate, ...rest } = input;
+        
+        // Get the current request to check for changes
+        const currentRequest = await db.getServiceRequestById(id);
+        
         const data = {
           ...rest,
           ...(scheduledDate !== undefined && { scheduledDate: scheduledDate ? new Date(scheduledDate) : null }),
         };
-        return db.updateServiceRequest(id, data);
+        
+        const result = await db.updateServiceRequest(id, data);
+        
+        // Send notification for technician assignment
+        if (input.technicianId && currentRequest && input.technicianId !== currentRequest.technicianId) {
+          await db.notifyJobAssignment(id, input.technicianId);
+        }
+        
+        // Send notification for status change
+        if (input.status && currentRequest && input.status !== currentRequest.status) {
+          await db.notifyStatusUpdate(id, input.status);
+        }
+        
+        return result;
       }),
 
     delete: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteServiceRequest(input.id)),
@@ -339,6 +356,9 @@ export const appRouter = router({
           paidAt: new Date(),
         });
 
+        // Send payment confirmation notification
+        await db.notifyPaymentConfirmation(input.invoiceId, paymentId);
+
         return paymentId;
       }),
 
@@ -446,6 +466,106 @@ export const appRouter = router({
         })
       )
       .mutation(({ input }) => db.upsertBusinessSettings(input)),
+  }),
+
+  // Notifications
+  notifications: router({
+    list: publicProcedure
+      .input(
+        z
+          .object({
+            recipientType: z.enum(["technician", "client", "admin"]).optional(),
+            recipientId: z.number().optional(),
+            isRead: z.boolean().optional(),
+            type: z.enum(["job_assignment", "appointment_reminder", "payment_confirmation", "status_update", "general"]).optional(),
+          })
+          .optional()
+      )
+      .query(({ input }) => db.getNotifications(input)),
+
+    get: publicProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getNotificationById(input.id)),
+
+    unreadCount: publicProcedure
+      .input(
+        z.object({
+          recipientType: z.enum(["technician", "client", "admin"]),
+          recipientId: z.number(),
+        })
+      )
+      .query(({ input }) => db.getUnreadNotificationCount(input.recipientType, input.recipientId)),
+
+    markRead: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.markNotificationRead(input.id)),
+
+    markAllRead: publicProcedure
+      .input(
+        z.object({
+          recipientType: z.enum(["technician", "client", "admin"]),
+          recipientId: z.number(),
+        })
+      )
+      .mutation(({ input }) => db.markAllNotificationsRead(input.recipientType, input.recipientId)),
+
+    delete: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteNotification(input.id)),
+
+    // Send a test notification
+    send: publicProcedure
+      .input(
+        z.object({
+          recipientType: z.enum(["technician", "client", "admin"]),
+          recipientId: z.number(),
+          type: z.enum(["job_assignment", "appointment_reminder", "payment_confirmation", "status_update", "general"]),
+          title: z.string().min(1).max(255),
+          message: z.string().min(1),
+          relatedEntityType: z.string().optional(),
+          relatedEntityId: z.number().optional(),
+        })
+      )
+      .mutation(({ input }) => db.sendNotification(input)),
+  }),
+
+  // Notification Preferences
+  notificationPreferences: router({
+    get: publicProcedure
+      .input(
+        z.object({
+          recipientType: z.enum(["technician", "client", "admin"]),
+          recipientId: z.number(),
+        })
+      )
+      .query(({ input }) => db.getNotificationPreferences(input.recipientType, input.recipientId)),
+
+    update: publicProcedure
+      .input(
+        z.object({
+          recipientType: z.enum(["technician", "client", "admin"]),
+          recipientId: z.number(),
+          jobAssignments: z.boolean().optional(),
+          appointmentReminders: z.boolean().optional(),
+          paymentConfirmations: z.boolean().optional(),
+          statusUpdates: z.boolean().optional(),
+          reminderHoursBefore: z.number().optional(),
+        })
+      )
+      .mutation(({ input }) => {
+        const { recipientType, recipientId, ...data } = input;
+        return db.upsertNotificationPreferences(recipientType, recipientId, data);
+      }),
+  }),
+
+  // Push Tokens
+  pushTokens: router({
+    register: publicProcedure
+      .input(
+        z.object({
+          recipientType: z.enum(["technician", "client", "admin"]),
+          recipientId: z.number(),
+          token: z.string().min(1),
+          platform: z.enum(["ios", "android", "web"]),
+        })
+      )
+      .mutation(({ input }) => db.registerPushToken(input)),
+
+    deactivate: publicProcedure.input(z.object({ token: z.string() })).mutation(({ input }) => db.deactivatePushToken(input.token)),
   }),
 });
 

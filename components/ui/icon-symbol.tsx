@@ -1,17 +1,16 @@
 // Fallback for using MaterialIcons on Android and web.
 
 import MaterialIcons from "@expo/vector-icons/MaterialIcons";
-import { SymbolWeight, SymbolViewProps } from "expo-symbols";
+import { SymbolWeight } from "expo-symbols";
 import { ComponentProps } from "react";
 import { OpaqueColorValue, type StyleProp, type TextStyle } from "react-native";
 
-type IconMapping = Record<SymbolViewProps["name"], ComponentProps<typeof MaterialIcons>["name"]>;
-type IconSymbolName = keyof typeof MAPPING;
+type MaterialIconName = ComponentProps<typeof MaterialIcons>["name"];
 
 /**
  * Add your SF Symbols to Material Icons mappings here.
  */
-const MAPPING = {
+const MAPPING: Record<string, MaterialIconName> = {
   // Navigation
   "house.fill": "home",
   "person.2.fill": "people",
@@ -59,6 +58,15 @@ const MAPPING = {
   "bell.fill": "notifications",
   "gear": "settings",
   
+  // Notification types
+  "assignment": "assignment",
+  "event": "event",
+  "payment": "payment",
+  "info": "info",
+  "notifications": "notifications",
+  "settings": "settings",
+  "send": "send",
+  
   // Status
   "exclamationmark.triangle.fill": "warning",
   "info.circle.fill": "info",
@@ -74,7 +82,9 @@ const MAPPING = {
   
   // Legacy mappings
   "chevron.left.forwardslash.chevron.right": "code",
-} as IconMapping;
+};
+
+type IconSymbolName = keyof typeof MAPPING;
 
 /**
  * An icon component that uses native SF Symbols on iOS, and Material Icons on Android and web.
@@ -91,5 +101,6 @@ export function IconSymbol({
   style?: StyleProp<TextStyle>;
   weight?: SymbolWeight;
 }) {
-  return <MaterialIcons color={color} size={size} name={MAPPING[name]} style={style} />;
+  const iconName = MAPPING[name] || "help";
+  return <MaterialIcons color={color} size={size} name={iconName} style={style} />;
 }
