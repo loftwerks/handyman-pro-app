@@ -1,0 +1,133 @@
+import { ScrollView, Text, View, Pressable } from "react-native";
+import { useRouter } from "expo-router";
+
+import { ScreenContainer } from "@/components/screen-container";
+import { IconSymbol } from "@/components/ui/icon-symbol";
+import { useColors } from "@/hooks/use-colors";
+
+interface MenuItemProps {
+  title: string;
+  subtitle?: string;
+  icon: "person.fill" | "location.fill" | "creditcard.fill" | "person.2.fill" | "gear" | "wrench.fill";
+  onPress: () => void;
+  showBadge?: boolean;
+}
+
+function MenuItem({ title, subtitle, icon, onPress, showBadge }: MenuItemProps) {
+  const colors = useColors();
+
+  return (
+    <Pressable
+      onPress={onPress}
+      style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+      className="flex-row items-center bg-surface rounded-xl p-4 border border-border mb-3"
+    >
+      <View className="w-12 h-12 rounded-full bg-primary/10 items-center justify-center mr-4">
+        <IconSymbol name={icon} size={24} color={colors.primary} />
+      </View>
+      <View className="flex-1">
+        <Text className="text-base font-semibold text-foreground">{title}</Text>
+        {subtitle && <Text className="text-sm text-muted mt-1">{subtitle}</Text>}
+      </View>
+      <View className="flex-row items-center">
+        {showBadge && (
+          <View className="w-2 h-2 rounded-full bg-error mr-2" />
+        )}
+        <IconSymbol name="chevron.right" size={20} color={colors.muted} />
+      </View>
+    </Pressable>
+  );
+}
+
+interface MenuSectionProps {
+  title: string;
+  children: React.ReactNode;
+}
+
+function MenuSection({ title, children }: MenuSectionProps) {
+  return (
+    <View className="mb-6">
+      <Text className="text-sm font-semibold text-muted uppercase tracking-wide mb-3 px-1">
+        {title}
+      </Text>
+      {children}
+    </View>
+  );
+}
+
+export default function MoreScreen() {
+  const router = useRouter();
+  const colors = useColors();
+
+  return (
+    <ScreenContainer className="px-4">
+      <ScrollView showsVerticalScrollIndicator={false}>
+        {/* Header */}
+        <View className="pt-4 pb-6">
+          <Text className="text-2xl font-bold text-foreground">More</Text>
+          <Text className="text-base text-muted mt-1">Manage your business</Text>
+        </View>
+
+        {/* Team Management */}
+        <MenuSection title="Team">
+          <MenuItem
+            title="Technicians"
+            subtitle="Manage your team members"
+            icon="person.fill"
+            onPress={() => router.push("/technicians" as any)}
+          />
+          <MenuItem
+            title="GPS Tracking"
+            subtitle="Track technician locations"
+            icon="location.fill"
+            onPress={() => router.push("/technicians/map" as any)}
+          />
+        </MenuSection>
+
+        {/* Financial */}
+        <MenuSection title="Financial">
+          <MenuItem
+            title="Invoices"
+            subtitle="Create and manage invoices"
+            icon="creditcard.fill"
+            onPress={() => router.push("/invoices" as any)}
+          />
+          <MenuItem
+            title="Payments"
+            subtitle="View payment history"
+            icon="creditcard.fill"
+            onPress={() => router.push("/payments" as any)}
+          />
+        </MenuSection>
+
+        {/* Customer Portal */}
+        <MenuSection title="Customer">
+          <MenuItem
+            title="Customer Portal"
+            subtitle="Customer self-service"
+            icon="person.2.fill"
+            onPress={() => router.push("/portal" as any)}
+          />
+        </MenuSection>
+
+        {/* Settings */}
+        <MenuSection title="Settings">
+          <MenuItem
+            title="Business Settings"
+            subtitle="Company info, tax rates, hours"
+            icon="gear"
+            onPress={() => router.push("/settings" as any)}
+          />
+          <MenuItem
+            title="Service Categories"
+            subtitle="Manage service types"
+            icon="wrench.fill"
+            onPress={() => router.push("/settings/categories" as any)}
+          />
+        </MenuSection>
+
+        <View className="h-24" />
+      </ScrollView>
+    </ScreenContainer>
+  );
+}

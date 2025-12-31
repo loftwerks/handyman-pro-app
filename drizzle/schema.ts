@@ -1,22 +1,15 @@
-import { int, mysqlEnum, mysqlTable, text, timestamp, varchar } from "drizzle-orm/mysql-core";
+import { int, mysqlEnum, mysqlTable, text, timestamp, varchar, decimal, boolean, json } from "drizzle-orm/mysql-core";
 
 /**
  * Core user table backing auth flow.
- * Extend this file with additional tables as your product grows.
- * Columns use camelCase to match both database fields and generated types.
  */
 export const users = mysqlTable("users", {
-  /**
-   * Surrogate primary key. Auto-incremented numeric value managed by the database.
-   * Use this for relations between tables.
-   */
   id: int("id").autoincrement().primaryKey(),
-  /** Manus OAuth identifier (openId) returned from the OAuth callback. Unique per user. */
   openId: varchar("openId", { length: 64 }).notNull().unique(),
   name: text("name"),
   email: varchar("email", { length: 320 }),
   loginMethod: varchar("loginMethod", { length: 64 }),
-  role: mysqlEnum("role", ["user", "admin"]).default("user").notNull(),
+  role: mysqlEnum("role", ["user", "admin", "technician", "customer"]).default("user").notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
   lastSignedIn: timestamp("lastSignedIn").defaultNow().notNull(),
@@ -25,4 +18,183 @@ export const users = mysqlTable("users", {
 export type User = typeof users.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;
 
-// TODO: Add your tables here
+/**
+ * Clients table - stores customer/client information
+ */
+export const clients = mysqlTable("clients", {
+  id: int("id").autoincrement().primaryKey(),
+  name: varchar("name", { length: 255 }).notNull(),
+  email: varchar("email", { length: 320 }),
+  phone: varchar("phone", { length: 20 }),
+  address: text("address"),
+  city: varchar("city", { length: 100 }),
+  state: varchar("state", { length: 50 }),
+  zipCode: varchar("zipCode", { length: 20 }),
+  notes: text("notes"),
+  totalJobs: int("totalJobs").default(0).notNull(),
+  totalSpent: decimal("totalSpent", { precision: 10, scale: 2 }).default("0.00").notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type Client = typeof clients.$inferSelect;
+export type InsertClient = typeof clients.$inferInsert;
+
+/**
+ * Technicians table - stores technician/worker information
+ */
+export const technicians = mysqlTable("technicians", {
+  id: int("id").autoincrement().primaryKey(),
+  userId: int("userId"),
+  name: varchar("name", { length: 255 }).notNull(),
+  email: varchar("email", { length: 320 }),
+  phone: varchar("phone", { length: 20 }),
+  avatar: text("avatar"),
+  skills: json("skills").$type<string[]>(),
+  certifications: json("certifications").$type<string[]>(),
+  status: mysqlEnum("status", ["available", "on_job", "off_duty", "break"]).default("available").notNull(),
+  currentLatitude: decimal("currentLatitude", { precision: 10, scale: 8 }),
+  currentLongitude: decimal("currentLongitude", { precision: 11, scale: 8 }),
+  lastLocationUpdate: timestamp("lastLocationUpdate"),
+  currentJobId: int("currentJobId"),
+  hourlyRate: decimal("hourlyRate", { precision: 8, scale: 2 }),
+  completedJobs: int("completedJobs").default(0).notNull(),
+  rating: decimal("rating", { precision: 3, scale: 2 }),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type Technician = typeof technicians.$inferSelect;
+export type InsertTechnician = typeof technicians.$inferInsert;
+
+/**
+ * Service categories table
+ */
+export const serviceCategories = mysqlTable("serviceCategories", {
+  id: int("id").autoincrement().primaryKey(),
+  name: varchar("name", { length: 100 }).notNull(),
+  description: text("description"),
+  icon: varchar("icon", { length: 50 }),
+  color: varchar("color", { length: 20 }),
+  isActive: boolean("isActive").default(true).notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export type ServiceCategory = typeof serviceCategories.$inferSelect;
+export type InsertServiceCategory = typeof serviceCategories.$inferInsert;
+
+/**
+ * Service requests table - main job/work order tracking
+ */
+export const serviceRequests = mysqlTable("serviceRequests", {
+  id: int("id").autoincrement().primaryKey(),
+  clientId: int("clientId").notNull(),
+  categoryId: int("categoryId"),
+  title: varchar("title", { length: 255 }).notNull(),
+  description: text("description"),
+  status: mysqlEnum("status", ["new", "scheduled", "in_progress", "completed", "cancelled"]).default("new").notNull(),
+  priority: mysqlEnum("priority", ["low", "medium", "high", "urgent"]).default("medium").notNull(),
+  technicianId: int("technicianId"),
+  scheduledDate: timestamp("scheduledDate"),
+  scheduledStartTime: varchar("scheduledStartTime", { length: 10 }),
+  scheduledEndTime: varchar("scheduledEndTime", { length: 10 }),
+  actualStartTime: timestamp("actualStartTime"),
+  actualEndTime: timestamp("actualEndTime"),
+  estimatedCost: decimal("estimatedCost", { precision: 10, scale: 2 }),
+  actualCost: decimal("actualCost", { precision: 10, scale: 2 }),
+  address: text("address"),
+  latitude: decimal("latitude", { precision: 10, scale: 8 }),
+  longitude: decimal("longitude", { precision: 11, scale: 8 }),
+  photos: json("photos").$type<string[]>(),
+  notes: text("notes"),
+  customerNotes: text("customerNotes"),
+  completionNotes: text("completionNotes"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type ServiceRequest = typeof serviceRequests.$inferSelect;
+export type InsertServiceRequest = typeof serviceRequests.$inferInsert;
+
+/**
+ * Invoices table
+ */
+export const invoices = mysqlTable("invoices", {
+  id: int("id").autoincrement().primaryKey(),
+  invoiceNumber: varchar("invoiceNumber", { length: 50 }).notNull().unique(),
+  clientId: int("clientId").notNull(),
+  serviceRequestId: int("serviceRequestId"),
+  items: json("items").$type<{ description: string; quantity: number; unitPrice: number; total: number }[]>(),
+  subtotal: decimal("subtotal", { precision: 10, scale: 2 }).notNull(),
+  taxRate: decimal("taxRate", { precision: 5, scale: 2 }).default("0.00").notNull(),
+  taxAmount: decimal("taxAmount", { precision: 10, scale: 2 }).default("0.00").notNull(),
+  total: decimal("total", { precision: 10, scale: 2 }).notNull(),
+  status: mysqlEnum("status", ["draft", "sent", "paid", "overdue", "cancelled"]).default("draft").notNull(),
+  dueDate: timestamp("dueDate"),
+  paidAt: timestamp("paidAt"),
+  notes: text("notes"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type Invoice = typeof invoices.$inferSelect;
+export type InsertInvoice = typeof invoices.$inferInsert;
+
+/**
+ * Payments table
+ */
+export const payments = mysqlTable("payments", {
+  id: int("id").autoincrement().primaryKey(),
+  invoiceId: int("invoiceId").notNull(),
+  clientId: int("clientId").notNull(),
+  amount: decimal("amount", { precision: 10, scale: 2 }).notNull(),
+  method: mysqlEnum("method", ["cash", "credit_card", "debit_card", "check", "bank_transfer", "digital_wallet"]).notNull(),
+  transactionId: varchar("transactionId", { length: 100 }),
+  status: mysqlEnum("status", ["pending", "completed", "failed", "refunded"]).default("pending").notNull(),
+  notes: text("notes"),
+  processedAt: timestamp("processedAt"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export type Payment = typeof payments.$inferSelect;
+export type InsertPayment = typeof payments.$inferInsert;
+
+/**
+ * Schedule/Jobs table - for calendar scheduling
+ */
+export const scheduleSlots = mysqlTable("scheduleSlots", {
+  id: int("id").autoincrement().primaryKey(),
+  technicianId: int("technicianId").notNull(),
+  serviceRequestId: int("serviceRequestId"),
+  date: timestamp("date").notNull(),
+  startTime: varchar("startTime", { length: 10 }).notNull(),
+  endTime: varchar("endTime", { length: 10 }).notNull(),
+  type: mysqlEnum("type", ["job", "break", "time_off", "meeting"]).default("job").notNull(),
+  notes: text("notes"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type ScheduleSlot = typeof scheduleSlots.$inferSelect;
+export type InsertScheduleSlot = typeof scheduleSlots.$inferInsert;
+
+/**
+ * Business settings table
+ */
+export const businessSettings = mysqlTable("businessSettings", {
+  id: int("id").autoincrement().primaryKey(),
+  businessName: varchar("businessName", { length: 255 }),
+  phone: varchar("phone", { length: 20 }),
+  email: varchar("email", { length: 320 }),
+  address: text("address"),
+  logo: text("logo"),
+  taxRate: decimal("taxRate", { precision: 5, scale: 2 }).default("0.00").notNull(),
+  currency: varchar("currency", { length: 10 }).default("USD").notNull(),
+  timezone: varchar("timezone", { length: 50 }).default("America/New_York").notNull(),
+  workingHoursStart: varchar("workingHoursStart", { length: 10 }).default("08:00").notNull(),
+  workingHoursEnd: varchar("workingHoursEnd", { length: 10 }).default("18:00").notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type BusinessSettings = typeof businessSettings.$inferSelect;
+export type InsertBusinessSettings = typeof businessSettings.$inferInsert;

@@ -1,28 +1,452 @@
+import { z } from "zod";
 import { COOKIE_NAME } from "../shared/const.js";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
-import { publicProcedure, router } from "./_core/trpc";
+import { publicProcedure, protectedProcedure, router } from "./_core/trpc";
+import * as db from "./db";
 
 export const appRouter = router({
-  // if you need to use socket.io, read and register route in server/_core/index.ts, all api should start with '/api/' so that the gateway can route correctly
   system: systemRouter,
   auth: router({
     me: publicProcedure.query((opts) => opts.ctx.user),
     logout: publicProcedure.mutation(({ ctx }) => {
       const cookieOptions = getSessionCookieOptions(ctx.req);
       ctx.res.clearCookie(COOKIE_NAME, { ...cookieOptions, maxAge: -1 });
-      return {
-        success: true,
-      } as const;
+      return { success: true } as const;
     }),
   }),
 
-  // TODO: add feature routers here, e.g.
-  // todo: router({
-  //   list: protectedProcedure.query(({ ctx }) =>
-  //     db.getUserTodos(ctx.user.id)
-  //   ),
-  // }),
+  // Dashboard
+  dashboard: router({
+    stats: publicProcedure.query(() => db.getDashboardStats()),
+    todayJobs: publicProcedure.query(() => db.getServiceRequestsByDate(new Date())),
+  }),
+
+  // Clients
+  clients: router({
+    list: publicProcedure
+      .input(z.object({ search: z.string().optional() }).optional())
+      .query(({ input }) => db.getClients(input?.search)),
+
+    get: publicProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getClientById(input.id)),
+
+    create: publicProcedure
+      .input(
+        z.object({
+          name: z.string().min(1).max(255),
+          email: z.string().email().optional().nullable(),
+          phone: z.string().optional().nullable(),
+          address: z.string().optional().nullable(),
+          city: z.string().optional().nullable(),
+          state: z.string().optional().nullable(),
+          zipCode: z.string().optional().nullable(),
+          notes: z.string().optional().nullable(),
+        })
+      )
+      .mutation(({ input }) => db.createClient(input)),
+
+    update: publicProcedure
+      .input(
+        z.object({
+          id: z.number(),
+          name: z.string().min(1).max(255).optional(),
+          email: z.string().email().optional().nullable(),
+          phone: z.string().optional().nullable(),
+          address: z.string().optional().nullable(),
+          city: z.string().optional().nullable(),
+          state: z.string().optional().nullable(),
+          zipCode: z.string().optional().nullable(),
+          notes: z.string().optional().nullable(),
+        })
+      )
+      .mutation(({ input }) => {
+        const { id, ...data } = input;
+        return db.updateClient(id, data);
+      }),
+
+    delete: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteClient(input.id)),
+  }),
+
+  // Technicians
+  technicians: router({
+    list: publicProcedure.query(() => db.getTechnicians()),
+
+    get: publicProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getTechnicianById(input.id)),
+
+    create: publicProcedure
+      .input(
+        z.object({
+          name: z.string().min(1).max(255),
+          email: z.string().email().optional().nullable(),
+          phone: z.string().optional().nullable(),
+          avatar: z.string().optional().nullable(),
+          skills: z.array(z.string()).optional().nullable(),
+          certifications: z.array(z.string()).optional().nullable(),
+          hourlyRate: z.string().optional().nullable(),
+        })
+      )
+      .mutation(({ input }) => db.createTechnician(input)),
+
+    update: publicProcedure
+      .input(
+        z.object({
+          id: z.number(),
+          name: z.string().min(1).max(255).optional(),
+          email: z.string().email().optional().nullable(),
+          phone: z.string().optional().nullable(),
+          avatar: z.string().optional().nullable(),
+          skills: z.array(z.string()).optional().nullable(),
+          certifications: z.array(z.string()).optional().nullable(),
+          status: z.enum(["available", "on_job", "off_duty", "break"]).optional(),
+          hourlyRate: z.string().optional().nullable(),
+        })
+      )
+      .mutation(({ input }) => {
+        const { id, ...data } = input;
+        return db.updateTechnician(id, data);
+      }),
+
+    updateLocation: publicProcedure
+      .input(
+        z.object({
+          id: z.number(),
+          latitude: z.string(),
+          longitude: z.string(),
+        })
+      )
+      .mutation(({ input }) => db.updateTechnicianLocation(input.id, input.latitude, input.longitude)),
+
+    delete: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteTechnician(input.id)),
+  }),
+
+  // Service Categories
+  categories: router({
+    list: publicProcedure.query(() => db.getServiceCategories()),
+
+    create: publicProcedure
+      .input(
+        z.object({
+          name: z.string().min(1).max(100),
+          description: z.string().optional().nullable(),
+          icon: z.string().optional().nullable(),
+          color: z.string().optional().nullable(),
+        })
+      )
+      .mutation(({ input }) => db.createServiceCategory(input)),
+
+    update: publicProcedure
+      .input(
+        z.object({
+          id: z.number(),
+          name: z.string().min(1).max(100).optional(),
+          description: z.string().optional().nullable(),
+          icon: z.string().optional().nullable(),
+          color: z.string().optional().nullable(),
+          isActive: z.boolean().optional(),
+        })
+      )
+      .mutation(({ input }) => {
+        const { id, ...data } = input;
+        return db.updateServiceCategory(id, data);
+      }),
+  }),
+
+  // Service Requests
+  requests: router({
+    list: publicProcedure
+      .input(
+        z
+          .object({
+            status: z.string().optional(),
+            clientId: z.number().optional(),
+            technicianId: z.number().optional(),
+          })
+          .optional()
+      )
+      .query(({ input }) => db.getServiceRequests(input)),
+
+    get: publicProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getServiceRequestById(input.id)),
+
+    byDate: publicProcedure.input(z.object({ date: z.string() })).query(({ input }) => db.getServiceRequestsByDate(new Date(input.date))),
+
+    create: publicProcedure
+      .input(
+        z.object({
+          clientId: z.number(),
+          categoryId: z.number().optional().nullable(),
+          title: z.string().min(1).max(255),
+          description: z.string().optional().nullable(),
+          priority: z.enum(["low", "medium", "high", "urgent"]).optional(),
+          technicianId: z.number().optional().nullable(),
+          scheduledDate: z.string().optional().nullable(),
+          scheduledStartTime: z.string().optional().nullable(),
+          scheduledEndTime: z.string().optional().nullable(),
+          estimatedCost: z.string().optional().nullable(),
+          address: z.string().optional().nullable(),
+          notes: z.string().optional().nullable(),
+        })
+      )
+      .mutation(({ input }) => {
+        const data = {
+          ...input,
+          scheduledDate: input.scheduledDate ? new Date(input.scheduledDate) : null,
+        };
+        return db.createServiceRequest(data);
+      }),
+
+    update: publicProcedure
+      .input(
+        z.object({
+          id: z.number(),
+          categoryId: z.number().optional().nullable(),
+          title: z.string().min(1).max(255).optional(),
+          description: z.string().optional().nullable(),
+          status: z.enum(["new", "scheduled", "in_progress", "completed", "cancelled"]).optional(),
+          priority: z.enum(["low", "medium", "high", "urgent"]).optional(),
+          technicianId: z.number().optional().nullable(),
+          scheduledDate: z.string().optional().nullable(),
+          scheduledStartTime: z.string().optional().nullable(),
+          scheduledEndTime: z.string().optional().nullable(),
+          estimatedCost: z.string().optional().nullable(),
+          actualCost: z.string().optional().nullable(),
+          address: z.string().optional().nullable(),
+          notes: z.string().optional().nullable(),
+          completionNotes: z.string().optional().nullable(),
+        })
+      )
+      .mutation(({ input }) => {
+        const { id, scheduledDate, ...rest } = input;
+        const data = {
+          ...rest,
+          ...(scheduledDate !== undefined && { scheduledDate: scheduledDate ? new Date(scheduledDate) : null }),
+        };
+        return db.updateServiceRequest(id, data);
+      }),
+
+    delete: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteServiceRequest(input.id)),
+  }),
+
+  // Invoices
+  invoices: router({
+    list: publicProcedure
+      .input(
+        z
+          .object({
+            status: z.string().optional(),
+            clientId: z.number().optional(),
+          })
+          .optional()
+      )
+      .query(({ input }) => db.getInvoices(input)),
+
+    get: publicProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getInvoiceById(input.id)),
+
+    create: publicProcedure
+      .input(
+        z.object({
+          clientId: z.number(),
+          serviceRequestId: z.number().optional().nullable(),
+          items: z
+            .array(
+              z.object({
+                description: z.string(),
+                quantity: z.number(),
+                unitPrice: z.number(),
+                total: z.number(),
+              })
+            )
+            .optional()
+            .nullable(),
+          subtotal: z.string(),
+          taxRate: z.string().optional(),
+          taxAmount: z.string().optional(),
+          total: z.string(),
+          dueDate: z.string().optional().nullable(),
+          notes: z.string().optional().nullable(),
+        })
+      )
+      .mutation(async ({ input }) => {
+        const invoiceNumber = await db.generateInvoiceNumber();
+        const data = {
+          ...input,
+          invoiceNumber,
+          dueDate: input.dueDate ? new Date(input.dueDate) : null,
+        };
+        return db.createInvoice(data);
+      }),
+
+    update: publicProcedure
+      .input(
+        z.object({
+          id: z.number(),
+          items: z
+            .array(
+              z.object({
+                description: z.string(),
+                quantity: z.number(),
+                unitPrice: z.number(),
+                total: z.number(),
+              })
+            )
+            .optional()
+            .nullable(),
+          subtotal: z.string().optional(),
+          taxRate: z.string().optional(),
+          taxAmount: z.string().optional(),
+          total: z.string().optional(),
+          status: z.enum(["draft", "sent", "paid", "overdue", "cancelled"]).optional(),
+          dueDate: z.string().optional().nullable(),
+          notes: z.string().optional().nullable(),
+        })
+      )
+      .mutation(({ input }) => {
+        const { id, dueDate, ...rest } = input;
+        const data = {
+          ...rest,
+          ...(dueDate !== undefined && { dueDate: dueDate ? new Date(dueDate) : null }),
+        };
+        return db.updateInvoice(id, data);
+      }),
+
+    delete: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteInvoice(input.id)),
+  }),
+
+  // Payments
+  payments: router({
+    list: publicProcedure.input(z.object({ invoiceId: z.number().optional() }).optional()).query(({ input }) => db.getPayments(input?.invoiceId)),
+
+    create: publicProcedure
+      .input(
+        z.object({
+          invoiceId: z.number(),
+          clientId: z.number(),
+          amount: z.string(),
+          method: z.enum(["cash", "credit_card", "debit_card", "check", "bank_transfer", "digital_wallet"]),
+          transactionId: z.string().optional().nullable(),
+          notes: z.string().optional().nullable(),
+        })
+      )
+      .mutation(async ({ input }) => {
+        const paymentId = await db.createPayment({
+          ...input,
+          status: "completed",
+          processedAt: new Date(),
+        });
+
+        // Update invoice status to paid
+        await db.updateInvoice(input.invoiceId, {
+          status: "paid",
+          paidAt: new Date(),
+        });
+
+        return paymentId;
+      }),
+
+    update: publicProcedure
+      .input(
+        z.object({
+          id: z.number(),
+          status: z.enum(["pending", "completed", "failed", "refunded"]).optional(),
+          notes: z.string().optional().nullable(),
+        })
+      )
+      .mutation(({ input }) => {
+        const { id, ...data } = input;
+        return db.updatePayment(id, data);
+      }),
+  }),
+
+  // Schedule
+  schedule: router({
+    list: publicProcedure
+      .input(
+        z
+          .object({
+            technicianId: z.number().optional(),
+            date: z.string().optional(),
+            startDate: z.string().optional(),
+            endDate: z.string().optional(),
+          })
+          .optional()
+      )
+      .query(({ input }) => {
+        const filters = input
+          ? {
+              technicianId: input.technicianId,
+              date: input.date ? new Date(input.date) : undefined,
+              startDate: input.startDate ? new Date(input.startDate) : undefined,
+              endDate: input.endDate ? new Date(input.endDate) : undefined,
+            }
+          : undefined;
+        return db.getScheduleSlots(filters);
+      }),
+
+    create: publicProcedure
+      .input(
+        z.object({
+          technicianId: z.number(),
+          serviceRequestId: z.number().optional().nullable(),
+          date: z.string(),
+          startTime: z.string(),
+          endTime: z.string(),
+          type: z.enum(["job", "break", "time_off", "meeting"]).optional(),
+          notes: z.string().optional().nullable(),
+        })
+      )
+      .mutation(({ input }) => {
+        const data = {
+          ...input,
+          date: new Date(input.date),
+        };
+        return db.createScheduleSlot(data);
+      }),
+
+    update: publicProcedure
+      .input(
+        z.object({
+          id: z.number(),
+          technicianId: z.number().optional(),
+          serviceRequestId: z.number().optional().nullable(),
+          date: z.string().optional(),
+          startTime: z.string().optional(),
+          endTime: z.string().optional(),
+          type: z.enum(["job", "break", "time_off", "meeting"]).optional(),
+          notes: z.string().optional().nullable(),
+        })
+      )
+      .mutation(({ input }) => {
+        const { id, date, ...rest } = input;
+        const data = {
+          ...rest,
+          ...(date && { date: new Date(date) }),
+        };
+        return db.updateScheduleSlot(id, data);
+      }),
+
+    delete: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteScheduleSlot(input.id)),
+  }),
+
+  // Business Settings
+  settings: router({
+    get: publicProcedure.query(() => db.getBusinessSettings()),
+
+    update: publicProcedure
+      .input(
+        z.object({
+          businessName: z.string().optional().nullable(),
+          phone: z.string().optional().nullable(),
+          email: z.string().email().optional().nullable(),
+          address: z.string().optional().nullable(),
+          logo: z.string().optional().nullable(),
+          taxRate: z.string().optional(),
+          currency: z.string().optional(),
+          timezone: z.string().optional(),
+          workingHoursStart: z.string().optional(),
+          workingHoursEnd: z.string().optional(),
+        })
+      )
+      .mutation(({ input }) => db.upsertBusinessSettings(input)),
+  }),
 });
 
 export type AppRouter = typeof appRouter;
