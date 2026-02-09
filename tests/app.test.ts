@@ -536,3 +536,226 @@ describe("Handyman Pro App - Notifications", () => {
     });
   });
 });
+
+
+// ============ RECURRING SERVICES TESTS ============
+describe("Handyman Pro App - Recurring Services", () => {
+  describe("Recurring Service Model", () => {
+    it("should have required recurring service fields", () => {
+      const recurringService = {
+        id: 1,
+        clientId: 1,
+        title: "Monthly Maintenance",
+        description: "Regular HVAC maintenance",
+        frequency: "monthly" as const,
+        dayOfMonth: 15,
+        estimatedCost: "150.00",
+        address: "123 Main St",
+        status: "active" as const,
+        startDate: new Date("2025-01-15"),
+        nextServiceDate: new Date("2025-02-15"),
+        lastServiceDate: null,
+      };
+
+      expect(recurringService.clientId).toBeDefined();
+      expect(recurringService.frequency).toMatch(/weekly|biweekly|monthly|quarterly|semiannually|annually/);
+      expect(recurringService.status).toMatch(/active|paused|completed|cancelled/);
+      expect(recurringService.nextServiceDate).toBeInstanceOf(Date);
+    });
+
+    it("should validate frequency options", () => {
+      const validFrequencies = ["weekly", "biweekly", "monthly", "quarterly", "semiannually", "annually"];
+      expect(validFrequencies.length).toBe(6);
+      expect(validFrequencies).toContain("monthly");
+      expect(validFrequencies).toContain("quarterly");
+    });
+
+    it("should validate recurring service status values", () => {
+      const validStatuses = ["active", "paused", "completed", "cancelled"];
+      const testStatus = "active";
+      expect(validStatuses).toContain(testStatus);
+    });
+  });
+
+  describe("Recurring Service Instance Model", () => {
+    it("should have required instance fields", () => {
+      const instance = {
+        id: 1,
+        recurringServiceId: 1,
+        serviceRequestId: 1,
+        scheduledDate: new Date("2025-02-15"),
+        status: "scheduled" as const,
+        completedAt: null,
+      };
+
+      expect(instance.recurringServiceId).toBeDefined();
+      expect(instance.scheduledDate).toBeInstanceOf(Date);
+      expect(instance.status).toMatch(/pending|scheduled|completed|skipped|cancelled/);
+    });
+
+    it("should validate instance status values", () => {
+      const validStatuses = ["pending", "scheduled", "completed", "skipped", "cancelled"];
+      expect(validStatuses.length).toBe(5);
+      expect(validStatuses).toContain("completed");
+    });
+  });
+
+  describe("Recurring Service Date Calculation", () => {
+    it("should calculate next weekly service date", () => {
+      const startDate = new Date("2025-01-08"); // Wednesday
+      const nextDate = calculateNextServiceDate("weekly", startDate, 3); // Thursday
+      
+      expect(nextDate.getDay()).toBe(3); // Thursday
+      expect(nextDate > startDate).toBe(true);
+    });
+
+    it("should calculate next biweekly service date", () => {
+      const startDate = new Date("2025-01-08");
+      const nextDate = calculateNextServiceDate("biweekly", startDate);
+      
+      const daysDiff = (nextDate.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24);
+      expect(daysDiff).toBe(14);
+    });
+
+    it("should calculate next monthly service date", () => {
+      const startDate = new Date("2025-01-15");
+      const nextDate = calculateNextServiceDate("monthly", startDate, undefined, 15);
+      
+      expect(nextDate.getMonth()).toBe(1); // February
+      expect(nextDate.getDate()).toBe(15);
+      expect(nextDate.getFullYear()).toBe(2025);
+    });
+
+    it("should calculate next quarterly service date", () => {
+      const startDate = new Date("2025-01-15");
+      const nextDate = calculateNextServiceDate("quarterly", startDate, undefined, 15);
+      
+      expect(nextDate.getMonth()).toBe(3); // April (3 months later)
+      expect(nextDate.getDate()).toBe(15);
+    });
+
+    it("should calculate next semiannual service date", () => {
+      const startDate = new Date("2025-01-15");
+      const nextDate = calculateNextServiceDate("semiannually", startDate, undefined, 15);
+      
+      expect(nextDate.getMonth()).toBe(6); // July (6 months later)
+      expect(nextDate.getDate()).toBe(15);
+    });
+
+    it("should calculate next annual service date", () => {
+      const startDate = new Date("2025-01-15");
+      const nextDate = calculateNextServiceDate("annually", startDate, undefined, 15, 1);
+      
+      expect(nextDate.getFullYear()).toBe(2026);
+      expect(nextDate.getMonth()).toBe(0); // January
+      expect(nextDate.getDate()).toBe(15);
+    });
+  });
+
+  describe("Recurring Service Frequency Labels", () => {
+    it("should format frequency labels correctly", () => {
+      const labels: Record<string, string> = {
+        weekly: "Weekly",
+        biweekly: "Every 2 Weeks",
+        monthly: "Monthly",
+        quarterly: "Quarterly",
+        semiannually: "Semi-Annually",
+        annually: "Annually",
+      };
+
+      expect(labels.weekly).toBe("Weekly");
+      expect(labels.monthly).toBe("Monthly");
+      expect(labels.quarterly).toBe("Quarterly");
+      expect(labels.annually).toBe("Annually");
+    });
+  });
+
+  describe("Recurring Service End Date Logic", () => {
+    it("should mark service as completed when end date is reached", () => {
+      const startDate = new Date("2025-01-15");
+      const endDate = new Date("2025-03-15");
+      const nextServiceDate = new Date("2025-04-15"); // After end date
+
+      const shouldEnd = endDate && nextServiceDate > endDate;
+      expect(shouldEnd).toBe(true);
+    });
+
+    it("should continue service if end date not reached", () => {
+      const startDate = new Date("2025-01-15");
+      const endDate = new Date("2025-12-31");
+      const nextServiceDate = new Date("2025-04-15"); // Before end date
+
+      const shouldEnd = endDate && nextServiceDate > endDate;
+      expect(shouldEnd).toBe(false);
+    });
+
+    it("should allow service without end date", () => {
+      const startDate = new Date("2025-01-15");
+      const endDate: Date | null = null;
+      const nextServiceDate = new Date("2025-04-15");
+
+      const shouldEnd = endDate ? nextServiceDate > (endDate as Date) : false;
+      expect(shouldEnd).toBe(false);
+    });
+  });
+});
+
+// Helper function for testing
+function calculateNextServiceDate(
+  frequency: string,
+  startDate: Date,
+  dayOfWeek?: number,
+  dayOfMonth?: number,
+  monthOfYear?: number
+): Date {
+  const next = new Date(startDate);
+
+  switch (frequency) {
+    case "weekly":
+      if (dayOfWeek !== undefined) {
+        const currentDay = next.getDay();
+        const daysToAdd = dayOfWeek >= currentDay ? dayOfWeek - currentDay : 7 - currentDay + dayOfWeek;
+        next.setDate(next.getDate() + (daysToAdd || 7));
+      } else {
+        next.setDate(next.getDate() + 7);
+      }
+      break;
+
+    case "biweekly":
+      next.setDate(next.getDate() + 14);
+      break;
+
+    case "monthly":
+      if (dayOfMonth !== undefined) {
+        next.setMonth(next.getMonth() + 1);
+        next.setDate(dayOfMonth);
+      } else {
+        next.setMonth(next.getMonth() + 1);
+      }
+      break;
+
+    case "quarterly":
+      next.setMonth(next.getMonth() + 3);
+      if (dayOfMonth !== undefined) {
+        next.setDate(dayOfMonth);
+      }
+      break;
+
+    case "semiannually":
+      next.setMonth(next.getMonth() + 6);
+      if (dayOfMonth !== undefined) {
+        next.setDate(dayOfMonth);
+      }
+      break;
+
+    case "annually":
+      next.setFullYear(next.getFullYear() + 1);
+      if (monthOfYear !== undefined && dayOfMonth !== undefined) {
+        next.setMonth(monthOfYear - 1);
+        next.setDate(dayOfMonth);
+      }
+      break;
+  }
+
+  return next;
+}

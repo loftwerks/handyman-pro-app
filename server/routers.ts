@@ -567,6 +567,83 @@ export const appRouter = router({
 
     deactivate: publicProcedure.input(z.object({ token: z.string() })).mutation(({ input }) => db.deactivatePushToken(input.token)),
   }),
+
+  // Recurring Services
+  recurringServices: router({
+    list: publicProcedure
+      .input(
+        z
+          .object({
+            clientId: z.number().optional(),
+            status: z.string().optional(),
+          })
+          .optional()
+      )
+      .query(({ input }) => db.getRecurringServices(input)),
+
+    get: publicProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getRecurringServiceById(input.id)),
+
+    create: publicProcedure
+      .input(
+        z.object({
+          clientId: z.number(),
+          categoryId: z.number().optional().nullable(),
+          title: z.string().min(1).max(255),
+          description: z.string().optional().nullable(),
+          frequency: z.enum(["weekly", "biweekly", "monthly", "quarterly", "semiannually", "annually"]),
+          dayOfWeek: z.number().optional().nullable(),
+          dayOfMonth: z.number().optional().nullable(),
+          monthOfYear: z.number().optional().nullable(),
+          estimatedCost: z.string().optional().nullable(),
+          address: z.string().optional().nullable(),
+          notes: z.string().optional().nullable(),
+          startDate: z.string(),
+          endDate: z.string().optional().nullable(),
+        })
+      )
+      .mutation(({ input }) => {
+        const { startDate, endDate, ...rest } = input;
+        return db.createRecurringService({
+          ...rest,
+          startDate: new Date(startDate),
+          endDate: endDate ? new Date(endDate) : null,
+          nextServiceDate: new Date(startDate),
+        });
+      }),
+
+    update: publicProcedure
+      .input(
+        z.object({
+          id: z.number(),
+          title: z.string().optional(),
+          description: z.string().optional().nullable(),
+          frequency: z.enum(["weekly", "biweekly", "monthly", "quarterly", "semiannually", "annually"]).optional(),
+          dayOfWeek: z.number().optional().nullable(),
+          dayOfMonth: z.number().optional().nullable(),
+          monthOfYear: z.number().optional().nullable(),
+          estimatedCost: z.string().optional().nullable(),
+          address: z.string().optional().nullable(),
+          notes: z.string().optional().nullable(),
+          endDate: z.string().optional().nullable(),
+          status: z.enum(["active", "paused", "completed", "cancelled"]).optional(),
+        })
+      )
+      .mutation(({ input }) => {
+        const { id, endDate, ...rest } = input;
+        const data = {
+          ...rest,
+          ...(endDate !== undefined && { endDate: endDate ? new Date(endDate) : null }),
+        };
+        return db.updateRecurringService(id, data);
+      }),
+
+    delete: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteRecurringService(input.id)),
+
+    pause: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.pauseRecurringService(input.id)),
+
+    resume: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.resumeRecurringService(input.id)),
+  }),
 });
+
 
 export type AppRouter = typeof appRouter;

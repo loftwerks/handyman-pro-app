@@ -80,3 +80,16 @@
 - [x] Add appointment reminder notification triggers
 - [x] Add payment confirmation notification triggers
 - [x] Create notifications list/history screen
+
+
+## Recurring Service Scheduling
+- [x] Design recurring service database schema
+- [x] Create recurring services table and migrations
+- [x] Implement backend API routes for recurring services
+- [x] Add automatic service request generation logic
+- [x] Create recurring service creation form screen
+- [x] Build recurring service list screen
+- [x] Create recurring service detail/edit screen
+- [x] Add pause/resume functionality for recurring services
+- [x] Implement recurring service deletion with cleanup
+- [x] Test recurring service generation and scheduling

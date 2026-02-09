@@ -36,6 +36,12 @@ import {
   pushTokens,
   InsertPushToken,
   PushToken,
+  recurringServices,
+  InsertRecurringService,
+  RecurringService,
+  recurringServiceInstances,
+  InsertRecurringServiceInstance,
+  RecurringServiceInstance,
 } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 
@@ -897,5 +903,249 @@ export async function notifyStatusUpdate(serviceRequestId: number, newStatus: st
       relatedEntityType: "serviceRequest",
       relatedEntityId: serviceRequestId,
     });
+  }
+}
+
+
+// ============ RECURRING SERVICES FUNCTIONS ============
+export async function getRecurringServices(filters?: { clientId?: number; status?: string }) {
+  const db = await getDb();
+  if (!db) return [];
+
+  const conditions = [];
+
+  if (filters?.clientId) {
+    conditions.push(eq(recurringServices.clientId, filters.clientId));
+  }
+  if (filters?.status) {
+    conditions.push(eq(recurringServices.status, filters.status as any));
+  }
+
+  if (conditions.length > 0) {
+    return db
+      .select()
+      .from(recurringServices)
+      .where(and(...conditions))
+      .orderBy(desc(recurringServices.createdAt));
+  }
+
+  return db.select().from(recurringServices).orderBy(desc(recurringServices.createdAt));
+}
+
+export async function getRecurringServiceById(id: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db.select().from(recurringServices).where(eq(recurringServices.id, id)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function createRecurringService(data: InsertRecurringService) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const result = await db.insert(recurringServices).values(data);
+  return result[0].insertId;
+}
+
+export async function updateRecurringService(id: number, data: Partial<InsertRecurringService>) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.update(recurringServices).set(data).where(eq(recurringServices.id, id));
+}
+
+export async function deleteRecurringService(id: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  // Delete all instances first
+  await db.delete(recurringServiceInstances).where(eq(recurringServiceInstances.recurringServiceId, id));
+  
+  // Then delete the recurring service
+  await db.delete(recurringServices).where(eq(recurringServices.id, id));
+}
+
+export async function pauseRecurringService(id: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.update(recurringServices).set({ status: "paused" }).where(eq(recurringServices.id, id));
+}
+
+export async function resumeRecurringService(id: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.update(recurringServices).set({ status: "active" }).where(eq(recurringServices.id, id));
+}
+
+// ============ RECURRING SERVICE INSTANCES FUNCTIONS ============
+export async function getRecurringServiceInstances(filters?: { recurringServiceId?: number; status?: string }) {
+  const db = await getDb();
+  if (!db) return [];
+
+  const conditions = [];
+
+  if (filters?.recurringServiceId) {
+    conditions.push(eq(recurringServiceInstances.recurringServiceId, filters.recurringServiceId));
+  }
+  if (filters?.status) {
+    conditions.push(eq(recurringServiceInstances.status, filters.status as any));
+  }
+
+  if (conditions.length > 0) {
+    return db
+      .select()
+      .from(recurringServiceInstances)
+      .where(and(...conditions))
+      .orderBy(desc(recurringServiceInstances.scheduledDate));
+  }
+
+  return db.select().from(recurringServiceInstances).orderBy(desc(recurringServiceInstances.scheduledDate));
+}
+
+export async function createRecurringServiceInstance(data: InsertRecurringServiceInstance) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const result = await db.insert(recurringServiceInstances).values(data);
+  return result[0].insertId;
+}
+
+export async function updateRecurringServiceInstance(id: number, data: Partial<InsertRecurringServiceInstance>) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.update(recurringServiceInstances).set(data).where(eq(recurringServiceInstances.id, id));
+}
+
+// ============ RECURRING SERVICE GENERATION ============
+export function calculateNextServiceDate(
+  frequency: string,
+  startDate: Date,
+  dayOfWeek?: number,
+  dayOfMonth?: number,
+  monthOfYear?: number
+): Date {
+  const next = new Date(startDate);
+
+  switch (frequency) {
+    case "weekly":
+      if (dayOfWeek !== undefined) {
+        const currentDay = next.getDay();
+        const daysToAdd = dayOfWeek >= currentDay ? dayOfWeek - currentDay : 7 - currentDay + dayOfWeek;
+        next.setDate(next.getDate() + (daysToAdd || 7));
+      } else {
+        next.setDate(next.getDate() + 7);
+      }
+      break;
+
+    case "biweekly":
+      next.setDate(next.getDate() + 14);
+      break;
+
+    case "monthly":
+      if (dayOfMonth !== undefined) {
+        next.setMonth(next.getMonth() + 1);
+        next.setDate(dayOfMonth);
+      } else {
+        next.setMonth(next.getMonth() + 1);
+      }
+      break;
+
+    case "quarterly":
+      next.setMonth(next.getMonth() + 3);
+      if (dayOfMonth !== undefined) {
+        next.setDate(dayOfMonth);
+      }
+      break;
+
+    case "semiannually":
+      next.setMonth(next.getMonth() + 6);
+      if (dayOfMonth !== undefined) {
+        next.setDate(dayOfMonth);
+      }
+      break;
+
+    case "annually":
+      next.setFullYear(next.getFullYear() + 1);
+      if (monthOfYear !== undefined && dayOfMonth !== undefined) {
+        next.setMonth(monthOfYear - 1);
+        next.setDate(dayOfMonth);
+      }
+      break;
+  }
+
+  return next;
+}
+
+export async function generateServiceRequestFromRecurring(recurringServiceId: number) {
+  const recurring = await getRecurringServiceById(recurringServiceId);
+  if (!recurring || recurring.status !== "active") return null;
+
+  // Create a service request from the recurring service
+  const serviceRequestId = await createServiceRequest({
+    clientId: recurring.clientId,
+    categoryId: recurring.categoryId || undefined,
+    title: recurring.title,
+    description: recurring.description,
+    status: "scheduled",
+    priority: "medium",
+    scheduledDate: recurring.nextServiceDate,
+    estimatedCost: recurring.estimatedCost?.toString(),
+    address: recurring.address,
+    notes: recurring.notes ? `${recurring.notes}\n[From recurring service]` : "[From recurring service]",
+  });
+
+  // Create an instance record
+  const instanceId = await createRecurringServiceInstance({
+    recurringServiceId,
+    serviceRequestId,
+    scheduledDate: recurring.nextServiceDate!,
+    status: "scheduled",
+  });
+
+  // Calculate and update next service date
+  const nextDate = calculateNextServiceDate(
+    recurring.frequency,
+    recurring.nextServiceDate!,
+    recurring.dayOfWeek || undefined,
+    recurring.dayOfMonth || undefined,
+    recurring.monthOfYear || undefined
+  );
+
+  // Check if we've passed the end date
+  const shouldEnd = recurring.endDate && nextDate > recurring.endDate;
+
+  await updateRecurringService(recurringServiceId, {
+    lastServiceDate: recurring.nextServiceDate,
+    nextServiceDate: shouldEnd ? null : nextDate,
+    status: shouldEnd ? "completed" : "active",
+  });
+
+  return { serviceRequestId, instanceId };
+}
+
+export async function processRecurringServices() {
+  const db = await getDb();
+  if (!db) return;
+
+  // Get all active recurring services where nextServiceDate is today or earlier
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+
+  const activeRecurring = await db
+    .select()
+    .from(recurringServices)
+    .where(
+      and(
+        eq(recurringServices.status, "active"),
+        lte(recurringServices.nextServiceDate, today)
+      )
+    );
+
+  for (const recurring of activeRecurring) {
+    await generateServiceRequestFromRecurring(recurring.id);
   }
 }

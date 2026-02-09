@@ -254,3 +254,50 @@ export const pushTokens = mysqlTable("pushTokens", {
 
 export type PushToken = typeof pushTokens.$inferSelect;
 export type InsertPushToken = typeof pushTokens.$inferInsert;
+
+
+/**
+ * Recurring services table - stores maintenance contracts and recurring service schedules
+ */
+export const recurringServices = mysqlTable("recurringServices", {
+  id: int("id").autoincrement().primaryKey(),
+  clientId: int("clientId").notNull(),
+  categoryId: int("categoryId"),
+  title: varchar("title", { length: 255 }).notNull(),
+  description: text("description"),
+  frequency: mysqlEnum("frequency", ["weekly", "biweekly", "monthly", "quarterly", "semiannually", "annually"]).notNull(),
+  dayOfWeek: int("dayOfWeek"), // 0-6 for weekly, null for others
+  dayOfMonth: int("dayOfMonth"), // 1-31 for monthly, null for others
+  monthOfYear: int("monthOfYear"), // 1-12 for quarterly/semiannually/annually, null for others
+  estimatedCost: decimal("estimatedCost", { precision: 10, scale: 2 }),
+  address: text("address"),
+  notes: text("notes"),
+  status: mysqlEnum("status", ["active", "paused", "completed", "cancelled"]).default("active").notNull(),
+  startDate: timestamp("startDate").notNull(),
+  endDate: timestamp("endDate"),
+  lastServiceDate: timestamp("lastServiceDate"),
+  nextServiceDate: timestamp("nextServiceDate"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type RecurringService = typeof recurringServices.$inferSelect;
+export type InsertRecurringService = typeof recurringServices.$inferInsert;
+
+/**
+ * Recurring service instances table - tracks individual service requests generated from recurring schedules
+ */
+export const recurringServiceInstances = mysqlTable("recurringServiceInstances", {
+  id: int("id").autoincrement().primaryKey(),
+  recurringServiceId: int("recurringServiceId").notNull(),
+  serviceRequestId: int("serviceRequestId"),
+  scheduledDate: timestamp("scheduledDate").notNull(),
+  status: mysqlEnum("status", ["pending", "scheduled", "completed", "skipped", "cancelled"]).default("pending").notNull(),
+  completedAt: timestamp("completedAt"),
+  notes: text("notes"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type RecurringServiceInstance = typeof recurringServiceInstances.$inferSelect;
+export type InsertRecurringServiceInstance = typeof recurringServiceInstances.$inferInsert;
