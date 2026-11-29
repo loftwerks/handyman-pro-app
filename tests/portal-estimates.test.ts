@@ -55,6 +55,8 @@ vi.mock("../server/db", () => {
     getEstimateById: fn(),
     markEstimateViewed: fn(),
     respondToEstimate: fn(),
+    expireEstimate: fn(),
+    recordChangeRequest: fn(),
     createNotification: fn(),
   };
 });
@@ -105,6 +107,9 @@ function makeEstimate(partial: Partial<Estimate> & { id: number }): Estimate {
     sentAt: new Date(Date.now() - 24 * 60 * 60 * 1000),
     viewedAt: null,
     respondedAt: null,
+    declineReason: null,
+    changeRequestMessage: null,
+    changeRequestedAt: null,
     convertedServiceRequestId: null,
     deliveryStatus: "queued",
     deliveryNote: "queued — email provider pending Phase 2/7",
@@ -190,6 +195,14 @@ beforeEach(async () => {
       title: "Water heater install",
       convertedServiceRequestId: 42,
     }),
+    // Past expiry but still "sent": the scheduler has not flipped it yet.
+    makeEstimate({
+      id: 505,
+      clientId: 1,
+      status: "sent",
+      title: "Fence repair (expired quote)",
+      expiryDate: new Date(Date.now() - 24 * 60 * 60 * 1000),
+    }),
     makeEstimate({ id: 600, clientId: 2, status: "sent", title: "Bob's roof repair" }),
   ];
   notifications = [];
@@ -224,7 +237,7 @@ beforeEach(async () => {
     return estimate;
   });
   vi.mocked(db.respondToEstimate).mockImplementation(
-    async (id: number, decision: "approved" | "declined") => {
+    async (id: number, decision: "approved" | "declined", declineReason?: string) => {
       const estimate = estimates.find((e) => e.id === id);
       if (!estimate) throw new Error(`Estimate ${id} not found`);
       if (!canTransition(estimate.status, decision)) {
@@ -235,9 +248,37 @@ beforeEach(async () => {
       }
       estimate.status = decision;
       estimate.respondedAt = new Date();
+      if (decision === "declined" && declineReason !== undefined) {
+        estimate.declineReason = declineReason;
+      }
       return estimate;
     },
   );
+  vi.mocked(db.expireEstimate).mockImplementation(async (id: number) => {
+    const estimate = estimates.find((e) => e.id === id);
+    if (!estimate) throw new Error(`Estimate ${id} not found`);
+    if (!canTransition(estimate.status, "expired")) {
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message: `Cannot move an estimate from "${estimate.status}" to "expired"`,
+      });
+    }
+    estimate.status = "expired";
+    return estimate;
+  });
+  vi.mocked(db.recordChangeRequest).mockImplementation(async (id: number, message: string) => {
+    const estimate = estimates.find((e) => e.id === id);
+    if (!estimate) throw new Error(`Estimate ${id} not found`);
+    if (estimate.status !== "sent" && estimate.status !== "viewed") {
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message: `Only a sent or viewed estimate can have changes requested (current status: ${estimate.status})`,
+      });
+    }
+    estimate.changeRequestMessage = message;
+    estimate.changeRequestedAt = new Date();
+    return estimate;
+  });
   vi.mocked(db.createNotification).mockImplementation(async (data: InsertNotification) => {
     notifications.push(data);
     return 1;
@@ -251,7 +292,7 @@ describe("portal.myEstimates", () => {
     const caller = appRouter.createCaller(ctx);
     const result = await caller.portal.myEstimates();
     expect(db.getEstimates).toHaveBeenCalledWith({ clientId: 1 });
-    expect(result.map((e) => e.id).sort()).toEqual([500, 501, 502, 503, 504]);
+    expect(result.map((e) => e.id).sort()).toEqual([500, 501, 502, 503, 504, 505]);
     expect(result.every((e) => e.clientId === 1)).toBe(true);
     // Staff-only columns never leak to the portal.
     for (const estimate of result) {
@@ -390,6 +431,16 @@ describe("portal.approveEstimate", () => {
     expect(db.respondToEstimate).not.toHaveBeenCalled();
     expect(estimates.find((e) => e.id === 600)?.status).toBe("sent");
   });
+
+  it("rejects approve on a past-expiry estimate and flips it to expired", async () => {
+    const token = await loginAsA();
+    const { ctx } = makeCtx(token);
+    const caller = appRouter.createCaller(ctx);
+    await expectCode(caller.portal.approveEstimate({ id: 505 }), "BAD_REQUEST");
+    expect(db.respondToEstimate).not.toHaveBeenCalled();
+    expect(db.expireEstimate).toHaveBeenCalledWith(505);
+    expect(estimates.find((e) => e.id === 505)?.status).toBe("expired");
+  });
 });
 
 describe("portal.declineEstimate", () => {
@@ -398,7 +449,7 @@ describe("portal.declineEstimate", () => {
     const { ctx } = makeCtx(token);
     const caller = appRouter.createCaller(ctx);
     const result = await caller.portal.declineEstimate({ id: 500, reason: "Too expensive right now" });
-    expect(db.respondToEstimate).toHaveBeenCalledWith(500, "declined");
+    expect(db.respondToEstimate).toHaveBeenCalledWith(500, "declined", "Too expensive right now");
     expect(result.status).toBe("declined");
     expect(result.respondedAt).not.toBeNull();
     expect(notifications).toHaveLength(1);
@@ -409,6 +460,27 @@ describe("portal.declineEstimate", () => {
     });
     expect(String(notifications[0].message)).toContain("Too expensive right now");
     expect(String(notifications[0].message)).toContain("EST-000500");
+  });
+
+  it("decline persists the reason on the estimate (readable by staff)", async () => {
+    const token = await loginAsA();
+    const { ctx } = makeCtx(token);
+    const caller = appRouter.createCaller(ctx);
+    const result = await caller.portal.declineEstimate({ id: 500, reason: "Too expensive right now" });
+    expect(db.respondToEstimate).toHaveBeenCalledWith(500, "declined", "Too expensive right now");
+    expect(result.status).toBe("declined");
+    expect(result.declineReason).toBe("Too expensive right now");
+    expect(estimates.find((e) => e.id === 500)?.declineReason).toBe("Too expensive right now");
+  });
+
+  it("decline is allowed on a past-expiry estimate and keeps the reason", async () => {
+    const token = await loginAsA();
+    const { ctx } = makeCtx(token);
+    const caller = appRouter.createCaller(ctx);
+    const result = await caller.portal.declineEstimate({ id: 505, reason: "Found someone cheaper" });
+    expect(result.status).toBe("declined");
+    expect(result.declineReason).toBe("Found someone cheaper");
+    expect(db.expireEstimate).not.toHaveBeenCalled();
   });
 
   it("decline requires a reason", async () => {
@@ -476,6 +548,40 @@ describe("portal.requestChanges", () => {
     const { ctx } = makeCtx(token);
     const caller = appRouter.createCaller(ctx);
     await expectCode(caller.portal.requestChanges({ id: 500, message: "" }), "BAD_REQUEST");
+    expect(notifications).toHaveLength(0);
+  });
+
+  it("change request persists the message and timestamp on the estimate", async () => {
+    const token = await loginAsA();
+    const { ctx } = makeCtx(token);
+    const caller = appRouter.createCaller(ctx);
+    const result = await caller.portal.requestChanges({
+      id: 500,
+      message: "Can you use a brushed-nickel faucet instead?",
+    });
+    expect(db.recordChangeRequest).toHaveBeenCalledWith(
+      500,
+      "Can you use a brushed-nickel faucet instead?",
+    );
+    expect(result.status).toBe("sent");
+    expect(result.changeRequestMessage).toBe("Can you use a brushed-nickel faucet instead?");
+    expect(result.changeRequestedAt).not.toBeNull();
+    expect(estimates.find((e) => e.id === 500)?.changeRequestMessage).toBe(
+      "Can you use a brushed-nickel faucet instead?",
+    );
+  });
+
+  it("rejects change requests on a past-expiry estimate and flips it to expired", async () => {
+    const token = await loginAsA();
+    const { ctx } = makeCtx(token);
+    const caller = appRouter.createCaller(ctx);
+    await expectCode(
+      caller.portal.requestChanges({ id: 505, message: "Still want this" }),
+      "BAD_REQUEST",
+    );
+    expect(db.recordChangeRequest).not.toHaveBeenCalled();
+    expect(db.expireEstimate).toHaveBeenCalledWith(505);
+    expect(estimates.find((e) => e.id === 505)?.status).toBe("expired");
     expect(notifications).toHaveLength(0);
   });
 

@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from "vites
 import { eq } from "drizzle-orm";
 import {
   clients,
+  estimates,
   invoices,
   notifications,
   pushTokens,
@@ -44,6 +45,7 @@ let clientId = 0;
 const createdRequestIds: number[] = [];
 const createdRecurringIds: number[] = [];
 const createdInvoiceIds: number[] = [];
+const createdEstimateIds: number[] = [];
 
 async function cleanupTestRows() {
   const conn = await db.getDb();
@@ -67,11 +69,15 @@ async function cleanupTestRows() {
     for (const id of createdInvoiceIds) {
       await conn.delete(invoices).where(eq(invoices.id, id));
     }
+    for (const id of createdEstimateIds) {
+      await conn.delete(estimates).where(eq(estimates.id, id));
+    }
     await conn.delete(clients).where(eq(clients.id, clientId));
   }
   createdRequestIds.length = 0;
   createdRecurringIds.length = 0;
   createdInvoiceIds.length = 0;
+  createdEstimateIds.length = 0;
 }
 
 beforeAll(async () => {
@@ -251,6 +257,113 @@ describe("appointment reminder dedupe (real dev DB)", () => {
     const remindersAfterSecond = await db.getNotifications({ type: "appointment_reminder" });
     const forJobAfterSecond = remindersAfterSecond.filter((n) => n.relatedEntityId === requestId);
     expect(forJobAfterSecond.length).toBe(1);
+  });
+});
+
+describe("Phase 2 Step 0 fixes (real dev DB)", () => {
+  it("scheduler tick expires a sent estimate past its expiry date, leaves a live one alone", async () => {
+    const yesterday = new Date();
+    yesterday.setDate(yesterday.getDate() - 1);
+    const nextWeek = new Date();
+    nextWeek.setDate(nextWeek.getDate() + 7);
+
+    const expiredId = await db.createEstimate({
+      estimateNumber: await db.generateEstimateNumber(),
+      clientId,
+      title: "Phase2 Test Expired Quote",
+      lineItems: [{ description: "Fix sink", quantity: 1, unitPrice: 200 }],
+      subtotal: "200.00",
+      total: "200.00",
+      status: "sent",
+      expiryDate: yesterday,
+      sentAt: yesterday,
+    });
+    createdEstimateIds.push(expiredId);
+    const liveId = await db.createEstimate({
+      estimateNumber: await db.generateEstimateNumber(),
+      clientId,
+      title: "Phase2 Test Live Quote",
+      lineItems: [{ description: "Fix sink", quantity: 1, unitPrice: 200 }],
+      subtotal: "200.00",
+      total: "200.00",
+      status: "sent",
+      expiryDate: nextWeek,
+      sentAt: new Date(),
+    });
+    createdEstimateIds.push(liveId);
+
+    const status = await runSchedulerTick();
+
+    expect(status.estimatesExpired).toBeGreaterThanOrEqual(1);
+    expect(status.lastError).toBeNull();
+    expect((await db.getEstimateById(expiredId))?.status).toBe("expired");
+    expect((await db.getEstimateById(liveId))?.status).toBe("sent");
+  });
+
+  it("decline reason and change-request message persist on the estimate row", async () => {
+    const declinedId = await db.createEstimate({
+      estimateNumber: await db.generateEstimateNumber(),
+      clientId,
+      title: "Phase2 Test Declined Quote",
+      lineItems: [{ description: "Paint room", quantity: 1, unitPrice: 500 }],
+      subtotal: "500.00",
+      total: "500.00",
+      status: "sent",
+      sentAt: new Date(),
+    });
+    createdEstimateIds.push(declinedId);
+    const changedId = await db.createEstimate({
+      estimateNumber: await db.generateEstimateNumber(),
+      clientId,
+      title: "Phase2 Test Change-Request Quote",
+      lineItems: [{ description: "Paint room", quantity: 1, unitPrice: 500 }],
+      subtotal: "500.00",
+      total: "500.00",
+      status: "viewed",
+      sentAt: new Date(),
+    });
+    createdEstimateIds.push(changedId);
+
+    const declined = await db.respondToEstimate(declinedId, "declined", "Too expensive right now");
+    expect(declined?.status).toBe("declined");
+    expect(declined?.declineReason).toBe("Too expensive right now");
+    // Readable via the staff estimates.get path.
+    expect((await db.getEstimateById(declinedId))?.declineReason).toBe("Too expensive right now");
+
+    const changed = await db.recordChangeRequest(changedId, "Can you use eggshell finish?");
+    expect(changed?.status).toBe("viewed");
+    expect(changed?.respondedAt).toBeNull();
+    expect(changed?.changeRequestMessage).toBe("Can you use eggshell finish?");
+    expect(changed?.changeRequestedAt).not.toBeNull();
+    expect((await db.getEstimateById(changedId))?.changeRequestMessage).toBe(
+      "Can you use eggshell finish?",
+    );
+  });
+
+  it("invoice reads return items as a parsed array, not a JSON string", async () => {
+    const items = [
+      { description: "Labor", quantity: 2, unitPrice: 75, total: 150 },
+      { description: "Parts", quantity: 1, unitPrice: 40, total: 40 },
+    ];
+    const invoiceId = await db.createInvoice({
+      invoiceNumber: "INV-P2-ITEMS",
+      clientId,
+      items,
+      subtotal: "190.00",
+      total: "190.00",
+      status: "sent",
+    });
+    createdInvoiceIds.push(invoiceId);
+
+    // getInvoiceById: the single-invoice path used by the detail screen.
+    const byId = await db.getInvoiceById(invoiceId);
+    expect(Array.isArray(byId?.items)).toBe(true);
+    expect(byId?.items).toEqual(items);
+
+    // getInvoices: the list path.
+    const listed = (await db.getInvoices({ clientId })).find((i) => i.id === invoiceId);
+    expect(Array.isArray(listed?.items)).toBe(true);
+    expect(listed?.items).toEqual(items);
   });
 });
 

@@ -383,14 +383,16 @@ export async function getInvoices(filters?: { status?: string; clientId?: number
   }
 
   if (conditions.length > 0) {
-    return db
+    const rows = await db
       .select()
       .from(invoices)
       .where(and(...conditions))
       .orderBy(desc(invoices.createdAt));
+    return rows.map(normalizeInvoiceRow);
   }
 
-  return db.select().from(invoices).orderBy(desc(invoices.createdAt));
+  const rows = await db.select().from(invoices).orderBy(desc(invoices.createdAt));
+  return rows.map(normalizeInvoiceRow);
 }
 
 export async function getInvoiceById(id: number) {
@@ -398,7 +400,12 @@ export async function getInvoiceById(id: number) {
   if (!db) return undefined;
 
   const result = await db.select().from(invoices).where(eq(invoices.id, id)).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? normalizeInvoiceRow(result[0]) : undefined;
+}
+
+/** Drizzle returns json() columns as strings — normalize items to an array on read (same pattern as estimates). */
+function normalizeInvoiceRow<T extends { items?: unknown }>(row: T): T {
+  return { ...row, items: parseEstimateLineItems((row as { items?: unknown }).items) };
 }
 
 export async function createInvoice(data: InsertInvoice) {
@@ -1534,8 +1541,13 @@ export async function markEstimateViewed(id: number) {
  * Customer response to an estimate (sent/viewed -> approved/declined).
  * Called by the portal router (portal engineer owns that procedure);
  * the staff router deliberately has no approve/decline procedure.
+ * A decline reason, when given, is persisted on the row (Phase 2 Step 0).
  */
-export async function respondToEstimate(id: number, decision: "approved" | "declined") {
+export async function respondToEstimate(
+  id: number,
+  decision: "approved" | "declined",
+  declineReason?: string,
+) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
@@ -1545,8 +1557,52 @@ export async function respondToEstimate(id: number, decision: "approved" | "decl
 
   await db
     .update(estimates)
-    .set({ status: decision, respondedAt: new Date() })
+    .set({
+      status: decision,
+      respondedAt: new Date(),
+      ...(decision === "declined" && declineReason !== undefined
+        ? { declineReason }
+        : {}),
+    })
     .where(eq(estimates.id, id));
+  return getEstimateById(id);
+}
+
+/**
+ * Record a customer's change request on a sent/viewed estimate (Phase 2
+ * Step 0). The message is persisted on the row with a timestamp; the
+ * status stays sent/viewed and respondedAt is NOT set, so dashboard
+ * "unanswered" follow-up keeps surfacing it.
+ */
+export async function recordChangeRequest(id: number, message: string) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const estimate = await getEstimateById(id);
+  if (!estimate) throw new Error(`Estimate ${id} not found`);
+  if (estimate.status !== "sent" && estimate.status !== "viewed") {
+    throw new Error(
+      `Only a sent or viewed estimate can have changes requested (current status: ${estimate.status})`,
+    );
+  }
+
+  await db
+    .update(estimates)
+    .set({ changeRequestMessage: message, changeRequestedAt: new Date() })
+    .where(eq(estimates.id, id));
+  return getEstimateById(id);
+}
+
+/** Mark one estimate expired (draft/sent/viewed -> expired, per the transition table). */
+export async function expireEstimate(id: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const estimate = await getEstimateById(id);
+  if (!estimate) throw new Error(`Estimate ${id} not found`);
+  assertEstimateTransition(estimate.status as EstimateStatus, "expired");
+
+  await db.update(estimates).set({ status: "expired" }).where(eq(estimates.id, id));
   return getEstimateById(id);
 }
 

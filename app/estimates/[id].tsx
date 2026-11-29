@@ -242,6 +242,22 @@ export default function EstimateDetailScreen() {
             <Text className="text-foreground">{estimate.internalNotes}</Text>
           </View>
         )}
+        {estimate.declineReason && (
+          <View className="mt-4 bg-error/10 rounded-xl p-4 border border-error/30">
+            <Text className="text-sm font-semibold mb-1" style={{ color: colors.error }}>
+              Decline reason
+            </Text>
+            <Text className="text-foreground">{estimate.declineReason}</Text>
+          </View>
+        )}
+        {estimate.changeRequestMessage && (
+          <View className="mt-4 bg-surface rounded-xl p-4 border border-border">
+            <Text className="text-sm font-semibold text-muted mb-1">
+              Change requested{estimate.changeRequestedAt ? ` — ${fmtDateTime(estimate.changeRequestedAt)}` : ""}
+            </Text>
+            <Text className="text-foreground">{estimate.changeRequestMessage}</Text>
+          </View>
+        )}
         {estimate.deliveryNote && (
           <Text className="text-xs text-muted mt-4">Delivery: {estimate.deliveryNote}</Text>
         )}

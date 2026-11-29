@@ -17,6 +17,7 @@ export interface SchedulerStatus {
   jobsGenerated: number;
   remindersSent: number;
   remindersSkipped: number;
+  estimatesExpired: number;
   lastError: string | null;
   lastRunDurationMs: number | null;
   totalRuns: number;
@@ -28,6 +29,7 @@ const status: SchedulerStatus = {
   jobsGenerated: 0,
   remindersSent: 0,
   remindersSkipped: 0,
+  estimatesExpired: 0,
   lastError: null,
   lastRunDurationMs: null,
   totalRuns: 0,
@@ -160,11 +162,27 @@ export async function runSchedulerTick(): Promise<SchedulerStatus> {
     console.error(`[Scheduler] Tick ${runStarted}: appointment reminders failed:`, error);
   }
 
+  // Phase 2 Step 0: expire sent/viewed estimates past their expiry date.
+  // Its own try/catch so an expiry failure never blocks the other tick work.
+  let estimatesExpired = 0;
+  try {
+    const expiredIds = await db.expireDueEstimates();
+    estimatesExpired = expiredIds.length;
+    if (estimatesExpired > 0) {
+      console.log(`[Scheduler] Tick ${runStarted}: expired ${estimatesExpired} estimate(s): ${expiredIds.join(", ")}`);
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    lastError = lastError ? `${lastError}; estimate expiry failed: ${message}` : `estimate expiry failed: ${message}`;
+    console.error(`[Scheduler] Tick ${runStarted}: estimate expiry failed:`, error);
+  }
+
   status.lastRunAt = runStarted;
   status.servicesExamined = servicesExamined;
   status.jobsGenerated = jobsGenerated;
   status.remindersSent = remindersSent;
   status.remindersSkipped = remindersSkipped;
+  status.estimatesExpired = estimatesExpired;
   status.lastError = lastError;
   status.lastRunDurationMs = Date.now() - startedAt;
   status.totalRuns += 1;
@@ -172,7 +190,7 @@ export async function runSchedulerTick(): Promise<SchedulerStatus> {
   console.log(
     `[Scheduler] Tick ${runStarted} finished in ${status.lastRunDurationMs}ms: ` +
       `jobsGenerated=${jobsGenerated}, remindersSent=${remindersSent}, remindersSkipped=${remindersSkipped}, ` +
-      `lastError=${lastError ?? "none"}`,
+      `estimatesExpired=${estimatesExpired}, lastError=${lastError ?? "none"}`,
   );
 
   return getSchedulerStatus();

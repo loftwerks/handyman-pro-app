@@ -372,6 +372,14 @@ export const estimates = mysqlTable("estimates", {
   sentAt: timestamp("sentAt"),
   viewedAt: timestamp("viewedAt"),
   respondedAt: timestamp("respondedAt"),
+  // Phase 2 Step 0: durable home for the customer's response. Previously
+  // the decline reason / change-request message survived only as free text
+  // inside admin notification rows. Columns (not an events table): an
+  // estimate has at most one decline and the staff need the latest change
+  // request; earlier change requests remain in the notification history.
+  declineReason: text("declineReason"),
+  changeRequestMessage: text("changeRequestMessage"),
+  changeRequestedAt: timestamp("changeRequestedAt"),
   convertedServiceRequestId: int("convertedServiceRequestId").references(() => serviceRequests.id),
   deliveryStatus: varchar("deliveryStatus", { length: 50 }),
   deliveryNote: text("deliveryNote"),

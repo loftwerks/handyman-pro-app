@@ -85,6 +85,25 @@ function forbidden(): never {
   throw new TRPCError({ code: "FORBIDDEN", message: "You can only access your own records" });
 }
 
+/**
+ * Phase 2 Step 0: if a sent/viewed estimate's expiry date has passed, flip
+ * it to "expired" and reject the live-quote action (approve / change
+ * request). No-op for other statuses and for estimates without an expiry
+ * date. The scheduler performs the same flip in bulk on its daily tick;
+ * this is the synchronous guard so a stale-but-still-"sent" row can never
+ * be approved between ticks.
+ */
+async function rejectIfExpired(estimate: Estimate): Promise<void> {
+  if (estimate.status !== "sent" && estimate.status !== "viewed") return;
+  if (!estimate.expiryDate) return;
+  if (new Date(estimate.expiryDate).getTime() > Date.now()) return;
+  await db.expireEstimate(estimate.id);
+  throw new TRPCError({
+    code: "BAD_REQUEST",
+    message: `This estimate has expired (expiry date: ${new Date(estimate.expiryDate).toLocaleDateString()})`,
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Estimates — portal-safe view (Phase 1).
 //
@@ -100,10 +119,9 @@ function forbidden(): never {
 // status/note). Optional (add-on) line items are split out of the stored
 // lineItems array (they carry `optional: true` and are excluded from the
 // totals) and their totals are computed here, since the stored items carry
-// no `total` field. The schema has no declineReason / change-request
-// columns and no invoice link in Phase 1 (conversion creates a job only),
-// so those fields read as null; decline reasons and change requests are
-// recorded for the office as admin notifications (see notifyOffice).
+// no `total` field. Decline reasons and change requests are persisted on
+// the estimate row (declineReason / changeRequestMessage /
+// changeRequestedAt, Phase 2 Step 0) and also notified to the office.
 // ---------------------------------------------------------------------------
 
 export type PortalEstimateLineItem = {
@@ -138,9 +156,9 @@ export type PortalEstimate = {
   sentAt: Date | null;
   viewedAt: Date | null;
   respondedAt: Date | null;
-  declineReason: null;
-  changeRequestMessage: null;
-  changeRequestedAt: null;
+  declineReason: string | null;
+  changeRequestMessage: string | null;
+  changeRequestedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 };
@@ -193,9 +211,9 @@ export function toPortalEstimate(estimate: Estimate): PortalEstimate {
     sentAt: estimate.sentAt,
     viewedAt: estimate.viewedAt,
     respondedAt: estimate.respondedAt,
-    declineReason: null,
-    changeRequestMessage: null,
-    changeRequestedAt: null,
+    declineReason: estimate.declineReason ?? null,
+    changeRequestMessage: estimate.changeRequestMessage ?? null,
+    changeRequestedAt: estimate.changeRequestedAt ?? null,
     createdAt: estimate.createdAt,
     updatedAt: estimate.updatedAt,
   };
@@ -203,13 +221,10 @@ export function toPortalEstimate(estimate: Estimate): PortalEstimate {
 
 /**
  * The business owner (admin user id 1, Dana Owner — see Phase 0 runbook).
- * Estimate decline reasons and change requests are recorded for the office
- * as admin notifications: the schema has no declineReason / change-message
- * columns, and notifications are the app's existing event channel (the
- * staff estimates flow already notifies on send and reminders). Admins see
- * all notifications, so the office sees these in-app. A durable
- * decline-reason / change-message column (or events table) is a follow-up
- * for the estimates engineer — see phase1-portal-notes.md.
+ * Estimate decline reasons and change requests are persisted on the
+ * estimate row (Phase 2 Step 0) AND notified to the office as admin
+ * notifications, so the office sees them in-app even before opening the
+ * estimate.
  */
 const OFFICE_ADMIN_USER_ID = 1;
 
@@ -320,6 +335,10 @@ export const portalRouter = router({
         throw new TRPCError({ code: "NOT_FOUND", message: "Estimate not found" });
       }
       if (estimate.clientId !== (ctx as PortalContext).portalClient.clientId) forbidden();
+      // Phase 2 Step 0: a past-expiry estimate cannot be approved, even if
+      // the scheduler has not flipped it to "expired" yet. Flip it now so
+      // the row reflects reality, then reject.
+      await rejectIfExpired(estimate);
       // respondToEstimate enforces sent/viewed -> approved (BAD_REQUEST
       // otherwise) and records respondedAt. Conversion to a job is a
       // separate staff action (estimates.convert).
@@ -338,7 +357,12 @@ export const portalRouter = router({
         throw new TRPCError({ code: "NOT_FOUND", message: "Estimate not found" });
       }
       if (estimate.clientId !== (ctx as PortalContext).portalClient.clientId) forbidden();
-      const updated = await db.respondToEstimate(estimate.id, "declined");
+      // Phase 2 Step 0 decision: a decline is ALLOWED even past expiry.
+      // It is a definitive customer answer ("no") and the reason is worth
+      // keeping; flipping to "expired" instead would discard it. Approve
+      // and change requests are the live-quote actions, so only those are
+      // blocked by expiry.
+      const updated = await db.respondToEstimate(estimate.id, "declined", input.reason);
       if (!updated) {
         throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Could not decline estimate" });
       }
@@ -366,10 +390,19 @@ export const portalRouter = router({
           message: `Only a sent or viewed estimate can have changes requested (current status: ${estimate.status})`,
         });
       }
+      // Phase 2 Step 0: a change request implies the quote is still live,
+      // so a past-expiry estimate is rejected (and flipped to expired),
+      // same as approve. A decline is the only response allowed past expiry.
+      await rejectIfExpired(estimate);
       // Status stays sent/viewed and respondedAt is NOT set: a change
       // request is not a decline and the estimate still awaits an office
       // reply, so dashboard "unanswered" follow-up keeps surfacing it.
-      // The message is recorded for the office as an admin notification.
+      // The message is persisted on the row (Phase 2 Step 0) and notified
+      // to the office.
+      const updated = await db.recordChangeRequest(estimate.id, input.message);
+      if (!updated) {
+        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Could not record change request" });
+      }
       await notifyOffice({
         title: "Estimate change requested",
         message:
@@ -377,7 +410,7 @@ export const portalRouter = router({
           input.message,
         estimateId: estimate.id,
       });
-      return toPortalEstimate(estimate);
+      return toPortalEstimate(updated);
     }),
 
   createRequest: portalProcedure
