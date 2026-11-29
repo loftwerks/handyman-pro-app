@@ -37,7 +37,12 @@ export const EXPECTED_COUNTS = {
   notifications: 8,
   notificationPreferences: 7,
   pushTokens: 0,
+  estimates: 7,
+  estimateTemplates: 3,
+  counters: 1, // the `estimate` counter row, set to the estimate count
 } as const;
+
+export const ESTIMATE_STATUSES = ["draft", "sent", "viewed", "approved", "declined", "expired", "converted"] as const;
 
 export const REQUEST_STATUSES = ["new", "scheduled", "in_progress", "completed", "cancelled"] as const;
 export const INVOICE_STATUSES = ["draft", "sent", "paid", "overdue", "cancelled"] as const;
@@ -224,6 +229,40 @@ export interface SeedData {
     lastServiceDayOffset: number | null;
     nextServiceDayOffset: number | "today-start";
   }[];
+  /** Phase 1 estimates: one per status (draft/sent/viewed/approved/declined/converted). */
+  estimates: {
+    estimateNumber: string;
+    clientIndex: number;
+    categoryIndex: number;
+    title: string;
+    propertyType: "residential" | "commercial";
+    propertyAddress: string | null; // null = client's address
+    poNumber: string | null;
+    billingContact: string | null;
+    items: { description: string; quantity: number; unitPrice: number; optional?: boolean }[];
+    discountAmount: number;
+    taxRatePct: number;
+    depositAmount: number;
+    status: (typeof ESTIMATE_STATUSES)[number];
+    sentDayOffset: number | null;
+    viewedDayOffset: number | null;
+    respondedDayOffset: number | null;
+    expiryDayOffset: number;
+    convertedRequestIndex: number | null;
+    terms: string;
+    internalNotes: string | null;
+    customerNotes: string | null;
+  }[];
+  estimateTemplates: {
+    name: string;
+    category: string;
+    categoryIndex: number;
+    items: { description: string; quantity: number; unitPrice: number; optional?: boolean }[];
+    taxRatePct: number;
+    terms: string;
+    customerNotes: string | null;
+    propertyType: "residential" | "commercial";
+  }[];
 }
 
 export function buildSeedData(now: Date): SeedData {
@@ -383,6 +422,64 @@ export function buildSeedData(now: Date): SeedData {
         address: "2210 Woodward Ave, Ferndale, MI 48220", startDayOffset: -365, lastServiceDayOffset: -45,
         nextServiceDayOffset: 320, // Oct 15 next year
       },
+    ],
+
+    // --- Phase 1 estimates: one per status; residential + commercial ---
+    estimates: [
+      // draft — residential, Marcus Johnson
+      { estimateNumber: "EST-DEMO-0001", clientIndex: 0, categoryIndex: 0, title: "Replace kitchen faucet and supply lines", propertyType: "residential", propertyAddress: null, poNumber: null, billingContact: null,
+        items: [{ description: "Faucet cartridge + supply lines", quantity: 1, unitPrice: 75 }, { description: "Labor — faucet replacement (2 hrs)", quantity: 2, unitPrice: 45 }],
+        discountAmount: 0, taxRatePct: TAX_RATE_PCT, depositAmount: 0, status: "draft",
+        sentDayOffset: null, viewedDayOffset: null, respondedDayOffset: null, expiryDayOffset: 30, convertedRequestIndex: null,
+        terms: "Valid 30 days. Payment due on completion.", internalNotes: "Client wants a morning slot; dog on site.", customerNotes: null },
+      // sent, unanswered 9 days — residential, Angela Torres
+      { estimateNumber: "EST-DEMO-0002", clientIndex: 1, categoryIndex: 1, title: "Install ceiling fan in living room", propertyType: "residential", propertyAddress: null, poNumber: null, billingContact: null,
+        items: [{ description: "52-inch ceiling fan + fan-rated box", quantity: 1, unitPrice: 120 }, { description: "Labor — install (2 hrs)", quantity: 2, unitPrice: 50 }],
+        discountAmount: 0, taxRatePct: TAX_RATE_PCT, depositAmount: 0, status: "sent",
+        sentDayOffset: -9, viewedDayOffset: null, respondedDayOffset: null, expiryDayOffset: 21, convertedRequestIndex: null,
+        terms: "Valid 30 days from send date.", internalNotes: null, customerNotes: "Gate code 4410 — text before arrival." },
+      // viewed, unanswered — residential, Denise Carter
+      { estimateNumber: "EST-DEMO-0003", clientIndex: 3, categoryIndex: 4, title: "Patch and paint hallway drywall", propertyType: "residential", propertyAddress: null, poNumber: null, billingContact: null,
+        items: [{ description: "Drywall sheets + mud", quantity: 1, unitPrice: 85 }, { description: "Labor — patch and paint (4 hrs)", quantity: 4, unitPrice: 50 }],
+        discountAmount: 10, taxRatePct: TAX_RATE_PCT, depositAmount: 0, status: "viewed",
+        sentDayOffset: -5, viewedDayOffset: -4, respondedDayOffset: null, expiryDayOffset: 25, convertedRequestIndex: null,
+        terms: "Valid 30 days from send date.", internalNotes: "10% courtesy discount applied — do not discount further.", customerNotes: null },
+      // approved — COMMERCIAL, Robert Nguyen (rental property manager), PO + billing contact
+      { estimateNumber: "EST-DEMO-0004", clientIndex: 4, categoryIndex: 5, title: "Common-area maintenance — rental units", propertyType: "commercial", propertyAddress: "312 Maple Ave, Royal Oak, MI 48067", poNumber: "PO-2026-1147", billingContact: "Robert Nguyen, property manager — billing@nguyen-properties.example.com",
+        items: [{ description: "Hallway light fixtures (4)", quantity: 4, unitPrice: 65 }, { description: "Labor — fixture replacement (4 hrs)", quantity: 4, unitPrice: 55 }, { description: "Touch-up paint, common areas", quantity: 1, unitPrice: 120 }],
+        discountAmount: 0, taxRatePct: TAX_RATE_PCT, depositAmount: 200, status: "approved",
+        sentDayOffset: -6, viewedDayOffset: -5, respondedDayOffset: -2, expiryDayOffset: 24, convertedRequestIndex: null,
+        terms: "Valid 30 days. $200 deposit due to schedule; balance on completion. Net 30 for approved vendors.", internalNotes: "Tenant home weekdays after 5pm — schedule accordingly.", customerNotes: "PO-2026-1147 must appear on the invoice." },
+      // declined — residential, Tom Becker
+      { estimateNumber: "EST-DEMO-0005", clientIndex: 6, categoryIndex: 0, title: "Install new water heater", propertyType: "residential", propertyAddress: null, poNumber: null, billingContact: null,
+        items: [{ description: "50-gal water heater", quantity: 1, unitPrice: 720 }, { description: "Labor — install (3 hrs)", quantity: 3, unitPrice: 50 }],
+        discountAmount: 0, taxRatePct: TAX_RATE_PCT, depositAmount: 0, status: "declined",
+        sentDayOffset: -8, viewedDayOffset: -7, respondedDayOffset: -3, expiryDayOffset: 22, convertedRequestIndex: null,
+        terms: "Valid 30 days from send date.", internalNotes: "Client declined — price too high; may revisit in spring.", customerNotes: null },
+      // converted — residential, Marcus Johnson; linked to seeded request #1 (faucet job)
+      { estimateNumber: "EST-DEMO-0006", clientIndex: 0, categoryIndex: 0, title: "Fix leaking kitchen faucet", propertyType: "residential", propertyAddress: null, poNumber: null, billingContact: null,
+        items: [{ description: "Faucet cartridge + supply lines", quantity: 1, unitPrice: 75 }, { description: "Labor — faucet repair (2 hrs)", quantity: 2, unitPrice: 45 }],
+        discountAmount: 0, taxRatePct: TAX_RATE_PCT, depositAmount: 0, status: "converted",
+        sentDayOffset: -14, viewedDayOffset: -14, respondedDayOffset: -13, expiryDayOffset: 16, convertedRequestIndex: 0,
+        terms: "Valid 30 days from send date.", internalNotes: null, customerNotes: null },
+      // expired — residential, Grace Miller (sent 40 days ago, expiry passed)
+      { estimateNumber: "EST-DEMO-0007", clientIndex: 9, categoryIndex: 5, title: "Fall yard cleanup", propertyType: "residential", propertyAddress: null, poNumber: null, billingContact: null,
+        items: [{ description: "Leaf removal + haul-away", quantity: 1, unitPrice: 150 }, { description: "Faucet winterizing", quantity: 1, unitPrice: 60 }],
+        discountAmount: 0, taxRatePct: TAX_RATE_PCT, depositAmount: 0, status: "expired",
+        sentDayOffset: -40, viewedDayOffset: null, respondedDayOffset: null, expiryDayOffset: -10, convertedRequestIndex: null,
+        terms: "Valid 30 days from send date.", internalNotes: "Expired unanswered — re-quote if client returns.", customerNotes: null },
+    ],
+
+    estimateTemplates: [
+      { name: "Water Heater Replacement", category: "Plumbing", categoryIndex: 0,
+        items: [{ description: "50-gal water heater", quantity: 1, unitPrice: 720 }, { description: "Labor — install (3 hrs)", quantity: 3, unitPrice: 50 }],
+        taxRatePct: TAX_RATE_PCT, terms: "Valid 30 days. 50% deposit required to schedule.", customerNotes: null, propertyType: "residential" },
+      { name: "Interior Room Painting", category: "Painting", categoryIndex: 3,
+        items: [{ description: "Paint + primer", quantity: 1, unitPrice: 185 }, { description: "Labor — painting (12 hrs)", quantity: 12, unitPrice: 50 }, { description: "Supplies + drop cloths", quantity: 1, unitPrice: 40 }],
+        taxRatePct: TAX_RATE_PCT, terms: "Valid 30 days. Two coats included; touch-up paint left with client.", customerNotes: null, propertyType: "residential" },
+      { name: "Deck Board Repair", category: "Carpentry", categoryIndex: 2,
+        items: [{ description: "Pressure-treated deck boards", quantity: 6, unitPrice: 28 }, { description: "Joists + hardware", quantity: 1, unitPrice: 92 }, { description: "Labor — deck repair (6 hrs)", quantity: 6, unitPrice: 50 }, { description: "Stain to match", quantity: 1, unitPrice: 50 }, { description: "Stain entire deck", quantity: 1, unitPrice: 150, optional: true }],
+        taxRatePct: TAX_RATE_PCT, terms: "Valid 30 days.", customerNotes: null, propertyType: "residential" },
     ],
   };
 }

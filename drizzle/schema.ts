@@ -322,3 +322,82 @@ export const recurringServiceInstances = mysqlTable("recurringServiceInstances",
 
 export type RecurringServiceInstance = typeof recurringServiceInstances.$inferSelect;
 export type InsertRecurringServiceInstance = typeof recurringServiceInstances.$inferInsert;
+
+/**
+ * Counters table — concurrency-safe numbering (Phase 1).
+ * One row per sequence (e.g. name "estimate"); the value is bumped inside
+ * a transaction holding a row lock (SELECT ... FOR UPDATE), so two
+ * simultaneous creates can never receive the same number. Do NOT copy
+ * the invoice pattern (count rows) for new sequences.
+ */
+export const counters = mysqlTable("counters", {
+  name: varchar("name", { length: 64 }).primaryKey(),
+  value: int("value").default(0).notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type Counter = typeof counters.$inferSelect;
+export type InsertCounter = typeof counters.$inferInsert;
+
+/**
+ * Estimates table (Phase 1) — quotes sent to clients.
+ * Line items are validated JSON (same pattern as invoices.items); see
+ * server/estimates.ts for the Zod schema and the money math. Optional
+ * (add-on) items are stored with the rest but excluded from the totals.
+ * Delivery is log/queue only until an email provider exists (Phase 2/7):
+ * deliveryStatus "queued" + deliveryNote record that.
+ */
+export const estimates = mysqlTable("estimates", {
+  id: int("id").autoincrement().primaryKey(),
+  estimateNumber: varchar("estimateNumber", { length: 50 }).notNull().unique(),
+  clientId: int("clientId").notNull().references(() => clients.id),
+  categoryId: int("categoryId"),
+  title: varchar("title", { length: 255 }).notNull(),
+  propertyAddress: text("propertyAddress"),
+  propertyType: mysqlEnum("propertyType", ["residential", "commercial"]).default("residential").notNull(),
+  poNumber: varchar("poNumber", { length: 100 }),
+  billingContact: varchar("billingContact", { length: 255 }),
+  lineItems: json("lineItems").$type<{ description: string; quantity: number; unitPrice: number; optional?: boolean }[]>(),
+  subtotal: decimal("subtotal", { precision: 10, scale: 2 }).notNull(),
+  discountAmount: decimal("discountAmount", { precision: 10, scale: 2 }).default("0.00").notNull(),
+  taxRate: decimal("taxRate", { precision: 5, scale: 2 }).default("0.00").notNull(),
+  taxAmount: decimal("taxAmount", { precision: 10, scale: 2 }).default("0.00").notNull(),
+  depositAmount: decimal("depositAmount", { precision: 10, scale: 2 }).default("0.00").notNull(),
+  total: decimal("total", { precision: 10, scale: 2 }).notNull(),
+  status: mysqlEnum("status", ["draft", "sent", "viewed", "approved", "declined", "expired", "converted"]).default("draft").notNull(),
+  expiryDate: timestamp("expiryDate"),
+  terms: text("terms"),
+  internalNotes: text("internalNotes"),
+  customerNotes: text("customerNotes"),
+  sentAt: timestamp("sentAt"),
+  viewedAt: timestamp("viewedAt"),
+  respondedAt: timestamp("respondedAt"),
+  convertedServiceRequestId: int("convertedServiceRequestId").references(() => serviceRequests.id),
+  deliveryStatus: varchar("deliveryStatus", { length: 50 }),
+  deliveryNote: text("deliveryNote"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type Estimate = typeof estimates.$inferSelect;
+export type InsertEstimate = typeof estimates.$inferInsert;
+
+/**
+ * Reusable estimate templates (Phase 1) — common jobs quoted repeatedly.
+ */
+export const estimateTemplates = mysqlTable("estimateTemplates", {
+  id: int("id").autoincrement().primaryKey(),
+  name: varchar("name", { length: 255 }).notNull(),
+  category: varchar("category", { length: 100 }),
+  categoryId: int("categoryId"),
+  lineItems: json("lineItems").$type<{ description: string; quantity: number; unitPrice: number; optional?: boolean }[]>(),
+  taxRate: decimal("taxRate", { precision: 5, scale: 2 }).default("0.00").notNull(),
+  terms: text("terms"),
+  customerNotes: text("customerNotes"),
+  propertyType: mysqlEnum("propertyType", ["residential", "commercial"]).default("residential").notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type EstimateTemplate = typeof estimateTemplates.$inferSelect;
+export type InsertEstimateTemplate = typeof estimateTemplates.$inferInsert;

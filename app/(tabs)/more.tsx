@@ -87,6 +87,12 @@ export default function MoreScreen() {
         {/* Financial */}
         <MenuSection title="Financial">
           <MenuItem
+            title="Estimates"
+            subtitle="Create and manage quotes"
+            icon="creditcard.fill"
+            onPress={() => router.push("/estimates" as any)}
+          />
+          <MenuItem
             title="Invoices"
             subtitle="Create and manage invoices"
             icon="creditcard.fill"

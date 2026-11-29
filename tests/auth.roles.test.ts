@@ -77,6 +77,25 @@ vi.mock("../server/db", () => {
     pauseRecurringService: fn(),
     resumeRecurringService: fn(),
     calculateNextServiceDate: fn(),
+    // Phase 1 — estimates (staff router)
+    getEstimates: fn(),
+    getEstimateById: fn(),
+    createEstimate: fn(),
+    updateEstimate: fn(),
+    deleteEstimate: fn(),
+    generateEstimateNumber: fn(),
+    sendEstimate: fn(),
+    markEstimateViewed: fn(),
+    respondToEstimate: fn(),
+    convertEstimate: fn(),
+    expireDueEstimates: fn(),
+    getUnansweredEstimates: fn(),
+    queueEstimateReminder: fn(),
+    getEstimateTemplates: fn(),
+    getEstimateTemplateById: fn(),
+    createEstimateTemplate: fn(),
+    updateEstimateTemplate: fn(),
+    deleteEstimateTemplate: fn(),
   };
 });
 
@@ -260,6 +279,19 @@ describe("auth roles — admin-only mutations", () => {
     { path: "recurringServices.delete", input: { id: 1 } },
     { path: "recurringServices.pause", input: { id: 1 } },
     { path: "recurringServices.resume", input: { id: 1 } },
+    { path: "estimates.create", input: { clientId: 1, title: "Job", lineItems: [{ description: "Work", quantity: 1, unitPrice: 10 }] } },
+    { path: "estimates.update", input: { id: 1, title: "Renamed" } },
+    { path: "estimates.delete", input: { id: 1 } },
+    { path: "estimates.send", input: { id: 1 } },
+    { path: "estimates.markViewed", input: { id: 1 } },
+    { path: "estimates.expire", input: { id: 1 } },
+    { path: "estimates.expireDue", input: undefined },
+    { path: "estimates.convert", input: { id: 1 } },
+    { path: "estimates.remind", input: { id: 1 } },
+    { path: "estimates.createFromTemplate", input: { templateId: 1, clientId: 1, title: "Job" } },
+    { path: "estimates.templates.create", input: { name: "Template", lineItems: [{ description: "Work", quantity: 1, unitPrice: 10 }] } },
+    { path: "estimates.templates.update", input: { id: 1, name: "Renamed" } },
+    { path: "estimates.templates.delete", input: { id: 1 } },
   ];
 
   it.each([

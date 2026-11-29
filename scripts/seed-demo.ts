@@ -25,6 +25,9 @@ import { eq, sql } from "drizzle-orm";
 import {
   businessSettings,
   clients,
+  counters,
+  estimates,
+  estimateTemplates,
   invoices,
   notificationPreferences,
   notifications,
@@ -40,6 +43,7 @@ import {
   users,
 } from "../drizzle/schema";
 import { getDb } from "../server/db";
+import { computeEstimateTotals } from "../server/estimates";
 import { hashPassword } from "../server/_core/passwords";
 import {
   atDay,
@@ -63,6 +67,9 @@ const TABLES_TO_CLEAR: { table: any; sqlName: string }[] = [
   { table: notificationPreferences, sqlName: "notificationPreferences" },
   { table: pushTokens, sqlName: "pushTokens" },
   { table: invoices, sqlName: "invoices" },
+  { table: estimates, sqlName: "estimates" },
+  { table: estimateTemplates, sqlName: "estimateTemplates" },
+  { table: counters, sqlName: "counters" },
   { table: serviceRequests, sqlName: "serviceRequests" },
   { table: recurringServices, sqlName: "recurringServices" },
   { table: scheduleSlots, sqlName: "scheduleSlots" },
@@ -289,6 +296,63 @@ async function main(): Promise<void> {
     recurringIds.push(result[0].insertId);
   }
 
+  // --- 8b. Estimate templates + estimates (Phase 1). Totals use the same
+  // integer-cents math as the live code (computeEstimateTotals). The
+  // converted estimate links to seeded request #1 (Marcus faucet job).
+  // The `estimate` counter is set to the estimate count so the next live
+  // number continues the sequence (EST-000007 after this seed).
+  for (const template of data.estimateTemplates) {
+    await conn.insert(estimateTemplates).values({
+      name: template.name,
+      category: template.category,
+      categoryId: categoryIds[template.categoryIndex],
+      lineItems: template.items,
+      taxRate: template.taxRatePct.toFixed(2),
+      terms: template.terms,
+      customerNotes: template.customerNotes,
+      propertyType: template.propertyType,
+    });
+  }
+  const estimateIds: number[] = [];
+  for (const est of data.estimates) {
+    const totals = computeEstimateTotals(est.items, {
+      discountAmount: est.discountAmount,
+      taxRatePct: est.taxRatePct,
+      depositAmount: est.depositAmount,
+    });
+    const result = await conn.insert(estimates).values({
+      estimateNumber: est.estimateNumber,
+      clientId: clientIds[est.clientIndex],
+      categoryId: categoryIds[est.categoryIndex],
+      title: est.title,
+      propertyAddress: est.propertyAddress ?? data.clients[est.clientIndex].address,
+      propertyType: est.propertyType,
+      poNumber: est.poNumber,
+      billingContact: est.billingContact,
+      lineItems: est.items,
+      subtotal: totals.subtotal,
+      discountAmount: totals.discountAmount,
+      taxRate: est.taxRatePct.toFixed(2),
+      taxAmount: totals.taxAmount,
+      depositAmount: totals.depositAmount,
+      total: totals.total,
+      status: est.status,
+      expiryDate: atDay(now, est.expiryDayOffset, 17, 0),
+      terms: est.terms,
+      internalNotes: est.internalNotes,
+      customerNotes: est.customerNotes,
+      sentAt: est.sentDayOffset === null ? null : atDay(now, est.sentDayOffset, 14, 0),
+      viewedAt: est.viewedDayOffset === null ? null : atDay(now, est.viewedDayOffset, 15, 0),
+      respondedAt: est.respondedDayOffset === null ? null : atDay(now, est.respondedDayOffset, 16, 0),
+      convertedServiceRequestId: est.convertedRequestIndex === null ? null : requestIds[est.convertedRequestIndex],
+      deliveryStatus: est.sentDayOffset === null ? null : "queued",
+      deliveryNote:
+        est.sentDayOffset === null ? null : "queued — email provider pending Phase 2/7",
+    });
+    estimateIds.push(result[0].insertId);
+  }
+  await conn.insert(counters).values({ name: "estimate", value: data.estimates.length });
+
   // --- 9. Notifications + notification preferences. ---
   const todayJob = requestIds[6]; // "Install new water heater", scheduled today
   const tomorrowJob = requestIds[7]; // "Install ceiling fan", scheduled tomorrow
@@ -353,6 +417,9 @@ async function main(): Promise<void> {
     { label: "payments", table: payments, sqlName: "payments" },
     { label: "recurringServices", table: recurringServices, sqlName: "recurringServices" },
     { label: "recurringServiceInstances", table: recurringServiceInstances, sqlName: "recurringServiceInstances" },
+    { label: "estimates", table: estimates, sqlName: "estimates" },
+    { label: "estimateTemplates", table: estimateTemplates, sqlName: "estimateTemplates" },
+    { label: "counters", table: counters, sqlName: "counters" },
     { label: "notifications", table: notifications, sqlName: "notifications" },
     { label: "notificationPreferences", table: notificationPreferences, sqlName: "notificationPreferences" },
     { label: "pushTokens", table: pushTokens, sqlName: "pushTokens" },
@@ -384,6 +451,7 @@ async function main(): Promise<void> {
     console.log(`[seed]   Portal client:        ${data.clients[clientIndex].email} / ${PORTAL_PASSWORD} (${data.clients[clientIndex].name})`);
   }
   console.log(`[seed]   Recurring service ids: ${recurringIds.join(", ")} (weekly lawn care = ${recurringIds[0]})`);
+  console.log(`[seed]   Estimate ids: ${estimateIds.join(", ")} (draft/sent/viewed/approved/declined/expired/converted; next number EST-000008)`);
 }
 
 // Run only when invoked directly (`pnpm seed` / `tsx scripts/seed-demo.ts`),

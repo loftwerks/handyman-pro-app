@@ -11,6 +11,7 @@ import { describe, it, expect } from "vitest";
 import {
   buildSeedData,
   EXPECTED_COUNTS,
+  ESTIMATE_STATUSES,
   INVOICE_STATUSES,
   invoiceTotals,
   isDevDatabaseUrl,
@@ -24,6 +25,7 @@ import {
   startOfToday,
   TAX_RATE_PCT,
 } from "../scripts/seed-demo-data";
+import { computeEstimateTotals } from "../server/estimates";
 
 // Fixed reference date: Sunday 2026-11-29 19:44 UTC (= 14:44 EST).
 const NOW = new Date("2026-11-29T19:44:00Z");
@@ -70,6 +72,8 @@ describe("buildSeedData invariants", () => {
     expect(data.invoices.length).toBe(EXPECTED_COUNTS.invoices);
     expect(data.recurring.length).toBe(EXPECTED_COUNTS.recurringServices);
     expect(data.portalClientIndexes.length).toBe(EXPECTED_COUNTS.portalAccounts);
+    expect(data.estimates.length).toBe(EXPECTED_COUNTS.estimates);
+    expect(data.estimateTemplates.length).toBe(EXPECTED_COUNTS.estimateTemplates);
     // 1 owner + 4 technicians
     expect(1 + data.technicianUsers.length).toBe(EXPECTED_COUNTS.users);
     // schedule slots: one per scheduled/in_progress request with a technician
@@ -175,5 +179,58 @@ describe("buildSeedData invariants", () => {
         expect(data.requests[inv.requestIndex].clientIndex).toBe(inv.clientIndex);
       }
     }
+  });
+
+  it("covers every estimate status with valid totals math", () => {
+    const statuses = new Set(data.estimates.map((e) => e.status));
+    for (const status of ESTIMATE_STATUSES) expect(statuses.has(status)).toBe(true);
+    for (const est of data.estimates) {
+      const totals = computeEstimateTotals(est.items, {
+        discountAmount: est.discountAmount,
+        taxRatePct: est.taxRatePct,
+        depositAmount: est.depositAmount,
+      });
+      const lineSum = est.items
+        .filter((item) => !item.optional)
+        .reduce((sum, item) => sum + item.quantity * item.unitPrice, 0);
+      expect(Number(totals.subtotal)).toBeCloseTo(lineSum, 2);
+      expect(Number(totals.total)).toBeCloseTo(
+        Number(totals.subtotal) - Number(totals.discountAmount) + Number(totals.taxAmount),
+        2,
+      );
+      expect(est.clientIndex).toBeLessThan(data.clients.length);
+      expect(est.categoryIndex).toBeLessThan(data.categories.length);
+      if (est.convertedRequestIndex !== null) {
+        expect(data.requests[est.convertedRequestIndex].clientIndex).toBe(est.clientIndex);
+      }
+    }
+  });
+
+  it("has a commercial approved estimate with PO + billing contact, and an aged unanswered sent estimate", () => {
+    const commercial = data.estimates.find((e) => e.propertyType === "commercial");
+    expect(commercial).toBeDefined();
+    expect(commercial?.status).toBe("approved");
+    expect(commercial?.poNumber).toMatch(/^PO-/);
+    expect(commercial?.billingContact).toContain("property manager");
+    expect(commercial?.depositAmount).toBeGreaterThan(0);
+    const unanswered = data.estimates.filter(
+      (e) => (e.status === "sent" || e.status === "viewed") && e.respondedDayOffset === null,
+    );
+    expect(unanswered.length).toBe(2);
+    expect(unanswered.some((e) => e.sentDayOffset !== null && e.sentDayOffset <= -9)).toBe(true);
+    const converted = data.estimates.find((e) => e.status === "converted");
+    expect(converted?.convertedRequestIndex).toBe(0);
+  });
+
+  it("has estimate templates with valid items, one with an optional add-on", () => {
+    expect(data.estimateTemplates.length).toBe(3);
+    for (const template of data.estimateTemplates) {
+      expect(template.items.length).toBeGreaterThan(0);
+      expect(template.categoryIndex).toBeLessThan(data.categories.length);
+      const totals = computeEstimateTotals(template.items, { taxRatePct: template.taxRatePct });
+      expect(Number(totals.total)).toBeGreaterThan(0);
+    }
+    const deck = data.estimateTemplates.find((t) => t.name === "Deck Board Repair");
+    expect(deck?.items.some((item) => item.optional === true)).toBe(true);
   });
 });

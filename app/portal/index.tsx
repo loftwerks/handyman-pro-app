@@ -93,6 +93,9 @@ export default function CustomerPortalScreen() {
   const { data: invoices } = trpc.portal.myInvoices.useQuery(undefined, {
     enabled: !!portalToken,
   });
+  const { data: estimates } = trpc.portal.myEstimates.useQuery(undefined, {
+    enabled: !!portalToken,
+  });
 
   const loginMutation = trpc.portal.login.useMutation({
     onSuccess: async (result) => {
@@ -102,6 +105,7 @@ export default function CustomerPortalScreen() {
       await utils.portal.me.invalidate();
       await utils.portal.myRequests.invalidate();
       await utils.portal.myInvoices.invalidate();
+      await utils.portal.myEstimates.invalidate();
     },
     onError: () => {
       // Generic message: the server never says whether the email exists.
@@ -127,6 +131,7 @@ export default function CustomerPortalScreen() {
     await utils.portal.me.invalidate();
     await utils.portal.myRequests.invalidate();
     await utils.portal.myInvoices.invalidate();
+    await utils.portal.myEstimates.invalidate();
   };
 
   // A stored token that the server rejects (expired/revoked) drops back to login.
@@ -138,6 +143,8 @@ export default function CustomerPortalScreen() {
   }, [portalToken, clientLoading, client]);
 
   const pendingInvoices = invoices?.filter((i) => i.status === "sent" || i.status === "overdue") || [];
+  const awaitingEstimates =
+    estimates?.filter((e) => e.status === "sent" || e.status === "viewed") || [];
   const upcomingRequests = requests?.filter((r) => r.status === "scheduled" || r.status === "new") || [];
   const pastRequests = requests?.filter((r) => r.status === "completed" || r.status === "cancelled") || [];
 
@@ -311,6 +318,50 @@ export default function CustomerPortalScreen() {
             ))}
           </View>
         )}
+
+        {/* My Estimates */}
+        <View className="px-4 py-4 border-b border-border">
+          <Text className="text-sm font-semibold text-muted uppercase tracking-wide mb-3">
+            My Estimates
+          </Text>
+          {awaitingEstimates.length > 0 ? (
+            awaitingEstimates.map((estimate) => (
+              <Pressable
+                key={estimate.id}
+                onPress={() => router.push(`/portal/estimate/${estimate.id}` as any)}
+                style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+                className="flex-row items-center bg-primary/10 rounded-xl p-4 mb-2"
+              >
+                <IconSymbol name="doc.text.fill" size={24} color={colors.primary} />
+                <View className="flex-1 ml-3">
+                  <Text className="text-base font-semibold text-foreground" numberOfLines={1}>
+                    {estimate.title || `Estimate ${estimate.estimateNumber || `#${estimate.id}`}`}
+                  </Text>
+                  <Text className="text-sm text-muted">
+                    ${parseFloat(estimate.total ?? "0").toFixed(2)} · awaiting your response
+                  </Text>
+                </View>
+                <Text className="text-sm font-semibold text-primary">Review</Text>
+              </Pressable>
+            ))
+          ) : (
+            <Pressable
+              onPress={() => router.push("/portal/estimates" as any)}
+              style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+              className="flex-row items-center rounded-xl p-4"
+            >
+              <IconSymbol name="doc.text.fill" size={24} color={colors.muted} />
+              <View className="flex-1 ml-3">
+                <Text className="text-base text-muted">
+                  {estimates && estimates.length > 0
+                    ? "No estimates awaiting your response"
+                    : "No estimates yet"}
+                </Text>
+              </View>
+              <Text className="text-sm font-semibold text-primary">View all</Text>
+            </Pressable>
+          )}
+        </View>
 
         {/* Upcoming Appointments */}
         <View className="px-4 py-4 border-b border-border">

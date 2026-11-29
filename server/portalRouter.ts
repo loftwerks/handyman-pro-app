@@ -7,7 +7,7 @@ import { getSessionCookieOptions } from "./_core/cookies";
 import { signPortalToken, verifyPortalToken } from "./_core/portalAuth";
 import { hashPassword, verifyPassword } from "./_core/passwords";
 import type { TrpcContext } from "./_core/context";
-import type { Client } from "../drizzle/schema";
+import type { Client, Estimate } from "../drizzle/schema";
 import * as db from "./db";
 import * as portalDb from "./portalDb";
 
@@ -85,6 +85,147 @@ function forbidden(): never {
   throw new TRPCError({ code: "FORBIDDEN", message: "You can only access your own records" });
 }
 
+// ---------------------------------------------------------------------------
+// Estimates — portal-safe view (Phase 1).
+//
+// The estimates table + staff db functions live in server/db.ts (estimates
+// engineer). The portal router only ever touches them through the shared
+// db functions — getEstimates / getEstimateById / markEstimateViewed /
+// respondToEstimate — which enforce the transition table in
+// server/estimates.ts. The staff tRPC `estimates.markViewed` procedure is
+// admin-only and is NOT used here; the portal calls the shared db function
+// directly (same implementation, portal auth instead of staff auth).
+//
+// The portal never sees staff-only columns (internalNotes, delivery
+// status/note). Optional (add-on) line items are split out of the stored
+// lineItems array (they carry `optional: true` and are excluded from the
+// totals) and their totals are computed here, since the stored items carry
+// no `total` field. The schema has no declineReason / change-request
+// columns and no invoice link in Phase 1 (conversion creates a job only),
+// so those fields read as null; decline reasons and change requests are
+// recorded for the office as admin notifications (see notifyOffice).
+// ---------------------------------------------------------------------------
+
+export type PortalEstimateLineItem = {
+  description: string;
+  quantity: number;
+  unitPrice: number;
+  total: number;
+};
+
+/** Customer-facing estimate shape: only fields the portal may show. */
+export type PortalEstimate = {
+  id: number;
+  estimateNumber: string;
+  clientId: number;
+  serviceRequestId: number | null;
+  invoiceId: null;
+  title: string;
+  propertyAddress: string | null;
+  propertyType: string;
+  status: Estimate["status"];
+  lineItems: PortalEstimateLineItem[];
+  optionalItems: PortalEstimateLineItem[];
+  subtotal: string;
+  discountAmount: string;
+  taxRate: string;
+  taxAmount: string;
+  total: string;
+  depositAmount: string;
+  expiresAt: Date | null;
+  terms: string | null;
+  customerNotes: string | null;
+  sentAt: Date | null;
+  viewedAt: Date | null;
+  respondedAt: Date | null;
+  declineReason: null;
+  changeRequestMessage: null;
+  changeRequestedAt: null;
+  createdAt: Date;
+  updatedAt: Date;
+};
+
+export function toPortalEstimate(estimate: Estimate): PortalEstimate {
+  // Drizzle returns json() columns as strings on some read paths (the
+  // estimates engineer's db getters normalize, but stay defensive here):
+  // accept either a parsed array or a JSON string.
+  let rawItems: unknown = estimate.lineItems;
+  if (typeof rawItems === "string" && rawItems.trim() !== "") {
+    try {
+      rawItems = JSON.parse(rawItems);
+    } catch {
+      rawItems = [];
+    }
+  }
+  const stored = (Array.isArray(rawItems) ? rawItems : []) as {
+    description: string;
+    quantity: number;
+    unitPrice: number;
+    optional?: boolean;
+  }[];
+  const withTotal = (item: (typeof stored)[number]): PortalEstimateLineItem => ({
+    description: item.description,
+    quantity: item.quantity,
+    unitPrice: item.unitPrice,
+    total: Math.round(item.quantity * item.unitPrice * 100) / 100,
+  });
+  return {
+    id: estimate.id,
+    estimateNumber: estimate.estimateNumber,
+    clientId: estimate.clientId,
+    serviceRequestId: estimate.convertedServiceRequestId,
+    invoiceId: null,
+    title: estimate.title,
+    propertyAddress: estimate.propertyAddress,
+    propertyType: estimate.propertyType,
+    status: estimate.status,
+    lineItems: stored.filter((item) => !item.optional).map(withTotal),
+    optionalItems: stored.filter((item) => item.optional).map(withTotal),
+    subtotal: estimate.subtotal,
+    discountAmount: estimate.discountAmount,
+    taxRate: estimate.taxRate,
+    taxAmount: estimate.taxAmount,
+    total: estimate.total,
+    depositAmount: estimate.depositAmount,
+    expiresAt: estimate.expiryDate,
+    terms: estimate.terms,
+    customerNotes: estimate.customerNotes,
+    sentAt: estimate.sentAt,
+    viewedAt: estimate.viewedAt,
+    respondedAt: estimate.respondedAt,
+    declineReason: null,
+    changeRequestMessage: null,
+    changeRequestedAt: null,
+    createdAt: estimate.createdAt,
+    updatedAt: estimate.updatedAt,
+  };
+}
+
+/**
+ * The business owner (admin user id 1, Dana Owner — see Phase 0 runbook).
+ * Estimate decline reasons and change requests are recorded for the office
+ * as admin notifications: the schema has no declineReason / change-message
+ * columns, and notifications are the app's existing event channel (the
+ * staff estimates flow already notifies on send and reminders). Admins see
+ * all notifications, so the office sees these in-app. A durable
+ * decline-reason / change-message column (or events table) is a follow-up
+ * for the estimates engineer — see phase1-portal-notes.md.
+ */
+const OFFICE_ADMIN_USER_ID = 1;
+
+async function notifyOffice(params: { title: string; message: string; estimateId: number }) {
+  console.log(`[Estimate] ${params.title}: ${params.message}`);
+  await db.createNotification({
+    recipientType: "admin",
+    recipientId: OFFICE_ADMIN_USER_ID,
+    type: "status_update",
+    title: params.title,
+    message: params.message,
+    relatedEntityType: "estimate",
+    relatedEntityId: params.estimateId,
+  });
+}
+
 export const portalRouter = router({
   login: publicProcedure
     .input(z.object({ email: z.string().email(), password: z.string().min(1) }))
@@ -138,6 +279,106 @@ export const portalRouter = router({
     if (invoice.clientId !== (ctx as PortalContext).portalClient.clientId) forbidden();
     return invoice;
   }),
+
+  // --- Estimates (Phase 1, portal side) ---------------------------------
+  // Ownership is enforced on every procedure: the row's clientId must match
+  // the portal JWT's clientId, including direct API calls. State transitions
+  // are enforced by the shared db functions (transition table in
+  // server/estimates.ts): approve/decline only from sent/viewed, and a
+  // change request only from sent/viewed with the status left untouched.
+
+  myEstimates: portalProcedure.query(async ({ ctx }) => {
+    const rows = await db.getEstimates({
+      clientId: (ctx as PortalContext).portalClient.clientId,
+    });
+    return rows.map(toPortalEstimate);
+  }),
+
+  estimateById: portalProcedure.input(z.object({ id: z.number() })).query(async ({ ctx, input }) => {
+    const estimate = await db.getEstimateById(input.id);
+    if (!estimate) {
+      throw new TRPCError({ code: "NOT_FOUND", message: "Estimate not found" });
+    }
+    if (estimate.clientId !== (ctx as PortalContext).portalClient.clientId) forbidden();
+    // Viewed event: opening the detail flips sent -> viewed via the shared
+    // db function (idempotent; already-viewed rows are not re-stamped).
+    if (estimate.status === "sent") {
+      const viewed = await db.markEstimateViewed(estimate.id);
+      if (!viewed) {
+        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Could not record estimate view" });
+      }
+      return toPortalEstimate(viewed);
+    }
+    return toPortalEstimate(estimate);
+  }),
+
+  approveEstimate: portalProcedure
+    .input(z.object({ id: z.number() }))
+    .mutation(async ({ ctx, input }) => {
+      const estimate = await db.getEstimateById(input.id);
+      if (!estimate) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Estimate not found" });
+      }
+      if (estimate.clientId !== (ctx as PortalContext).portalClient.clientId) forbidden();
+      // respondToEstimate enforces sent/viewed -> approved (BAD_REQUEST
+      // otherwise) and records respondedAt. Conversion to a job is a
+      // separate staff action (estimates.convert).
+      const updated = await db.respondToEstimate(estimate.id, "approved");
+      if (!updated) {
+        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Could not approve estimate" });
+      }
+      return toPortalEstimate(updated);
+    }),
+
+  declineEstimate: portalProcedure
+    .input(z.object({ id: z.number(), reason: z.string().trim().min(1).max(1000) }))
+    .mutation(async ({ ctx, input }) => {
+      const estimate = await db.getEstimateById(input.id);
+      if (!estimate) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Estimate not found" });
+      }
+      if (estimate.clientId !== (ctx as PortalContext).portalClient.clientId) forbidden();
+      const updated = await db.respondToEstimate(estimate.id, "declined");
+      if (!updated) {
+        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Could not decline estimate" });
+      }
+      await notifyOffice({
+        title: "Estimate declined",
+        message:
+          `Client declined estimate ${estimate.estimateNumber} (${estimate.title}) — ` +
+          `reason: ${input.reason}`,
+        estimateId: estimate.id,
+      });
+      return toPortalEstimate(updated);
+    }),
+
+  requestChanges: portalProcedure
+    .input(z.object({ id: z.number(), message: z.string().trim().min(1).max(2000) }))
+    .mutation(async ({ ctx, input }) => {
+      const estimate = await db.getEstimateById(input.id);
+      if (!estimate) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Estimate not found" });
+      }
+      if (estimate.clientId !== (ctx as PortalContext).portalClient.clientId) forbidden();
+      if (estimate.status !== "sent" && estimate.status !== "viewed") {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `Only a sent or viewed estimate can have changes requested (current status: ${estimate.status})`,
+        });
+      }
+      // Status stays sent/viewed and respondedAt is NOT set: a change
+      // request is not a decline and the estimate still awaits an office
+      // reply, so dashboard "unanswered" follow-up keeps surfacing it.
+      // The message is recorded for the office as an admin notification.
+      await notifyOffice({
+        title: "Estimate change requested",
+        message:
+          `Client requested changes to estimate ${estimate.estimateNumber} (${estimate.title}): ` +
+          input.message,
+        estimateId: estimate.id,
+      });
+      return toPortalEstimate(estimate);
+    }),
 
   createRequest: portalProcedure
     .input(

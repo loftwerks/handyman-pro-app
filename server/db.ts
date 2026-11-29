@@ -44,8 +44,23 @@ import {
   recurringServiceInstances,
   InsertRecurringServiceInstance,
   RecurringServiceInstance,
+  counters,
+  estimates,
+  InsertEstimate,
+  Estimate,
+  estimateTemplates,
+  InsertEstimateTemplate,
+  EstimateTemplate,
 } from "../drizzle/schema";
 import { ENV } from "./_core/env";
+import {
+  ageInDays,
+  assertEstimateTransition,
+  buildServiceRequestFromEstimate,
+  formatEstimateNumber,
+  parseEstimateLineItems,
+  type EstimateStatus,
+} from "./estimates";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 
@@ -539,6 +554,7 @@ export async function getDashboardStats() {
       revenueToday: "0.00",
       revenueThisWeek: "0.00",
       revenueThisMonth: "0.00",
+      unansweredEstimates: 0,
     };
   }
 
@@ -584,6 +600,7 @@ export async function getDashboardStats() {
     revenueTodayResult,
     revenueWeekResult,
     revenueMonthResult,
+    unansweredEstimatesResult,
   ] = await Promise.all([
     db
       .select({ count: sql<number>`COUNT(*)` })
@@ -601,6 +618,10 @@ export async function getDashboardStats() {
     sumPaidInvoicesBetween(startOfToday, startOfTomorrow),
     sumPaidInvoicesBetween(startOfWeek, startOfTomorrow),
     sumPaidInvoicesBetween(startOfMonth, startOfNextMonth),
+    db
+      .select({ count: sql<number>`COUNT(*)` })
+      .from(estimates)
+      .where(or(eq(estimates.status, "sent"), eq(estimates.status, "viewed"))),
   ]);
 
   return {
@@ -611,6 +632,7 @@ export async function getDashboardStats() {
     revenueToday: formatMoney(revenueTodayResult[0]?.total),
     revenueThisWeek: formatMoney(revenueWeekResult[0]?.total),
     revenueThisMonth: formatMoney(revenueMonthResult[0]?.total),
+    unansweredEstimates: unansweredEstimatesResult[0]?.count || 0,
   };
 }
 
@@ -1363,4 +1385,339 @@ export async function processRecurringServices(): Promise<{ examined: number; ge
   }
 
   return { examined: activeRecurring.length, generated, errors };
+}
+
+// ============ ESTIMATES FUNCTIONS (Phase 1) ============
+// Status transitions live in server/estimates.ts (ESTIMATE_TRANSITIONS);
+// every state-changing function below enforces them. Money totals are
+// always computed by the caller via computeEstimateTotals — never trusted
+// from client input.
+
+/**
+ * Concurrency-safe quote number. A transaction holds a row lock on the
+ * `estimate` counter row (SELECT ... FOR UPDATE) while it increments, so
+ * two simultaneous creates can never receive the same number. This
+ * deliberately does NOT count rows (the invoice-number pattern is unsafe
+ * under concurrency).
+ */
+export async function generateEstimateNumber(): Promise<string> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const next = await db.transaction(async (tx) => {
+    const rows = await tx.select().from(counters).where(eq(counters.name, "estimate")).for("update");
+    if (rows.length === 0) {
+      await tx.insert(counters).values({ name: "estimate", value: 1 });
+      return 1;
+    }
+    const nextValue = (rows[0].value ?? 0) + 1;
+    await tx.update(counters).set({ value: nextValue }).where(eq(counters.name, "estimate"));
+    return nextValue;
+  });
+  return formatEstimateNumber(next);
+}
+
+export async function getEstimates(filters?: { status?: string; clientId?: number }) {
+  const db = await getDb();
+  if (!db) return [];
+
+  const conditions = [];
+  if (filters?.status) {
+    conditions.push(eq(estimates.status, filters.status as EstimateStatus));
+  }
+  if (filters?.clientId) {
+    conditions.push(eq(estimates.clientId, filters.clientId));
+  }
+
+  const rows =
+    conditions.length > 0
+      ? await db.select().from(estimates).where(and(...conditions)).orderBy(desc(estimates.createdAt))
+      : await db.select().from(estimates).orderBy(desc(estimates.createdAt));
+  return rows.map(normalizeEstimateRow);
+}
+
+export async function getEstimateById(id: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db.select().from(estimates).where(eq(estimates.id, id)).limit(1);
+  return result.length > 0 ? normalizeEstimateRow(result[0]) : undefined;
+}
+
+/** Drizzle returns json() columns as strings — normalize lineItems to an array on read. */
+function normalizeEstimateRow<T extends { lineItems?: unknown }>(row: T): T {
+  return { ...row, lineItems: parseEstimateLineItems((row as { lineItems?: unknown }).lineItems) };
+}
+
+/** Same normalization for template rows. */
+function normalizeTemplateRow<T extends { lineItems?: unknown }>(row: T): T {
+  return { ...row, lineItems: parseEstimateLineItems((row as { lineItems?: unknown }).lineItems) };
+}
+
+export async function createEstimate(data: InsertEstimate) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const result = await db.insert(estimates).values(data);
+  return result[0].insertId;
+}
+
+export async function updateEstimate(id: number, data: Partial<InsertEstimate>) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.update(estimates).set(data).where(eq(estimates.id, id));
+}
+
+export async function deleteEstimate(id: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.delete(estimates).where(eq(estimates.id, id));
+}
+
+/**
+ * Send an estimate (draft -> sent). NO real email is sent — no provider
+ * exists. The send is logged and queued: sentAt + deliveryStatus
+ * "queued" + a delivery note, plus a notification row for the client so
+ * the event is visible in-app. Phase 2/7 replaces the queue with real
+ * email delivery.
+ */
+export async function sendEstimate(id: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const estimate = await getEstimateById(id);
+  if (!estimate) throw new Error(`Estimate ${id} not found`);
+  assertEstimateTransition(estimate.status as EstimateStatus, "sent");
+
+  await db
+    .update(estimates)
+    .set({
+      status: "sent",
+      sentAt: new Date(),
+      deliveryStatus: "queued",
+      deliveryNote: "queued — email provider pending Phase 2/7",
+    })
+    .where(eq(estimates.id, id));
+
+  console.log(
+    `[Estimate] ${estimate.estimateNumber} sent to client ${estimate.clientId} (queued — email provider pending Phase 2/7)`,
+  );
+  await createNotification({
+    recipientType: "client",
+    recipientId: estimate.clientId,
+    type: "status_update",
+    title: "New Estimate",
+    message: `Estimate ${estimate.estimateNumber} (${estimate.title}) — $${estimate.total} — has been sent to you.`,
+    relatedEntityType: "estimate",
+    relatedEntityId: id,
+  });
+  return getEstimateById(id);
+}
+
+/** Record a customer view (sent -> viewed). Idempotent for already-viewed estimates. */
+export async function markEstimateViewed(id: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const estimate = await getEstimateById(id);
+  if (!estimate) throw new Error(`Estimate ${id} not found`);
+  if (estimate.status === "viewed") return estimate;
+  assertEstimateTransition(estimate.status as EstimateStatus, "viewed");
+
+  await db.update(estimates).set({ status: "viewed", viewedAt: new Date() }).where(eq(estimates.id, id));
+  return getEstimateById(id);
+}
+
+/**
+ * Customer response to an estimate (sent/viewed -> approved/declined).
+ * Called by the portal router (portal engineer owns that procedure);
+ * the staff router deliberately has no approve/decline procedure.
+ */
+export async function respondToEstimate(id: number, decision: "approved" | "declined") {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const estimate = await getEstimateById(id);
+  if (!estimate) throw new Error(`Estimate ${id} not found`);
+  assertEstimateTransition(estimate.status as EstimateStatus, decision);
+
+  await db
+    .update(estimates)
+    .set({ status: decision, respondedAt: new Date() })
+    .where(eq(estimates.id, id));
+  return getEstimateById(id);
+}
+
+/**
+ * Convert an approved estimate into a job — atomically. The estimate row
+ * is locked, the transition is enforced, the serviceRequest is created
+ * from the estimate's line items/totals via buildServiceRequestFromEstimate
+ * (identical, no re-entry), and the estimate is marked converted with the
+ * link both ways. No invoice is created here (Phase 2).
+ */
+export async function convertEstimate(id: number): Promise<{ estimateId: number; serviceRequestId: number }> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  return db.transaction(async (tx) => {
+    const rows = await tx.select().from(estimates).where(eq(estimates.id, id)).for("update");
+    const estimate = rows[0];
+    if (!estimate) throw new Error(`Estimate ${id} not found`);
+    assertEstimateTransition(estimate.status as EstimateStatus, "converted");
+
+    const job = buildServiceRequestFromEstimate({
+      id: estimate.id,
+      estimateNumber: estimate.estimateNumber,
+      clientId: estimate.clientId,
+      title: estimate.title,
+      // Raw tx row: json() columns arrive as strings (see parseEstimateLineItems).
+      lineItems: parseEstimateLineItems(estimate.lineItems),
+      subtotal: estimate.subtotal,
+      discountAmount: estimate.discountAmount,
+      taxAmount: estimate.taxAmount,
+      total: estimate.total,
+      propertyAddress: estimate.propertyAddress,
+      internalNotes: estimate.internalNotes,
+      customerNotes: estimate.customerNotes,
+    });
+    const result = await tx.insert(serviceRequests).values(job);
+    const serviceRequestId = result[0].insertId;
+    await tx
+      .update(estimates)
+      .set({ status: "converted", convertedServiceRequestId: serviceRequestId })
+      .where(eq(estimates.id, id));
+    return { estimateId: id, serviceRequestId };
+  });
+}
+
+/** Expire every sent/viewed estimate whose expiry date has passed. Returns the expired ids. */
+export async function expireDueEstimates(): Promise<number[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  const now = new Date();
+  const due = await db
+    .select()
+    .from(estimates)
+    .where(
+      and(
+        or(eq(estimates.status, "sent"), eq(estimates.status, "viewed")),
+        lte(estimates.expiryDate, now),
+      ),
+    );
+  for (const estimate of due) {
+    await db.update(estimates).set({ status: "expired" }).where(eq(estimates.id, estimate.id));
+  }
+  return due.map((estimate) => estimate.id);
+}
+
+export interface UnansweredEstimate extends Estimate {
+  /** Whole days since the estimate was sent. */
+  ageDays: number;
+}
+
+/** Sent/viewed estimates with no customer response, oldest first. */
+export async function getUnansweredEstimates(): Promise<UnansweredEstimate[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  const rows = await db
+    .select()
+    .from(estimates)
+    .where(or(eq(estimates.status, "sent"), eq(estimates.status, "viewed")))
+    .orderBy(estimates.sentAt);
+  return rows.map((row) => ({
+    ...normalizeEstimateRow(row),
+    ageDays: ageInDays(row.sentAt ?? row.createdAt),
+  }));
+}
+
+/**
+ * Queue a follow-up reminder for an unanswered estimate (log/queue only —
+ * no real email/SMS until a provider exists). Deduped to one reminder per
+ * estimate per day.
+ */
+export async function queueEstimateReminder(id: number): Promise<{ sent: boolean; reason?: string }> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const estimate = await getEstimateById(id);
+  if (!estimate) throw new Error(`Estimate ${id} not found`);
+  if (estimate.status !== "sent" && estimate.status !== "viewed") {
+    throw new Error(`Cannot remind on an estimate with status "${estimate.status}"`);
+  }
+
+  const startOfDay = new Date();
+  startOfDay.setHours(0, 0, 0, 0);
+  // Dedupe on the reminder's own title: the original send notification is
+  // also a status_update for this estimate, so it must not count.
+  const reminderToday = await db
+    .select({ count: sql<number>`COUNT(*)` })
+    .from(notifications)
+    .where(
+      and(
+        eq(notifications.relatedEntityType, "estimate"),
+        eq(notifications.relatedEntityId, id),
+        eq(notifications.title, "Estimate Follow-up"),
+        gte(notifications.createdAt, startOfDay),
+      ),
+    );
+  if ((reminderToday[0]?.count || 0) > 0) {
+    return { sent: false, reason: "reminder already queued today" };
+  }
+
+  console.log(
+    `[Estimate] Reminder queued for ${estimate.estimateNumber} (client ${estimate.clientId}) — email provider pending Phase 2/7`,
+  );
+  await createNotification({
+    recipientType: "client",
+    recipientId: estimate.clientId,
+    type: "status_update",
+    title: "Estimate Follow-up",
+    message: `Reminder: estimate ${estimate.estimateNumber} (${estimate.title}) — $${estimate.total} — is still waiting for your response.`,
+    relatedEntityType: "estimate",
+    relatedEntityId: id,
+  });
+  return { sent: true };
+}
+
+// ============ ESTIMATE TEMPLATE FUNCTIONS (Phase 1) ============
+export async function getEstimateTemplates() {
+  const db = await getDb();
+  if (!db) return [];
+
+  const rows = await db.select().from(estimateTemplates).orderBy(estimateTemplates.name);
+  return rows.map(normalizeTemplateRow);
+}
+
+export async function getEstimateTemplateById(id: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db.select().from(estimateTemplates).where(eq(estimateTemplates.id, id)).limit(1);
+  return result.length > 0 ? normalizeTemplateRow(result[0]) : undefined;
+}
+
+export async function createEstimateTemplate(data: InsertEstimateTemplate) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const result = await db.insert(estimateTemplates).values(data);
+  return result[0].insertId;
+}
+
+export async function updateEstimateTemplate(id: number, data: Partial<InsertEstimateTemplate>) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.update(estimateTemplates).set(data).where(eq(estimateTemplates.id, id));
+}
+
+export async function deleteEstimateTemplate(id: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.delete(estimateTemplates).where(eq(estimateTemplates.id, id));
 }

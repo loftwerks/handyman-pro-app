@@ -201,6 +201,12 @@ export default function DashboardScreen() {
               color={colors.success}
             />
             <StatCard
+              title="Unanswered quotes"
+              value={stats?.unansweredEstimates || 0}
+              icon="clock.fill"
+              color={colors.warning}
+            />
+            <StatCard
               title="Revenue today"
               value={formatMoney(stats?.revenueToday)}
               icon="dollarsign.circle.fill"

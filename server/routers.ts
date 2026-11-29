@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { COOKIE_NAME, NOT_ADMIN_ERR_MSG, ONE_YEAR_MS } from "../shared/const.js";
-import type { User } from "../drizzle/schema";
+import type { InsertEstimate, User } from "../drizzle/schema";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { verifyPassword } from "./_core/passwords";
 import { sdk } from "./_core/sdk";
@@ -9,11 +9,111 @@ import { systemRouter } from "./_core/systemRouter";
 import { portalRouter } from "./portalRouter";
 import { adminProcedure, protectedProcedure, publicProcedure, router } from "./_core/trpc";
 import * as db from "./db";
+import {
+  assertEstimateTransition,
+  computeEstimateTotals,
+  estimateLineItemSchema,
+  type EstimateLineItem,
+  type EstimateStatus,
+} from "./estimates";
 
 // ---------- Auth scoping helpers (Phase 0) ----------
 
 function forbidden(): never {
   throw new TRPCError({ code: "FORBIDDEN", message: NOT_ADMIN_ERR_MSG });
+}
+
+// ---------- Estimates helpers (Phase 1) ----------
+
+/** Shared money/line-item fields for estimate create. */
+const estimateFieldsInput = z.object({
+  clientId: z.number(),
+  categoryId: z.number().optional().nullable(),
+  title: z.string().min(1).max(255),
+  propertyAddress: z.string().optional().nullable(),
+  propertyType: z.enum(["residential", "commercial"]).optional(),
+  poNumber: z.string().max(100).optional().nullable(),
+  billingContact: z.string().max(255).optional().nullable(),
+  lineItems: z.array(estimateLineItemSchema).min(1),
+  discountAmount: z.number().min(0).optional(),
+  taxRate: z.number().min(0).max(100).optional(),
+  depositAmount: z.number().min(0).optional(),
+  expiryDate: z.string().optional().nullable(),
+  terms: z.string().optional().nullable(),
+  internalNotes: z.string().optional().nullable(),
+  customerNotes: z.string().optional().nullable(),
+});
+
+/** Update input: same fields, all optional except id. */
+const estimateUpdateInput = z.object({
+  id: z.number(),
+  categoryId: z.number().optional().nullable(),
+  title: z.string().min(1).max(255).optional(),
+  propertyAddress: z.string().optional().nullable(),
+  propertyType: z.enum(["residential", "commercial"]).optional(),
+  poNumber: z.string().max(100).optional().nullable(),
+  billingContact: z.string().max(255).optional().nullable(),
+  lineItems: z.array(estimateLineItemSchema).min(1).optional(),
+  discountAmount: z.number().min(0).optional(),
+  taxRate: z.number().min(0).max(100).optional(),
+  depositAmount: z.number().min(0).optional(),
+  expiryDate: z.string().optional().nullable(),
+  terms: z.string().optional().nullable(),
+  internalNotes: z.string().optional().nullable(),
+  customerNotes: z.string().optional().nullable(),
+});
+
+type EstimateMoneyInput = {
+  lineItems: EstimateLineItem[];
+  discountAmount?: number;
+  taxRate?: number;
+  depositAmount?: number;
+};
+
+/** Validate line items (applies the optional=false default) and compute server-side totals. */
+function totalsForEstimateInput(input: EstimateMoneyInput) {
+  const items = input.lineItems.map((item) => estimateLineItemSchema.parse(item));
+  const totals = computeEstimateTotals(items, {
+    discountAmount: input.discountAmount ?? 0,
+    taxRatePct: input.taxRate ?? 0,
+    depositAmount: input.depositAmount ?? 0,
+  });
+  return { items, totals };
+}
+
+/** Map router input fields to InsertEstimate columns (money/totals handled by the caller). */
+function estimateDbFields(input: {
+  clientId?: number;
+  categoryId?: number | null;
+  title?: string;
+  propertyAddress?: string | null;
+  propertyType?: "residential" | "commercial";
+  poNumber?: string | null;
+  billingContact?: string | null;
+  expiryDate?: string | null;
+  terms?: string | null;
+  internalNotes?: string | null;
+  customerNotes?: string | null;
+}): Partial<InsertEstimate> {
+  const out: Partial<InsertEstimate> = {};
+  if (input.clientId !== undefined) out.clientId = input.clientId;
+  if (input.categoryId !== undefined) out.categoryId = input.categoryId;
+  if (input.title !== undefined) out.title = input.title;
+  if (input.propertyAddress !== undefined) out.propertyAddress = input.propertyAddress;
+  if (input.propertyType !== undefined) out.propertyType = input.propertyType;
+  if (input.poNumber !== undefined) out.poNumber = input.poNumber;
+  if (input.billingContact !== undefined) out.billingContact = input.billingContact;
+  if (input.expiryDate !== undefined) out.expiryDate = input.expiryDate ? new Date(input.expiryDate) : null;
+  if (input.terms !== undefined) out.terms = input.terms;
+  if (input.internalNotes !== undefined) out.internalNotes = input.internalNotes;
+  if (input.customerNotes !== undefined) out.customerNotes = input.customerNotes;
+  return out;
+}
+
+async function getEstimateOrThrow(id: number) {
+  const estimate = await db.getEstimateById(id);
+  if (!estimate) throw new TRPCError({ code: "NOT_FOUND", message: "Estimate not found" });
+  return estimate;
 }
 
 /** Technician record id linked to the calling staff user (via technicians.userId), or null. */
@@ -846,7 +946,237 @@ export const appRouter = router({
 
     resume: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.resumeRecurringService(input.id)),
   }),
-});
 
+  // Estimates (Phase 1) — staff side. All mutations are admin-only;
+  // reads are protected (technicians can view, like invoices). Customer
+  // approve/decline lives in the portal router (portal engineer) via
+  // db.respondToEstimate — there is deliberately no staff approve here.
+  // Totals are always recomputed server-side from the line items; client
+  // input never carries totals.
+  estimates: router({
+    list: protectedProcedure
+      .input(
+        z
+          .object({
+            status: z.string().optional(),
+            clientId: z.number().optional(),
+          })
+          .optional()
+      )
+      .query(({ input }) => db.getEstimates(input)),
+
+    get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ input }) => getEstimateOrThrow(input.id)),
+
+    create: adminProcedure.input(estimateFieldsInput).mutation(async ({ input }) => {
+      const { items, totals } = totalsForEstimateInput(input);
+      const estimateNumber = await db.generateEstimateNumber();
+      return db.createEstimate({
+        ...estimateDbFields(input),
+        clientId: input.clientId,
+        title: input.title,
+        lineItems: items,
+        estimateNumber,
+        status: "draft",
+        subtotal: totals.subtotal,
+        discountAmount: totals.discountAmount,
+        taxRate: (input.taxRate ?? 0).toFixed(2),
+        taxAmount: totals.taxAmount,
+        depositAmount: totals.depositAmount,
+        total: totals.total,
+      });
+    }),
+
+    update: adminProcedure.input(estimateUpdateInput).mutation(async ({ input }) => {
+      const { id, ...fields } = input;
+      const current = await getEstimateOrThrow(id);
+      if (current.status !== "draft") {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Only draft estimates can be edited" });
+      }
+      const moneyChanged =
+        fields.lineItems !== undefined ||
+        fields.discountAmount !== undefined ||
+        fields.taxRate !== undefined ||
+        fields.depositAmount !== undefined;
+      const { lineItems: _lineItems, discountAmount: _discount, taxRate: _taxRate, depositAmount: _deposit, ...rest } = fields;
+      const data: Partial<InsertEstimate> = { ...estimateDbFields(rest) };
+      if (moneyChanged) {
+        const merged = {
+          lineItems: fields.lineItems ?? ((current.lineItems as EstimateLineItem[] | null) ?? []),
+          discountAmount: fields.discountAmount ?? parseFloat(current.discountAmount),
+          taxRate: fields.taxRate ?? parseFloat(current.taxRate),
+          depositAmount: fields.depositAmount ?? parseFloat(current.depositAmount),
+        };
+        const { items, totals } = totalsForEstimateInput(merged);
+        Object.assign(data, {
+          lineItems: items,
+          subtotal: totals.subtotal,
+          discountAmount: totals.discountAmount,
+          taxRate: (merged.taxRate ?? 0).toFixed(2),
+          taxAmount: totals.taxAmount,
+          depositAmount: totals.depositAmount,
+          total: totals.total,
+        });
+      }
+      return db.updateEstimate(id, data);
+    }),
+
+    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
+      const current = await getEstimateOrThrow(input.id);
+      if (current.status !== "draft") {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Only draft estimates can be deleted" });
+      }
+      return db.deleteEstimate(input.id);
+    }),
+
+    send: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
+      const current = await getEstimateOrThrow(input.id);
+      assertEstimateTransition(current.status as EstimateStatus, "sent");
+      return db.sendEstimate(input.id);
+    }),
+
+    markViewed: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
+      const current = await getEstimateOrThrow(input.id);
+      if (current.status === "viewed") return current;
+      assertEstimateTransition(current.status as EstimateStatus, "viewed");
+      return db.markEstimateViewed(input.id);
+    }),
+
+    expire: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
+      const current = await getEstimateOrThrow(input.id);
+      assertEstimateTransition(current.status as EstimateStatus, "expired");
+      return db.updateEstimate(input.id, { status: "expired" });
+    }),
+
+    // Scheduler hook: expire every sent/viewed estimate past its expiry date.
+    expireDue: adminProcedure.mutation(() => db.expireDueEstimates()),
+
+    convert: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
+      const current = await getEstimateOrThrow(input.id);
+      assertEstimateTransition(current.status as EstimateStatus, "converted");
+      return db.convertEstimate(input.id);
+    }),
+
+    // Unanswered (sent/viewed, no response) estimates with age in days,
+    // for the dashboard follow-up surface.
+    unanswered: protectedProcedure.query(() => db.getUnansweredEstimates()),
+
+    remind: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
+      const current = await getEstimateOrThrow(input.id);
+      if (current.status !== "sent" && current.status !== "viewed") {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `Cannot remind on an estimate with status "${current.status}"`,
+        });
+      }
+      return db.queueEstimateReminder(input.id);
+    }),
+
+    createFromTemplate: adminProcedure
+      .input(
+        z.object({
+          templateId: z.number(),
+          clientId: z.number(),
+          title: z.string().min(1).max(255),
+          categoryId: z.number().optional().nullable(),
+          propertyAddress: z.string().optional().nullable(),
+          propertyType: z.enum(["residential", "commercial"]).optional(),
+          poNumber: z.string().max(100).optional().nullable(),
+          billingContact: z.string().max(255).optional().nullable(),
+          discountAmount: z.number().min(0).optional(),
+          depositAmount: z.number().min(0).optional(),
+          expiryDate: z.string().optional().nullable(),
+          terms: z.string().optional().nullable(),
+          internalNotes: z.string().optional().nullable(),
+          customerNotes: z.string().optional().nullable(),
+        })
+      )
+      .mutation(async ({ input }) => {
+        const { templateId, ...fields } = input;
+        const template = await db.getEstimateTemplateById(templateId);
+        if (!template) throw new TRPCError({ code: "NOT_FOUND", message: "Estimate template not found" });
+        const items = (template.lineItems ?? []).map((item) => estimateLineItemSchema.parse(item));
+        const taxRate = parseFloat(template.taxRate);
+        const totals = computeEstimateTotals(items, {
+          discountAmount: fields.discountAmount ?? 0,
+          taxRatePct: taxRate,
+          depositAmount: fields.depositAmount ?? 0,
+        });
+        const estimateNumber = await db.generateEstimateNumber();
+        return db.createEstimate({
+          clientId: fields.clientId,
+          categoryId: fields.categoryId ?? template.categoryId ?? null,
+          title: fields.title,
+          propertyAddress: fields.propertyAddress ?? null,
+          propertyType: fields.propertyType ?? template.propertyType ?? "residential",
+          poNumber: fields.poNumber ?? null,
+          billingContact: fields.billingContact ?? null,
+          lineItems: items,
+          estimateNumber,
+          status: "draft",
+          subtotal: totals.subtotal,
+          discountAmount: totals.discountAmount,
+          taxRate: taxRate.toFixed(2),
+          taxAmount: totals.taxAmount,
+          depositAmount: totals.depositAmount,
+          total: totals.total,
+          expiryDate: fields.expiryDate ? new Date(fields.expiryDate) : null,
+          terms: fields.terms ?? template.terms ?? null,
+          internalNotes: fields.internalNotes ?? null,
+          customerNotes: fields.customerNotes ?? template.customerNotes ?? null,
+        });
+      }),
+
+    templates: router({
+      list: protectedProcedure.query(() => db.getEstimateTemplates()),
+
+      get: protectedProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getEstimateTemplateById(input.id)),
+
+      create: adminProcedure
+        .input(
+          z.object({
+            name: z.string().min(1).max(255),
+            category: z.string().max(100).optional().nullable(),
+            categoryId: z.number().optional().nullable(),
+            lineItems: z.array(estimateLineItemSchema).min(1),
+            taxRate: z.number().min(0).max(100).optional(),
+            terms: z.string().optional().nullable(),
+            customerNotes: z.string().optional().nullable(),
+            propertyType: z.enum(["residential", "commercial"]).optional(),
+          })
+        )
+        .mutation(({ input }) => {
+          const { taxRate, ...rest } = input;
+          return db.createEstimateTemplate({
+            ...rest,
+            taxRate: (taxRate ?? 0).toFixed(2),
+          });
+        }),
+
+      update: adminProcedure
+        .input(
+          z.object({
+            id: z.number(),
+            name: z.string().min(1).max(255).optional(),
+            category: z.string().max(100).optional().nullable(),
+            categoryId: z.number().optional().nullable(),
+            lineItems: z.array(estimateLineItemSchema).min(1).optional(),
+            taxRate: z.number().min(0).max(100).optional(),
+            terms: z.string().optional().nullable(),
+            customerNotes: z.string().optional().nullable(),
+            propertyType: z.enum(["residential", "commercial"]).optional(),
+          })
+        )
+        .mutation(({ input }) => {
+          const { id, taxRate, ...rest } = input;
+          return db.updateEstimateTemplate(id, {
+            ...rest,
+            ...(taxRate !== undefined ? { taxRate: taxRate.toFixed(2) } : {}),
+          });
+        }),
+
+      delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteEstimateTemplate(input.id)),
+    }),
+  }),
+});
 
 export type AppRouter = typeof appRouter;
