@@ -243,7 +243,7 @@ export default function NotificationsScreen() {
         data={notifications}
         keyExtractor={(item) => item.id.toString()}
         renderItem={renderNotification}
-        ListEmptyComponent={!isLoading ? renderEmptyState : null}
+        ListEmptyComponent={!isLoading ? renderEmptyState : undefined}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}

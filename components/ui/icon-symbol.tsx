@@ -3,7 +3,7 @@
 import MaterialIcons from "@expo/vector-icons/MaterialIcons";
 import { SymbolWeight } from "expo-symbols";
 import { ComponentProps } from "react";
-import { OpaqueColorValue, type StyleProp, type TextStyle } from "react-native";
+import { type ColorValue, type StyleProp, type TextStyle } from "react-native";
 
 type MaterialIconName = ComponentProps<typeof MaterialIcons>["name"];
 
@@ -97,10 +97,17 @@ export function IconSymbol({
 }: {
   name: IconSymbolName;
   size?: number;
-  color: string | OpaqueColorValue;
+  color: ColorValue;
   style?: StyleProp<TextStyle>;
   weight?: SymbolWeight;
 }) {
   const iconName = MAPPING[name] || "help";
-  return <MaterialIcons color={color} size={size} name={iconName} style={style} />;
+  // MaterialIcons takes string | OpaqueColorValue; the tab tint color is a
+  // string at runtime, but RN 0.88 types it as ColorValue (nullable, and
+  // possibly a processed number). Normalize once, here.
+  const resolvedColor =
+    typeof color === "number" ? undefined : (color ?? undefined);
+  return (
+    <MaterialIcons color={resolvedColor} size={size} name={iconName} style={style} />
+  );
 }
