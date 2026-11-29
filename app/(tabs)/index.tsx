@@ -123,6 +123,10 @@ export default function DashboardScreen() {
   const { data: stats, isLoading: statsLoading, refetch: refetchStats } = trpc.dashboard.stats.useQuery();
   const { data: todayJobs, isLoading: jobsLoading, refetch: refetchJobs } = trpc.dashboard.todayJobs.useQuery();
   const { data: clients } = trpc.clients.list.useQuery();
+  const { data: schedulerStatus } = trpc.system.schedulerStatus.useQuery();
+
+  const formatMoney = (value: string | undefined) =>
+    `$${parseFloat(value || "0").toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -197,13 +201,53 @@ export default function DashboardScreen() {
               color={colors.success}
             />
             <StatCard
-              title="Revenue"
-              value={`$${parseFloat(stats?.totalRevenue || "0").toLocaleString()}`}
+              title="Revenue today"
+              value={formatMoney(stats?.revenueToday)}
+              icon="dollarsign.circle.fill"
+              color={colors.primary}
+            />
+            <StatCard
+              title="Revenue this week"
+              value={formatMoney(stats?.revenueThisWeek)}
+              icon="dollarsign.circle.fill"
+              color={colors.primary}
+            />
+            <StatCard
+              title="Revenue this month"
+              value={formatMoney(stats?.revenueThisMonth)}
               icon="dollarsign.circle.fill"
               color={colors.primary}
             />
           </View>
         )}
+
+        {/* Scheduler status — a stale last run or an error means the daily
+            recurring-services / reminder tick has silently failed. */}
+        <View className="bg-surface rounded-xl p-4 border border-border mb-6">
+          <Text className="text-base font-semibold text-foreground mb-2">Scheduler</Text>
+          {!schedulerStatus?.lastRunAt ? (
+            <Text className="text-sm text-muted">Scheduler has not run yet.</Text>
+          ) : (
+            <>
+              <Text className="text-sm text-muted">
+                Last run: {new Date(schedulerStatus.lastRunAt).toLocaleString()}
+              </Text>
+              <Text className="text-sm text-muted mt-1">
+                Jobs generated: {schedulerStatus.jobsGenerated} · Reminders sent:{" "}
+                {schedulerStatus.remindersSent} · Skipped: {schedulerStatus.remindersSkipped}
+              </Text>
+              {schedulerStatus.lastError ? (
+                <Text className="text-sm font-medium mt-1" style={{ color: colors.error }}>
+                  Last error: {schedulerStatus.lastError}
+                </Text>
+              ) : (
+                <Text className="text-sm mt-1" style={{ color: colors.success }}>
+                  Last run completed without errors.
+                </Text>
+              )}
+            </>
+          )}
+        </View>
 
         {/* Quick Actions */}
         <Text className="text-lg font-semibold text-foreground mb-3">Quick Actions</Text>

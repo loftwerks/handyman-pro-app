@@ -1,26 +1,199 @@
-import { processRecurringServices } from "./db";
+import * as db from "./db";
 
 /**
  * Recurring Service Scheduler
- * Processes recurring services and generates service requests automatically
- * This should be called periodically (e.g., daily via a cron job)
+ * Processes recurring services (generates service requests) and sends
+ * appointment reminders on a daily tick. Started from the server entrypoint
+ * (server/_core/index.ts) via initializeScheduler().
+ *
+ * The last tick's status is kept in memory and exposed via
+ * system.schedulerStatus so a silent scheduler failure is detectable from
+ * the app (dashboard) and via tRPC.
  */
 
-export async function scheduleRecurringServices() {
-  try {
-    console.log("[Scheduler] Processing recurring services...");
-    await processRecurringServices();
-    console.log("[Scheduler] Recurring services processed successfully");
-  } catch (error) {
-    console.error("[Scheduler] Error processing recurring services:", error);
-  }
+export interface SchedulerStatus {
+  lastRunAt: string | null;
+  servicesExamined: number;
+  jobsGenerated: number;
+  remindersSent: number;
+  remindersSkipped: number;
+  lastError: string | null;
+  lastRunDurationMs: number | null;
+  totalRuns: number;
 }
 
-// For development, you can call this manually
-// In production, this should be triggered by a cron job or scheduled task service
+const status: SchedulerStatus = {
+  lastRunAt: null,
+  servicesExamined: 0,
+  jobsGenerated: 0,
+  remindersSent: 0,
+  remindersSkipped: 0,
+  lastError: null,
+  lastRunDurationMs: null,
+  totalRuns: 0,
+};
+
+export function getSchedulerStatus(): SchedulerStatus {
+  return { ...status };
+}
+
+interface ReminderTickResult {
+  examined: number;
+  sent: number;
+  skipped: number;
+}
+
+/**
+ * Find jobs whose scheduled time falls inside a recipient's reminder window
+ * and send appointment reminders for them.
+ *
+ * Window rule (per recipient): a recipient with reminderHoursBefore = H is
+ * reminded when the job is between H-24 and H hours away, so the default
+ * 24h preference reminds about jobs scheduled tomorrow, and a 48h
+ * preference reminds about jobs the day after tomorrow. A recipient whose
+ * appointmentReminders preference is off is never reminded.
+ *
+ * Dedupe: a job that already has an appointment_reminder notification
+ * created today is skipped, so a restart or double tick never double-reminds.
+ */
+export async function sendAppointmentReminders(now: Date = new Date()): Promise<ReminderTickResult> {
+  const requests = await db.getServiceRequests();
+  let examined = 0;
+  let sent = 0;
+  let skipped = 0;
+
+  for (const request of requests) {
+    if (!request.scheduledDate) continue;
+    if (request.status !== "scheduled" && request.status !== "in_progress") continue;
+
+    const scheduledAt = new Date(request.scheduledDate);
+    if (request.scheduledStartTime) {
+      const match = /^(\d{1,2}):(\d{2})/.exec(request.scheduledStartTime);
+      if (match) {
+        scheduledAt.setHours(parseInt(match[1], 10), parseInt(match[2], 10), 0, 0);
+      }
+    }
+    const hoursUntil = (scheduledAt.getTime() - now.getTime()) / (1000 * 60 * 60);
+    if (hoursUntil < 0) continue; // already past
+
+    const recipients: { recipientType: string; recipientId: number }[] = [
+      { recipientType: "client", recipientId: request.clientId },
+    ];
+    if (request.technicianId) {
+      recipients.push({ recipientType: "technician", recipientId: request.technicianId });
+    }
+
+    let due = false;
+    for (const recipient of recipients) {
+      const prefs = await db.getNotificationPreferences(recipient.recipientType, recipient.recipientId);
+      if (prefs && !prefs.appointmentReminders) continue;
+      const hoursBefore = prefs?.reminderHoursBefore ?? 24;
+      if (hoursUntil <= hoursBefore && hoursUntil > hoursBefore - 24) {
+        due = true;
+        break;
+      }
+    }
+    if (!due) continue;
+
+    examined += 1;
+
+    if (await db.hasAppointmentReminderToday(request.id)) {
+      skipped += 1;
+      console.log(`[Scheduler] Reminder skipped: job ${request.id} already reminded today`);
+      continue;
+    }
+
+    try {
+      await db.notifyAppointmentReminder(request.id);
+      sent += 1;
+      console.log(
+        `[Scheduler] Reminder sent: job ${request.id} "${request.title}" scheduled ${scheduledAt.toISOString()}`,
+      );
+    } catch (error) {
+      console.error(`[Scheduler] Reminder failed for job ${request.id}:`, error);
+      throw error;
+    }
+  }
+
+  return { examined, sent, skipped };
+}
+
+/**
+ * One scheduler tick: generate service requests from due recurring services,
+ * then send appointment reminders. Never throws — errors are recorded in
+ * the last-run status so a silent failure is detectable.
+ */
+export async function runSchedulerTick(): Promise<SchedulerStatus> {
+  const startedAt = Date.now();
+  const runStarted = new Date().toISOString();
+  let servicesExamined = 0;
+  let jobsGenerated = 0;
+  let remindersSent = 0;
+  let remindersSkipped = 0;
+  let lastError: string | null = null;
+
+  try {
+    const result = await db.processRecurringServices();
+    servicesExamined = result.examined;
+    jobsGenerated = result.generated;
+    if (result.errors > 0) {
+      lastError = `${result.errors} recurring service(s) failed to generate`;
+    }
+    console.log(
+      `[Scheduler] Tick ${runStarted}: examined ${servicesExamined} due recurring service(s), generated ${jobsGenerated} job(s), ${result.errors} error(s)`,
+    );
+  } catch (error) {
+    lastError = error instanceof Error ? error.message : String(error);
+    console.error(`[Scheduler] Tick ${runStarted}: recurring processing failed:`, error);
+  }
+
+  try {
+    const reminders = await sendAppointmentReminders();
+    remindersSent = reminders.sent;
+    remindersSkipped = reminders.skipped;
+    console.log(
+      `[Scheduler] Tick ${runStarted}: reminders examined ${reminders.examined}, sent ${reminders.sent}, skipped ${reminders.skipped}`,
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    lastError = lastError ? `${lastError}; reminders failed: ${message}` : `reminders failed: ${message}`;
+    console.error(`[Scheduler] Tick ${runStarted}: appointment reminders failed:`, error);
+  }
+
+  status.lastRunAt = runStarted;
+  status.servicesExamined = servicesExamined;
+  status.jobsGenerated = jobsGenerated;
+  status.remindersSent = remindersSent;
+  status.remindersSkipped = remindersSkipped;
+  status.lastError = lastError;
+  status.lastRunDurationMs = Date.now() - startedAt;
+  status.totalRuns += 1;
+
+  console.log(
+    `[Scheduler] Tick ${runStarted} finished in ${status.lastRunDurationMs}ms: ` +
+      `jobsGenerated=${jobsGenerated}, remindersSent=${remindersSent}, remindersSkipped=${remindersSkipped}, ` +
+      `lastError=${lastError ?? "none"}`,
+  );
+
+  return getSchedulerStatus();
+}
+
+// Back-compat alias for the original entry point name.
+export async function scheduleRecurringServices(): Promise<SchedulerStatus> {
+  return runSchedulerTick();
+}
+
+let initialized = false;
+
 export async function initializeScheduler() {
+  if (initialized) {
+    console.log("[Scheduler] Already initialized, skipping");
+    return;
+  }
+  initialized = true;
+
   // Run immediately on startup
-  await scheduleRecurringServices();
+  await runSchedulerTick();
 
   // Then run daily at midnight
   const now = new Date();
@@ -31,10 +204,12 @@ export async function initializeScheduler() {
   const timeUntilMidnight = tomorrow.getTime() - now.getTime();
 
   setTimeout(() => {
-    scheduleRecurringServices();
+    void runSchedulerTick();
     // Then run every 24 hours
-    setInterval(scheduleRecurringServices, 24 * 60 * 60 * 1000);
+    setInterval(() => {
+      void runSchedulerTick();
+    }, 24 * 60 * 60 * 1000);
   }, timeUntilMidnight);
 
-  console.log("[Scheduler] Recurring service scheduler initialized");
+  console.log("[Scheduler] Recurring service scheduler initialized (daily tick at midnight + appointment reminders)");
 }

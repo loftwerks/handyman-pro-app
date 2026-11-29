@@ -1,14 +1,69 @@
 import { z } from "zod";
-import { COOKIE_NAME } from "../shared/const.js";
+import { TRPCError } from "@trpc/server";
+import { COOKIE_NAME, NOT_ADMIN_ERR_MSG, ONE_YEAR_MS } from "../shared/const.js";
+import type { User } from "../drizzle/schema";
 import { getSessionCookieOptions } from "./_core/cookies";
+import { verifyPassword } from "./_core/passwords";
+import { sdk } from "./_core/sdk";
 import { systemRouter } from "./_core/systemRouter";
-import { publicProcedure, protectedProcedure, router } from "./_core/trpc";
+import { portalRouter } from "./portalRouter";
+import { adminProcedure, protectedProcedure, publicProcedure, router } from "./_core/trpc";
 import * as db from "./db";
+
+// ---------- Auth scoping helpers (Phase 0) ----------
+
+function forbidden(): never {
+  throw new TRPCError({ code: "FORBIDDEN", message: NOT_ADMIN_ERR_MSG });
+}
+
+/** Technician record id linked to the calling staff user (via technicians.userId), or null. */
+async function getOwnTechnicianId(user: User): Promise<number | null> {
+  if (user.role !== "technician") return null;
+  const tech = await db.getTechnicianByUserId(user.id);
+  return tech ? tech.id : null;
+}
+
+type NotificationRecipient = { recipientType: "technician" | "client" | "admin"; recipientId: number };
+
+/** The notification recipient identity a non-admin caller may act as. Admins are unscoped (null). */
+async function resolveOwnRecipient(user: User): Promise<NotificationRecipient> {
+  if (user.role === "technician") {
+    const techId = await getOwnTechnicianId(user);
+    return { recipientType: "technician", recipientId: techId ?? -1 };
+  }
+  return { recipientType: "admin", recipientId: user.id };
+}
 
 export const appRouter = router({
   system: systemRouter,
+  portal: portalRouter,
   auth: router({
     me: publicProcedure.query((opts) => opts.ctx.user),
+    login: publicProcedure
+      .input(z.object({ email: z.string().email(), password: z.string().min(1) }))
+      .mutation(async ({ ctx, input }) => {
+        const user = await db.getUserByEmail(input.email);
+        // Generic failure either way: never reveal whether the email exists
+        // or whether a password hash is set for it.
+        const valid = user?.passwordHash ? await verifyPassword(input.password, user.passwordHash) : false;
+        if (!user || !valid) {
+          throw new TRPCError({ code: "UNAUTHORIZED", message: "Invalid email or password" });
+        }
+        const token = await sdk.createSessionToken(user.openId, { name: user.name ?? "" });
+        const cookieOptions = getSessionCookieOptions(ctx.req);
+        ctx.res.cookie(COOKIE_NAME, token, { ...cookieOptions, maxAge: ONE_YEAR_MS });
+        await db.upsertUser({ openId: user.openId, lastSignedIn: new Date() });
+        return {
+          token,
+          user: {
+            id: user.id,
+            openId: user.openId,
+            name: user.name,
+            email: user.email,
+            role: user.role,
+          },
+        } as const;
+      }),
     logout: publicProcedure.mutation(({ ctx }) => {
       const cookieOptions = getSessionCookieOptions(ctx.req);
       ctx.res.clearCookie(COOKIE_NAME, { ...cookieOptions, maxAge: -1 });
@@ -18,19 +73,26 @@ export const appRouter = router({
 
   // Dashboard
   dashboard: router({
-    stats: publicProcedure.query(() => db.getDashboardStats()),
-    todayJobs: publicProcedure.query(() => db.getServiceRequestsByDate(new Date())),
+    stats: protectedProcedure.query(() => db.getDashboardStats()),
+    todayJobs: protectedProcedure.query(async ({ ctx }) => {
+      const jobs = await db.getServiceRequestsByDate(new Date());
+      if (ctx.user.role === "technician") {
+        const techId = await getOwnTechnicianId(ctx.user);
+        return jobs.filter((job) => job.technicianId === techId);
+      }
+      return jobs;
+    }),
   }),
 
   // Clients
   clients: router({
-    list: publicProcedure
+    list: protectedProcedure
       .input(z.object({ search: z.string().optional() }).optional())
       .query(({ input }) => db.getClients(input?.search)),
 
-    get: publicProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getClientById(input.id)),
+    get: protectedProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getClientById(input.id)),
 
-    create: publicProcedure
+    create: adminProcedure
       .input(
         z.object({
           name: z.string().min(1).max(255),
@@ -45,7 +107,7 @@ export const appRouter = router({
       )
       .mutation(({ input }) => db.createClient(input)),
 
-    update: publicProcedure
+    update: adminProcedure
       .input(
         z.object({
           id: z.number(),
@@ -64,16 +126,16 @@ export const appRouter = router({
         return db.updateClient(id, data);
       }),
 
-    delete: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteClient(input.id)),
+    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteClient(input.id)),
   }),
 
   // Technicians
   technicians: router({
-    list: publicProcedure.query(() => db.getTechnicians()),
+    list: protectedProcedure.query(() => db.getTechnicians()),
 
-    get: publicProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getTechnicianById(input.id)),
+    get: protectedProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getTechnicianById(input.id)),
 
-    create: publicProcedure
+    create: adminProcedure
       .input(
         z.object({
           name: z.string().min(1).max(255),
@@ -87,7 +149,7 @@ export const appRouter = router({
       )
       .mutation(({ input }) => db.createTechnician(input)),
 
-    update: publicProcedure
+    update: adminProcedure
       .input(
         z.object({
           id: z.number(),
@@ -106,7 +168,7 @@ export const appRouter = router({
         return db.updateTechnician(id, data);
       }),
 
-    updateLocation: publicProcedure
+    updateLocation: protectedProcedure
       .input(
         z.object({
           id: z.number(),
@@ -114,16 +176,26 @@ export const appRouter = router({
           longitude: z.string(),
         })
       )
-      .mutation(({ input }) => db.updateTechnicianLocation(input.id, input.latitude, input.longitude)),
+      .mutation(async ({ ctx, input }) => {
+        // Admins may update any technician's location; a technician may only
+        // update the technician record linked to their own user row.
+        if (ctx.user.role === "admin") {
+          return db.updateTechnicianLocation(input.id, input.latitude, input.longitude);
+        }
+        if (ctx.user.role !== "technician") forbidden();
+        const techId = await getOwnTechnicianId(ctx.user);
+        if (techId === null || techId !== input.id) forbidden();
+        return db.updateTechnicianLocation(input.id, input.latitude, input.longitude);
+      }),
 
-    delete: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteTechnician(input.id)),
+    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteTechnician(input.id)),
   }),
 
   // Service Categories
   categories: router({
-    list: publicProcedure.query(() => db.getServiceCategories()),
+    list: protectedProcedure.query(() => db.getServiceCategories()),
 
-    create: publicProcedure
+    create: adminProcedure
       .input(
         z.object({
           name: z.string().min(1).max(100),
@@ -134,7 +206,7 @@ export const appRouter = router({
       )
       .mutation(({ input }) => db.createServiceCategory(input)),
 
-    update: publicProcedure
+    update: adminProcedure
       .input(
         z.object({
           id: z.number(),
@@ -153,7 +225,7 @@ export const appRouter = router({
 
   // Service Requests
   requests: router({
-    list: publicProcedure
+    list: protectedProcedure
       .input(
         z
           .object({
@@ -163,13 +235,36 @@ export const appRouter = router({
           })
           .optional()
       )
-      .query(({ input }) => db.getServiceRequests(input)),
+      .query(async ({ ctx, input }) => {
+        // Technicians see only their own assigned requests, regardless of the
+        // technicianId filter a caller passes in.
+        if (ctx.user.role === "technician") {
+          const techId = await getOwnTechnicianId(ctx.user);
+          if (techId === null) return [];
+          return db.getServiceRequests({ ...input, technicianId: techId });
+        }
+        return db.getServiceRequests(input);
+      }),
 
-    get: publicProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getServiceRequestById(input.id)),
+    get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ ctx, input }) => {
+      const request = await db.getServiceRequestById(input.id);
+      if (ctx.user.role === "technician" && request) {
+        const techId = await getOwnTechnicianId(ctx.user);
+        if (request.technicianId !== techId) forbidden();
+      }
+      return request;
+    }),
 
-    byDate: publicProcedure.input(z.object({ date: z.string() })).query(({ input }) => db.getServiceRequestsByDate(new Date(input.date))),
+    byDate: protectedProcedure.input(z.object({ date: z.string() })).query(async ({ ctx, input }) => {
+      const jobs = await db.getServiceRequestsByDate(new Date(input.date));
+      if (ctx.user.role === "technician") {
+        const techId = await getOwnTechnicianId(ctx.user);
+        return jobs.filter((job) => job.technicianId === techId);
+      }
+      return jobs;
+    }),
 
-    create: publicProcedure
+    create: adminProcedure
       .input(
         z.object({
           clientId: z.number(),
@@ -194,7 +289,7 @@ export const appRouter = router({
         return db.createServiceRequest(data);
       }),
 
-    update: publicProcedure
+    update: protectedProcedure
       .input(
         z.object({
           id: z.number(),
@@ -207,6 +302,8 @@ export const appRouter = router({
           scheduledDate: z.string().optional().nullable(),
           scheduledStartTime: z.string().optional().nullable(),
           scheduledEndTime: z.string().optional().nullable(),
+          actualStartTime: z.string().optional().nullable(),
+          actualEndTime: z.string().optional().nullable(),
           estimatedCost: z.string().optional().nullable(),
           actualCost: z.string().optional().nullable(),
           address: z.string().optional().nullable(),
@@ -214,38 +311,65 @@ export const appRouter = router({
           completionNotes: z.string().optional().nullable(),
         })
       )
-      .mutation(async ({ input }) => {
-        const { id, scheduledDate, ...rest } = input;
-        
+      .mutation(async ({ ctx, input }) => {
+        const { id, scheduledDate, actualStartTime, actualEndTime, ...rest } = input;
+
+        const toDate = (value: string | null | undefined) =>
+          value !== undefined ? (value ? new Date(value) : null) : undefined;
+
+        // Technicians may only update requests assigned to them, and only the
+        // status / cost / completion-notes / actual-time fields.
+        if (ctx.user.role !== "admin") {
+          if (ctx.user.role !== "technician") forbidden();
+          const currentRequest = await db.getServiceRequestById(id);
+          const techId = await getOwnTechnicianId(ctx.user);
+          if (!currentRequest || currentRequest.technicianId !== techId) forbidden();
+          const allowed: Record<string, unknown> = {};
+          if (rest.status !== undefined) allowed.status = rest.status;
+          if (rest.actualCost !== undefined) allowed.actualCost = rest.actualCost;
+          if (rest.completionNotes !== undefined) allowed.completionNotes = rest.completionNotes;
+          const start = toDate(actualStartTime);
+          if (start !== undefined) allowed.actualStartTime = start;
+          const end = toDate(actualEndTime);
+          if (end !== undefined) allowed.actualEndTime = end;
+          const result = await db.updateServiceRequest(id, allowed);
+          if (rest.status && rest.status !== currentRequest.status) {
+            await db.notifyStatusUpdate(id, rest.status);
+          }
+          return result;
+        }
+
         // Get the current request to check for changes
         const currentRequest = await db.getServiceRequestById(id);
-        
+
         const data = {
           ...rest,
           ...(scheduledDate !== undefined && { scheduledDate: scheduledDate ? new Date(scheduledDate) : null }),
+          ...(actualStartTime !== undefined && { actualStartTime: actualStartTime ? new Date(actualStartTime) : null }),
+          ...(actualEndTime !== undefined && { actualEndTime: actualEndTime ? new Date(actualEndTime) : null }),
         };
-        
+
         const result = await db.updateServiceRequest(id, data);
-        
+
         // Send notification for technician assignment
         if (input.technicianId && currentRequest && input.technicianId !== currentRequest.technicianId) {
           await db.notifyJobAssignment(id, input.technicianId);
         }
-        
+
         // Send notification for status change
         if (input.status && currentRequest && input.status !== currentRequest.status) {
           await db.notifyStatusUpdate(id, input.status);
         }
-        
+
         return result;
       }),
 
-    delete: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteServiceRequest(input.id)),
+    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteServiceRequest(input.id)),
   }),
 
   // Invoices
   invoices: router({
-    list: publicProcedure
+    list: protectedProcedure
       .input(
         z
           .object({
@@ -256,9 +380,9 @@ export const appRouter = router({
       )
       .query(({ input }) => db.getInvoices(input)),
 
-    get: publicProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getInvoiceById(input.id)),
+    get: protectedProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getInvoiceById(input.id)),
 
-    create: publicProcedure
+    create: adminProcedure
       .input(
         z.object({
           clientId: z.number(),
@@ -292,7 +416,7 @@ export const appRouter = router({
         return db.createInvoice(data);
       }),
 
-    update: publicProcedure
+    update: adminProcedure
       .input(
         z.object({
           id: z.number(),
@@ -325,14 +449,14 @@ export const appRouter = router({
         return db.updateInvoice(id, data);
       }),
 
-    delete: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteInvoice(input.id)),
+    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteInvoice(input.id)),
   }),
 
   // Payments
   payments: router({
-    list: publicProcedure.input(z.object({ invoiceId: z.number().optional() }).optional()).query(({ input }) => db.getPayments(input?.invoiceId)),
+    list: protectedProcedure.input(z.object({ invoiceId: z.number().optional() }).optional()).query(({ input }) => db.getPayments(input?.invoiceId)),
 
-    create: publicProcedure
+    create: adminProcedure
       .input(
         z.object({
           invoiceId: z.number(),
@@ -362,7 +486,7 @@ export const appRouter = router({
         return paymentId;
       }),
 
-    update: publicProcedure
+    update: adminProcedure
       .input(
         z.object({
           id: z.number(),
@@ -378,7 +502,7 @@ export const appRouter = router({
 
   // Schedule
   schedule: router({
-    list: publicProcedure
+    list: protectedProcedure
       .input(
         z
           .object({
@@ -389,19 +513,28 @@ export const appRouter = router({
           })
           .optional()
       )
-      .query(({ input }) => {
-        const filters = input
-          ? {
-              technicianId: input.technicianId,
-              date: input.date ? new Date(input.date) : undefined,
-              startDate: input.startDate ? new Date(input.startDate) : undefined,
-              endDate: input.endDate ? new Date(input.endDate) : undefined,
-            }
-          : undefined;
+      .query(async ({ ctx, input }) => {
+        // Technicians see only their own schedule, regardless of the
+        // technicianId filter a caller passes in.
+        let technicianId = input?.technicianId;
+        if (ctx.user.role === "technician") {
+          const ownId = await getOwnTechnicianId(ctx.user);
+          if (ownId === null) return [];
+          technicianId = ownId;
+        }
+        const filters =
+          input || technicianId !== undefined
+            ? {
+                technicianId,
+                date: input?.date ? new Date(input.date) : undefined,
+                startDate: input?.startDate ? new Date(input.startDate) : undefined,
+                endDate: input?.endDate ? new Date(input.endDate) : undefined,
+              }
+            : undefined;
         return db.getScheduleSlots(filters);
       }),
 
-    create: publicProcedure
+    create: adminProcedure
       .input(
         z.object({
           technicianId: z.number(),
@@ -421,7 +554,7 @@ export const appRouter = router({
         return db.createScheduleSlot(data);
       }),
 
-    update: publicProcedure
+    update: adminProcedure
       .input(
         z.object({
           id: z.number(),
@@ -443,14 +576,14 @@ export const appRouter = router({
         return db.updateScheduleSlot(id, data);
       }),
 
-    delete: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteScheduleSlot(input.id)),
+    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteScheduleSlot(input.id)),
   }),
 
   // Business Settings
   settings: router({
-    get: publicProcedure.query(() => db.getBusinessSettings()),
+    get: protectedProcedure.query(() => db.getBusinessSettings()),
 
-    update: publicProcedure
+    update: adminProcedure
       .input(
         z.object({
           businessName: z.string().optional().nullable(),
@@ -470,7 +603,7 @@ export const appRouter = router({
 
   // Notifications
   notifications: router({
-    list: publicProcedure
+    list: protectedProcedure
       .input(
         z
           .object({
@@ -481,34 +614,78 @@ export const appRouter = router({
           })
           .optional()
       )
-      .query(({ input }) => db.getNotifications(input)),
+      .query(async ({ ctx, input }) => {
+        // Non-admins see only their own notifications; admins see all.
+        if (ctx.user.role === "admin") return db.getNotifications(input);
+        const own = await resolveOwnRecipient(ctx.user);
+        return db.getNotifications({ ...input, recipientType: own.recipientType, recipientId: own.recipientId });
+      }),
 
-    get: publicProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getNotificationById(input.id)),
+    get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ ctx, input }) => {
+      const notification = await db.getNotificationById(input.id);
+      if (ctx.user.role !== "admin" && notification) {
+        const own = await resolveOwnRecipient(ctx.user);
+        if (notification.recipientType !== own.recipientType || notification.recipientId !== own.recipientId) {
+          forbidden();
+        }
+      }
+      return notification;
+    }),
 
-    unreadCount: publicProcedure
+    unreadCount: protectedProcedure
       .input(
         z.object({
           recipientType: z.enum(["technician", "client", "admin"]),
           recipientId: z.number(),
         })
       )
-      .query(({ input }) => db.getUnreadNotificationCount(input.recipientType, input.recipientId)),
+      .query(async ({ ctx, input }) => {
+        if (ctx.user.role === "admin") return db.getUnreadNotificationCount(input.recipientType, input.recipientId);
+        const own = await resolveOwnRecipient(ctx.user);
+        return db.getUnreadNotificationCount(own.recipientType, own.recipientId);
+      }),
 
-    markRead: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.markNotificationRead(input.id)),
+    markRead: protectedProcedure.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
+      if (ctx.user.role !== "admin") {
+        const notification = await db.getNotificationById(input.id);
+        if (notification) {
+          const own = await resolveOwnRecipient(ctx.user);
+          if (notification.recipientType !== own.recipientType || notification.recipientId !== own.recipientId) {
+            forbidden();
+          }
+        }
+      }
+      return db.markNotificationRead(input.id);
+    }),
 
-    markAllRead: publicProcedure
+    markAllRead: protectedProcedure
       .input(
         z.object({
           recipientType: z.enum(["technician", "client", "admin"]),
           recipientId: z.number(),
         })
       )
-      .mutation(({ input }) => db.markAllNotificationsRead(input.recipientType, input.recipientId)),
+      .mutation(async ({ ctx, input }) => {
+        if (ctx.user.role === "admin") return db.markAllNotificationsRead(input.recipientType, input.recipientId);
+        const own = await resolveOwnRecipient(ctx.user);
+        return db.markAllNotificationsRead(own.recipientType, own.recipientId);
+      }),
 
-    delete: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteNotification(input.id)),
+    delete: protectedProcedure.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
+      if (ctx.user.role !== "admin") {
+        const notification = await db.getNotificationById(input.id);
+        if (notification) {
+          const own = await resolveOwnRecipient(ctx.user);
+          if (notification.recipientType !== own.recipientType || notification.recipientId !== own.recipientId) {
+            forbidden();
+          }
+        }
+      }
+      return db.deleteNotification(input.id);
+    }),
 
     // Send a test notification
-    send: publicProcedure
+    send: adminProcedure
       .input(
         z.object({
           recipientType: z.enum(["technician", "client", "admin"]),
@@ -525,16 +702,20 @@ export const appRouter = router({
 
   // Notification Preferences
   notificationPreferences: router({
-    get: publicProcedure
+    get: protectedProcedure
       .input(
         z.object({
           recipientType: z.enum(["technician", "client", "admin"]),
           recipientId: z.number(),
         })
       )
-      .query(({ input }) => db.getNotificationPreferences(input.recipientType, input.recipientId)),
+      .query(async ({ ctx, input }) => {
+        if (ctx.user.role === "admin") return db.getNotificationPreferences(input.recipientType, input.recipientId);
+        const own = await resolveOwnRecipient(ctx.user);
+        return db.getNotificationPreferences(own.recipientType, own.recipientId);
+      }),
 
-    update: publicProcedure
+    update: protectedProcedure
       .input(
         z.object({
           recipientType: z.enum(["technician", "client", "admin"]),
@@ -546,15 +727,21 @@ export const appRouter = router({
           reminderHoursBefore: z.number().optional(),
         })
       )
-      .mutation(({ input }) => {
-        const { recipientType, recipientId, ...data } = input;
-        return db.upsertNotificationPreferences(recipientType, recipientId, data);
+      .mutation(async ({ ctx, input }) => {
+        // Non-admins may only change their own preferences.
+        if (ctx.user.role === "admin") {
+          const { recipientType, recipientId, ...data } = input;
+          return db.upsertNotificationPreferences(recipientType, recipientId, data);
+        }
+        const own = await resolveOwnRecipient(ctx.user);
+        const { recipientType: _ignoredType, recipientId: _ignoredId, ...data } = input;
+        return db.upsertNotificationPreferences(own.recipientType, own.recipientId, data);
       }),
   }),
 
   // Push Tokens
   pushTokens: router({
-    register: publicProcedure
+    register: protectedProcedure
       .input(
         z.object({
           recipientType: z.enum(["technician", "client", "admin"]),
@@ -563,14 +750,30 @@ export const appRouter = router({
           platform: z.enum(["ios", "android", "web"]),
         })
       )
-      .mutation(({ input }) => db.registerPushToken(input)),
+      .mutation(async ({ ctx, input }) => {
+        // Non-admins may only register tokens for themselves.
+        if (ctx.user.role === "admin") return db.registerPushToken(input);
+        const own = await resolveOwnRecipient(ctx.user);
+        return db.registerPushToken({ ...input, recipientType: own.recipientType, recipientId: own.recipientId });
+      }),
 
-    deactivate: publicProcedure.input(z.object({ token: z.string() })).mutation(({ input }) => db.deactivatePushToken(input.token)),
+    deactivate: protectedProcedure.input(z.object({ token: z.string() })).mutation(async ({ ctx, input }) => {
+      if (ctx.user.role !== "admin") {
+        const existing = await db.getPushTokenByToken(input.token);
+        if (existing) {
+          const own = await resolveOwnRecipient(ctx.user);
+          if (existing.recipientType !== own.recipientType || existing.recipientId !== own.recipientId) {
+            forbidden();
+          }
+        }
+      }
+      return db.deactivatePushToken(input.token);
+    }),
   }),
 
   // Recurring Services
   recurringServices: router({
-    list: publicProcedure
+    list: protectedProcedure
       .input(
         z
           .object({
@@ -581,9 +784,9 @@ export const appRouter = router({
       )
       .query(({ input }) => db.getRecurringServices(input)),
 
-    get: publicProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getRecurringServiceById(input.id)),
+    get: protectedProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getRecurringServiceById(input.id)),
 
-    create: publicProcedure
+    create: adminProcedure
       .input(
         z.object({
           clientId: z.number(),
@@ -611,7 +814,7 @@ export const appRouter = router({
         });
       }),
 
-    update: publicProcedure
+    update: adminProcedure
       .input(
         z.object({
           id: z.number(),
@@ -637,11 +840,11 @@ export const appRouter = router({
         return db.updateRecurringService(id, data);
       }),
 
-    delete: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteRecurringService(input.id)),
+    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteRecurringService(input.id)),
 
-    pause: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.pauseRecurringService(input.id)),
+    pause: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.pauseRecurringService(input.id)),
 
-    resume: publicProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.resumeRecurringService(input.id)),
+    resume: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.resumeRecurringService(input.id)),
   }),
 });
 

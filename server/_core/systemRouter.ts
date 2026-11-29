@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { notifyOwner } from "./notification";
-import { adminProcedure, publicProcedure, router } from "./trpc";
+import { getSchedulerStatus, runSchedulerTick } from "../recurring-scheduler";
+import { adminProcedure, protectedProcedure, publicProcedure, router } from "./trpc";
 
 export const systemRouter = router({
   health: publicProcedure
@@ -26,4 +27,13 @@ export const systemRouter = router({
         success: delivered,
       } as const;
     }),
+
+  // Last scheduler tick status (recurring generation + appointment
+  // reminders). A null lastRunAt or a stale lastRunAt / non-null lastError
+  // means the scheduler has not run or has failed — surfaced on the dashboard.
+  schedulerStatus: protectedProcedure.query(() => getSchedulerStatus()),
+
+  // Manually trigger a scheduler tick now (admin only). Returns the
+  // updated last-run status.
+  runSchedulerNow: adminProcedure.mutation(() => runSchedulerTick()),
 });

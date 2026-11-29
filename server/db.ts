@@ -1,5 +1,7 @@
 import { eq, desc, and, gte, lte, sql, like, or } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
+import { Expo } from "expo-server-sdk";
+import type { ExpoPushMessage, ExpoPushTicket } from "expo-server-sdk";
 import {
   InsertUser,
   users,
@@ -130,6 +132,24 @@ export async function getUserByOpenId(openId: string) {
   return result.length > 0 ? result[0] : undefined;
 }
 
+export async function getUserByEmail(email: string) {
+  const db = await getDb();
+  if (!db) {
+    console.warn("[Database] Cannot get user: database not available");
+    return undefined;
+  }
+
+  const result = await db.select().from(users).where(eq(users.email, email)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function setUserPasswordHash(userId: number, passwordHash: string) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.update(users).set({ passwordHash }).where(eq(users.id, userId));
+}
+
 // ============ CLIENT FUNCTIONS ============
 export async function getClients(search?: string) {
   const db = await getDb();
@@ -189,6 +209,14 @@ export async function getTechnicianById(id: number) {
   if (!db) return undefined;
 
   const result = await db.select().from(technicians).where(eq(technicians.id, id)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function getTechnicianByUserId(userId: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db.select().from(technicians).where(eq(technicians.userId, userId)).limit(1);
   return result.length > 0 ? result[0] : undefined;
 }
 
@@ -496,6 +524,10 @@ export async function upsertBusinessSettings(data: InsertBusinessSettings) {
 }
 
 // ============ DASHBOARD STATS ============
+// Revenue is reported as labelled period totals of PAID invoices, using the
+// invoice's paidAt (falling back to createdAt when paidAt is null). The old
+// all-time totalRevenue is kept in the response for backward compatibility
+// but must NOT be displayed on the dashboard as a current figure.
 export async function getDashboardStats() {
   const db = await getDb();
   if (!db) {
@@ -504,19 +536,59 @@ export async function getDashboardStats() {
       pendingRequests: 0,
       completedJobs: 0,
       totalRevenue: "0.00",
+      revenueToday: "0.00",
+      revenueThisWeek: "0.00",
+      revenueThisMonth: "0.00",
     };
   }
 
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const tomorrow = new Date(today);
-  tomorrow.setDate(tomorrow.getDate() + 1);
+  const now = new Date();
+  const startOfToday = new Date(now);
+  startOfToday.setHours(0, 0, 0, 0);
+  const startOfTomorrow = new Date(startOfToday);
+  startOfTomorrow.setDate(startOfTomorrow.getDate() + 1);
 
-  const [todayJobsResult, pendingResult, completedResult, revenueResult] = await Promise.all([
+  // Week starts Monday.
+  const startOfWeek = new Date(startOfToday);
+  const dayOfWeek = startOfWeek.getDay(); // 0 = Sunday
+  startOfWeek.setDate(startOfWeek.getDate() - ((dayOfWeek + 6) % 7));
+
+  const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+  const startOfNextMonth = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+
+  // Effective payment date: paidAt when set, otherwise createdAt.
+  const paidDate = sql`COALESCE(${invoices.paidAt}, ${invoices.createdAt})`;
+
+  const sumPaidInvoicesBetween = (from: Date, to: Date) =>
+    db
+      .select({ total: sql<string>`COALESCE(SUM(${invoices.total}), 0)` })
+      .from(invoices)
+      .where(
+        and(
+          eq(invoices.status, "paid"),
+          gte(paidDate, from),
+          lte(paidDate, to),
+        ),
+      );
+
+  const formatMoney = (value: unknown) => {
+    const n = typeof value === "string" ? parseFloat(value) : Number(value ?? 0);
+    return (Number.isNaN(n) ? 0 : n).toFixed(2);
+  };
+
+  const [
+    todayJobsResult,
+    pendingResult,
+    completedResult,
+    revenueResult,
+    revenueTodayResult,
+    revenueWeekResult,
+    revenueMonthResult,
+  ] = await Promise.all([
     db
       .select({ count: sql<number>`COUNT(*)` })
       .from(serviceRequests)
-      .where(and(gte(serviceRequests.scheduledDate, today), lte(serviceRequests.scheduledDate, tomorrow))),
+      .where(and(gte(serviceRequests.scheduledDate, startOfToday), lte(serviceRequests.scheduledDate, startOfTomorrow))),
     db
       .select({ count: sql<number>`COUNT(*)` })
       .from(serviceRequests)
@@ -526,13 +598,19 @@ export async function getDashboardStats() {
       .from(serviceRequests)
       .where(eq(serviceRequests.status, "completed")),
     db.select({ total: sql<string>`COALESCE(SUM(total), 0)` }).from(invoices).where(eq(invoices.status, "paid")),
+    sumPaidInvoicesBetween(startOfToday, startOfTomorrow),
+    sumPaidInvoicesBetween(startOfWeek, startOfTomorrow),
+    sumPaidInvoicesBetween(startOfMonth, startOfNextMonth),
   ]);
 
   return {
     todayJobs: todayJobsResult[0]?.count || 0,
     pendingRequests: pendingResult[0]?.count || 0,
     completedJobs: completedResult[0]?.count || 0,
-    totalRevenue: revenueResult[0]?.total || "0.00",
+    totalRevenue: formatMoney(revenueResult[0]?.total),
+    revenueToday: formatMoney(revenueTodayResult[0]?.total),
+    revenueThisWeek: formatMoney(revenueWeekResult[0]?.total),
+    revenueThisMonth: formatMoney(revenueMonthResult[0]?.total),
   };
 }
 
@@ -641,6 +719,32 @@ export async function deleteNotification(id: number) {
   await db.delete(notifications).where(eq(notifications.id, id));
 }
 
+/**
+ * Dedupe guard for appointment reminders: true when an appointment_reminder
+ * notification already exists for this service request, created today.
+ * Used by the scheduler so a restart or double tick never double-reminds.
+ */
+export async function hasAppointmentReminderToday(serviceRequestId: number) {
+  const db = await getDb();
+  if (!db) return false;
+
+  const startOfDay = new Date();
+  startOfDay.setHours(0, 0, 0, 0);
+
+  const result = await db
+    .select({ count: sql<number>`COUNT(*)` })
+    .from(notifications)
+    .where(
+      and(
+        eq(notifications.type, "appointment_reminder"),
+        eq(notifications.relatedEntityId, serviceRequestId),
+        gte(notifications.createdAt, startOfDay),
+      ),
+    );
+
+  return (result[0]?.count || 0) > 0;
+}
+
 // ============ NOTIFICATION PREFERENCES FUNCTIONS ============
 export async function getNotificationPreferences(recipientType: string, recipientId: number) {
   const db = await getDb();
@@ -701,6 +805,14 @@ export async function getPushTokens(recipientType: string, recipientId: number) 
     );
 }
 
+export async function getPushTokenByToken(token: string) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db.select().from(pushTokens).where(eq(pushTokens.token, token)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
 export async function registerPushToken(data: InsertPushToken) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
@@ -739,6 +851,100 @@ export async function deactivatePushToken(token: string) {
 }
 
 // ============ NOTIFICATION SERVICE ============
+// Expo push delivery (expo-server-sdk, the official Expo server library).
+// The client is created lazily so tests can substitute it via vi.mock.
+// Permanent delivery failures (DeviceNotRegistered / InvalidCredentials)
+// deactivate the token so we stop sending to dead devices.
+const PERMANENT_PUSH_ERRORS = new Set(["DeviceNotRegistered", "InvalidCredentials"]);
+
+let _expoClient: Expo | null = null;
+
+function getExpoClient(): Expo {
+  if (!_expoClient) _expoClient = new Expo();
+  return _expoClient;
+}
+
+async function deliverExpoPush(
+  tokens: string[],
+  title: string,
+  body: string,
+  data: Record<string, unknown>,
+): Promise<void> {
+  const validTokens = tokens.filter((token) => {
+    if (Expo.isExpoPushToken(token)) return true;
+    console.warn(`[Push] Skipping invalid Expo push token: ${token}`);
+    return false;
+  });
+  if (validTokens.length === 0) return;
+
+  const expo = getExpoClient();
+  const messages: ExpoPushMessage[] = validTokens.map((token) => ({
+    to: token,
+    title,
+    body,
+    data,
+    sound: "default",
+  }));
+
+  const deactivateForPermanentError = async (token: string, errorCode: string | undefined, where: string) => {
+    if (errorCode && PERMANENT_PUSH_ERRORS.has(errorCode)) {
+      console.warn(`[Push] ${where}: permanent error ${errorCode} for token ${token}; deactivating token`);
+      try {
+        await deactivatePushToken(token);
+      } catch (error) {
+        console.error(`[Push] Failed to deactivate token ${token}:`, error);
+      }
+    }
+  };
+
+  try {
+    const chunks = expo.chunkPushNotifications(messages);
+    const ticketIdToToken = new Map<string, string>();
+
+    let chunkOffset = 0;
+    for (const chunk of chunks) {
+      const tickets: ExpoPushTicket[] = await expo.sendPushNotificationsAsync(chunk);
+      console.log(`[Push] Sent ${chunk.length} push message(s); tickets:`, JSON.stringify(tickets));
+      for (let i = 0; i < tickets.length; i++) {
+        const ticket = tickets[i];
+        const token = validTokens[chunkOffset + i];
+        if (!ticket) continue;
+        if (ticket.status === "error") {
+          console.error(`[Push] Ticket error for token ${token}:`, ticket.message, ticket.details);
+          await deactivateForPermanentError(token, ticket.details?.error, "ticket");
+        } else if (ticket.id) {
+          ticketIdToToken.set(ticket.id, token);
+        }
+      }
+      chunkOffset += chunk.length;
+    }
+
+    // Delivery receipts: check what Expo reports after attempting delivery.
+    const receiptIds = [...ticketIdToToken.keys()];
+    if (receiptIds.length > 0) {
+      for (const receiptChunk of expo.chunkPushNotificationReceiptIds(receiptIds)) {
+        let receipts: Record<string, { status: string; message?: string; details?: { error?: string } }>;
+        try {
+          receipts = await expo.getPushNotificationReceiptsAsync(receiptChunk);
+        } catch (error) {
+          console.error("[Push] Failed to fetch delivery receipts:", error);
+          break;
+        }
+        for (const [receiptId, receipt] of Object.entries(receipts)) {
+          if (receipt.status === "error") {
+            const token = ticketIdToToken.get(receiptId);
+            console.error(`[Push] Receipt error for ticket ${receiptId} (token ${token}):`, receipt.message, receipt.details);
+            if (token) await deactivateForPermanentError(token, receipt.details?.error, "receipt");
+          }
+        }
+      }
+    }
+  } catch (error) {
+    // Push delivery must never fail the notification record itself.
+    console.error("[Push] Failed to send push notification(s):", error);
+  }
+}
+
 export async function sendNotification(params: {
   recipientType: "technician" | "client" | "admin";
   recipientId: number;
@@ -770,21 +976,20 @@ export async function sendNotification(params: {
     relatedEntityId: params.relatedEntityId,
   });
 
-  // Get push tokens for the recipient
+  // Get push tokens for the recipient and deliver a real Expo push.
   const tokens = await getPushTokens(params.recipientType, params.recipientId);
 
-  // In a production app, you would send push notifications here using Expo's push notification service
-  // For now, we just log the notification
   if (tokens.length > 0) {
-    console.log(`[Notification] Would send push to ${tokens.length} device(s):`, {
-      title: params.title,
-      body: params.message,
-      data: {
+    await deliverExpoPush(
+      tokens.map((t) => t.token),
+      params.title,
+      params.message,
+      {
         type: params.type,
         relatedEntityType: params.relatedEntityType,
         relatedEntityId: params.relatedEntityId,
       },
-    });
+    );
   }
 
   return notificationId;
@@ -1127,9 +1332,9 @@ export async function generateServiceRequestFromRecurring(recurringServiceId: nu
   return { serviceRequestId, instanceId };
 }
 
-export async function processRecurringServices() {
+export async function processRecurringServices(): Promise<{ examined: number; generated: number; errors: number }> {
   const db = await getDb();
-  if (!db) return;
+  if (!db) return { examined: 0, generated: 0, errors: 0 };
 
   // Get all active recurring services where nextServiceDate is today or earlier
   const today = new Date();
@@ -1145,7 +1350,17 @@ export async function processRecurringServices() {
       )
     );
 
+  let generated = 0;
+  let errors = 0;
   for (const recurring of activeRecurring) {
-    await generateServiceRequestFromRecurring(recurring.id);
+    try {
+      const result = await generateServiceRequestFromRecurring(recurring.id);
+      if (result) generated += 1;
+    } catch (error) {
+      errors += 1;
+      console.error(`[Recurring] Failed to generate request for recurring service ${recurring.id}:`, error);
+    }
   }
+
+  return { examined: activeRecurring.length, generated, errors };
 }

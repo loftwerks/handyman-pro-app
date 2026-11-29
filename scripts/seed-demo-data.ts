@@ -1,0 +1,394 @@
+/**
+ * HandyPro demo-data definitions (Phase 0 seed) — PURE module, no DB access.
+ *
+ * Everything in this file is deterministic given a reference date (`now`):
+ * `buildSeedData(now)` returns the full fictional dataset the seed script
+ * inserts. Keeping the definitions here (separate from the runner in
+ * ./seed-demo.ts) lets tests assert the seed's invariants without a database.
+ *
+ * ALL people, addresses, emails and phone numbers below are FICTIONAL,
+ * invented for the demo. Phone numbers use the 555-01xx range reserved
+ * for fictional use. Demo emails use @example.com (clients) and
+ * @demo.handyman (staff/portal logins).
+ *
+ * DEV-ONLY CREDENTIALS: the passwords below are documented demo logins.
+ * They must NEVER be used outside this local dev database.
+ */
+
+export const STAFF_PASSWORD = "DemoPass123!";
+export const PORTAL_PASSWORD = "ClientPass123!";
+
+export const TAX_RATE_PCT = 6;
+
+/** Expected row counts after a successful seed (before the scheduler ticks). */
+export const EXPECTED_COUNTS = {
+  businessSettings: 1,
+  serviceCategories: 6,
+  users: 5, // 1 owner admin + 4 technicians
+  technicians: 4,
+  clients: 10,
+  portalAccounts: 2,
+  serviceRequests: 15,
+  scheduleSlots: 6,
+  invoices: 10,
+  payments: 4,
+  recurringServices: 4,
+  recurringServiceInstances: 0,
+  notifications: 8,
+  notificationPreferences: 7,
+  pushTokens: 0,
+} as const;
+
+export const REQUEST_STATUSES = ["new", "scheduled", "in_progress", "completed", "cancelled"] as const;
+export const INVOICE_STATUSES = ["draft", "sent", "paid", "overdue", "cancelled"] as const;
+export const RECURRING_FREQUENCIES = ["weekly", "biweekly", "monthly", "quarterly", "semiannually", "annually"] as const;
+export const NOTIFICATION_TYPES = [
+  "job_assignment",
+  "appointment_reminder",
+  "payment_confirmation",
+  "status_update",
+  "general",
+] as const;
+export const PAYMENT_METHODS = ["cash", "credit_card", "debit_card", "check", "bank_transfer", "digital_wallet"] as const;
+
+// ---------------------------------------------------------------------------
+// Safety guard (pure, unit-testable)
+// ---------------------------------------------------------------------------
+
+export interface GuardResult {
+  ok: boolean;
+  reason: string;
+}
+
+/**
+ * The seed may ONLY run against a local dev/demo database:
+ * hostname must be 127.0.0.1 / localhost / ::1 AND the database name must
+ * contain "dev" or "demo" (case-insensitive). Anything else is refused.
+ */
+export function isDevDatabaseUrl(raw: string | undefined): GuardResult {
+  if (!raw || raw.trim() === "") {
+    return { ok: false, reason: "DATABASE_URL is not set" };
+  }
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return { ok: false, reason: "DATABASE_URL is not a valid URL" };
+  }
+  const host = url.hostname.toLowerCase();
+  if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
+    return { ok: false, reason: `refusing non-local database host "${url.hostname}"` };
+  }
+  const dbName = decodeURIComponent(url.pathname.replace(/^\//, "")).toLowerCase();
+  if (!dbName.includes("dev") && !dbName.includes("demo")) {
+    return { ok: false, reason: `refusing database "${dbName}" (name must contain "dev" or "demo")` };
+  }
+  return { ok: true, reason: `dev database OK (${host}, database "${dbName}")` };
+}
+
+// ---------------------------------------------------------------------------
+// Money math (integer cents — no float drift)
+// ---------------------------------------------------------------------------
+
+export interface InvoiceItem {
+  description: string;
+  quantity: number;
+  unitPrice: number; // dollars, e.g. 85.5
+  total: number; // quantity * unitPrice, dollars
+}
+
+export interface InvoiceTotals {
+  subtotal: string;
+  taxAmount: string;
+  total: string;
+}
+
+const toCents = (dollars: number) => Math.round(dollars * 100);
+const fromCents = (cents: number) => (cents / 100).toFixed(2);
+
+/** subtotal = sum of line totals; tax = TAX_RATE_PCT% of subtotal (rounded); total = subtotal + tax. */
+export function invoiceTotals(items: InvoiceItem[], taxRatePct: number = TAX_RATE_PCT): InvoiceTotals {
+  const subtotalCents = items.reduce((sum, item) => sum + toCents(item.total), 0);
+  const taxCents = Math.round((subtotalCents * taxRatePct) / 100);
+  return {
+    subtotal: fromCents(subtotalCents),
+    taxAmount: fromCents(taxCents),
+    total: fromCents(subtotalCents + taxCents),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Date helpers — all dates derive from `now` so re-seeding stays relative.
+// The container's local clock is UTC; hours are chosen as UTC equivalents of
+// morning EST times (14:00 UTC = 09:00 EST) so a date lands on the same
+// calendar day in both zones.
+// ---------------------------------------------------------------------------
+
+/** `offsetDays` from `now`, at `hourUTC:minuteUTC`. */
+export function atDay(now: Date, offsetDays: number, hourUTC = 14, minuteUTC = 0): Date {
+  const d = new Date(now);
+  d.setUTCDate(d.getUTCDate() + offsetDays);
+  d.setUTCHours(hourUTC, minuteUTC, 0, 0);
+  return d;
+}
+
+/** Start of `now`'s calendar day (00:00 UTC). */
+export function startOfToday(now: Date): Date {
+  const d = new Date(now);
+  d.setUTCHours(0, 0, 0, 0);
+  return d;
+}
+
+// ---------------------------------------------------------------------------
+// Dataset
+// ---------------------------------------------------------------------------
+
+export interface SeedData {
+  businessSettings: {
+    businessName: string;
+    phone: string;
+    email: string;
+    address: string;
+    taxRate: string;
+    currency: string;
+    timezone: string;
+    workingHoursStart: string;
+    workingHoursEnd: string;
+  };
+  categories: { name: string; description: string; icon: string; color: string }[];
+  owner: { openId: string; name: string; email: string; role: "admin" };
+  technicianUsers: { openId: string; name: string; email: string; role: "technician" }[];
+  technicians: {
+    name: string;
+    email: string;
+    phone: string;
+    skills: string[];
+    certifications: string[];
+    status: "available" | "on_job" | "off_duty" | "break";
+    hourlyRate: string;
+    rating: string;
+  }[];
+  clients: {
+    name: string;
+    email: string;
+    phone: string;
+    address: string;
+    city: string;
+    state: string;
+    zipCode: string;
+    notes: string;
+  }[];
+  /** Portal accounts reference clients by index into `clients`. */
+  portalClientIndexes: number[];
+  requests: {
+    clientIndex: number;
+    categoryIndex: number;
+    title: string;
+    description: string;
+    status: (typeof REQUEST_STATUSES)[number];
+    priority: "low" | "medium" | "high" | "urgent";
+    technicianIndex: number | null;
+    dayOffset: number | null; // scheduled day relative to today; null = unscheduled
+    startTime: string | null;
+    endTime: string | null;
+    estimatedCost: string;
+    actualCost: string | null;
+    notes: string | null;
+    completionNotes: string | null;
+  }[];
+  invoices: {
+    invoiceNumber: string;
+    clientIndex: number;
+    requestIndex: number | null;
+    items: InvoiceItem[];
+    status: (typeof INVOICE_STATUSES)[number];
+    dueDayOffset: number;
+    paidDayOffset: number | null; // null = unpaid; 0 = paid today
+    paidHourUTC: number;
+    notes: string;
+  }[];
+  /** One payment per paid invoice; method chosen per invoice below. */
+  paymentMethods: ("cash" | "credit_card" | "check")[];
+  recurring: {
+    clientIndex: number;
+    categoryIndex: number;
+    title: string;
+    description: string;
+    frequency: (typeof RECURRING_FREQUENCIES)[number];
+    dayOfWeek: number | null;
+    dayOfMonth: number | null;
+    monthOfYear: number | null;
+    estimatedCost: string;
+    address: string;
+    startDayOffset: number;
+    lastServiceDayOffset: number | null;
+    nextServiceDayOffset: number | "today-start";
+  }[];
+}
+
+export function buildSeedData(now: Date): SeedData {
+  return {
+    businessSettings: {
+      businessName: "HandyPro Demo Co.",
+      phone: "(313) 555-0100",
+      email: "hello@demo.handyman",
+      address: "1000 Woodward Ave, Detroit, MI 48226",
+      taxRate: "6.00",
+      currency: "USD",
+      timezone: "America/New_York",
+      workingHoursStart: "08:00",
+      workingHoursEnd: "18:00",
+    },
+
+    categories: [
+      { name: "Plumbing", description: "Leaks, fixtures, drains and water heaters", icon: "wrench", color: "#2563EB" },
+      { name: "Electrical", description: "Panels, outlets, lighting and wiring", icon: "zap", color: "#F59E0B" },
+      { name: "Carpentry", description: "Decks, trim, doors and wood repair", icon: "hammer", color: "#92400E" },
+      { name: "Painting", description: "Interior and exterior painting", icon: "paintbrush", color: "#7C3AED" },
+      { name: "Drywall", description: "Drywall repair, patching and finishing", icon: "layers", color: "#64748B" },
+      { name: "General Repairs", description: "Yard work, handyman jobs and odd repairs", icon: "tool", color: "#059669" },
+    ],
+
+    owner: { openId: "demo-owner", name: "Dana Owner", email: "owner@demo.handyman", role: "admin" },
+
+    technicianUsers: [
+      { openId: "demo-tech-1", name: "Andre Whitfield", email: "tech1@demo.handyman", role: "technician" },
+      { openId: "demo-tech-2", name: "Sofia Ramirez", email: "tech2@demo.handyman", role: "technician" },
+      { openId: "demo-tech-3", name: "James Okafor", email: "tech3@demo.handyman", role: "technician" },
+      { openId: "demo-tech-4", name: "Lena Kowalski", email: "tech4@demo.handyman", role: "technician" },
+    ],
+
+    technicians: [
+      {
+        name: "Andre Whitfield",
+        email: "tech1@demo.handyman",
+        phone: "(313) 555-0111",
+        skills: ["Plumbing", "Electrical"],
+        certifications: ["Licensed Journeyman Plumber"],
+        status: "available",
+        hourlyRate: "65.00",
+        rating: "4.90",
+      },
+      {
+        name: "Sofia Ramirez",
+        email: "tech2@demo.handyman",
+        phone: "(313) 555-0112",
+        skills: ["Painting", "Drywall"],
+        certifications: ["EPA Lead-Safe Certified"],
+        status: "on_job",
+        hourlyRate: "55.00",
+        rating: "4.80",
+      },
+      {
+        name: "James Okafor",
+        email: "tech3@demo.handyman",
+        phone: "(313) 555-0113",
+        skills: ["Carpentry", "General Repairs"],
+        certifications: ["OSHA 10"],
+        status: "available",
+        hourlyRate: "60.00",
+        rating: "4.70",
+      },
+      {
+        name: "Lena Kowalski",
+        email: "tech4@demo.handyman",
+        phone: "(313) 555-0114",
+        skills: ["Electrical", "General Repairs"],
+        certifications: ["Licensed Electrician"],
+        status: "available",
+        hourlyRate: "58.00",
+        rating: "4.90",
+      },
+    ],
+
+    clients: [
+      { name: "Marcus Johnson", email: "marcus.johnson@example.com", phone: "(313) 555-0142", address: "1420 W Grand Blvd", city: "Detroit", state: "MI", zipCode: "48208", notes: "Prefers morning appointments. Dog on site — call on arrival." },
+      { name: "Angela Torres", email: "angela.torres@example.com", phone: "(313) 555-0187", address: "87 Elm St", city: "Dearborn", state: "MI", zipCode: "48124", notes: "Gate code 4410. Text before arrival." },
+      { name: "Brian Kowalski", email: "brian.kowalski@example.com", phone: "(248) 555-0119", address: "2210 Woodward Ave", city: "Ferndale", state: "MI", zipCode: "48220", notes: "Deck is 12 years old; check joists." },
+      { name: "Denise Carter", email: "denise.carter@example.com", phone: "(313) 555-0163", address: "5400 Orchard Lake Rd", city: "Southfield", state: "MI", zipCode: "48034", notes: "Two-story home; paint is Benjamin Moore White Dove." },
+      { name: "Robert Nguyen", email: "robert.nguyen@example.com", phone: "(248) 555-0127", address: "312 Maple Ave", city: "Royal Oak", state: "MI", zipCode: "48067", notes: "Rental property — tenant is home weekdays after 5pm." },
+      { name: "Keisha Williams", email: "keisha.williams@example.com", phone: "(313) 555-0155", address: "915 Livernois Ave", city: "Troy", state: "MI", zipCode: "48083", notes: "Weekly lawn client. Side gate sticks — lift to open." },
+      { name: "Tom Becker", email: "tom.becker@example.com", phone: "(734) 555-0131", address: "44 Ann Arbor Rd", city: "Ann Arbor", state: "MI", zipCode: "48103", notes: "Gutters clog every fall; large oak over the roof." },
+      { name: "Latoya Brown", email: "latoya.brown@example.com", phone: "(313) 555-0174", address: "1200 E Warren Ave", city: "Detroit", state: "MI", zipCode: "48214", notes: "Overdue balance — collect before starting new work." },
+      { name: "Sam Patel", email: "sam.patel@example.com", phone: "(313) 555-0198", address: "7600 N Telegraph Rd", city: "Dearborn Heights", state: "MI", zipCode: "48127", notes: "New client; referred by Marcus Johnson." },
+      { name: "Grace Miller", email: "grace.miller@example.com", phone: "(313) 555-0120", address: "33 Lakeshore Dr", city: "Grosse Pointe", state: "MI", zipCode: "48236", notes: "Lakefront home; watch for damp in the basement." },
+    ],
+
+    portalClientIndexes: [0, 1], // Marcus Johnson + Angela Torres get portal logins
+
+    requests: [
+      // --- completed (4) ---
+      { clientIndex: 0, categoryIndex: 0, title: "Fix leaking kitchen faucet", description: "Kitchen faucet drips constantly and the base leaks into the cabinet below.", status: "completed", priority: "medium", technicianIndex: 0, dayOffset: -13, startTime: "09:00", endTime: "11:00", estimatedCost: "180.00", actualCost: "165.00", notes: null, completionNotes: "Replaced cartridge and supply lines. Leak resolved." },
+      { clientIndex: 1, categoryIndex: 1, title: "Replace faulty breaker panel", description: "Main breaker trips under load; panel is 30 years old and undersized for the house.", status: "completed", priority: "high", technicianIndex: 0, dayOffset: -11, startTime: "08:00", endTime: "15:00", estimatedCost: "850.00", actualCost: "820.00", notes: null, completionNotes: "Installed new 200A panel. Passed inspection." },
+      { clientIndex: 2, categoryIndex: 2, title: "Repair rotted deck boards", description: "Six deck boards rotted through near the stairs; check joists underneath.", status: "completed", priority: "medium", technicianIndex: 2, dayOffset: -9, startTime: "09:00", endTime: "14:00", estimatedCost: "640.00", actualCost: "610.00", notes: null, completionNotes: "Replaced 6 boards and 2 joists. Stained to match." },
+      { clientIndex: 3, categoryIndex: 3, title: "Repaint master bedroom", description: "Repaint master bedroom walls and ceiling, two coats, White Dove.", status: "completed", priority: "low", technicianIndex: 1, dayOffset: -6, startTime: "09:00", endTime: "16:00", estimatedCost: "950.00", actualCost: "925.00", notes: null, completionNotes: "Two coats complete. Touch-up paint left with client." },
+      // --- in_progress (2) ---
+      { clientIndex: 4, categoryIndex: 4, title: "Patch drywall after leak repair", description: "Two large holes in the living-room wall left after the plumber fixed a pipe leak.", status: "in_progress", priority: "medium", technicianIndex: 1, dayOffset: -2, startTime: "09:00", endTime: "13:00", estimatedCost: "320.00", actualCost: null, notes: "First coat of mud done; needs sanding and second coat.", completionNotes: null },
+      { clientIndex: 5, categoryIndex: 2, title: "Build custom shelving in garage", description: "Wall-mounted shelving along the garage north wall, 12 ft run.", status: "in_progress", priority: "low", technicianIndex: 2, dayOffset: -1, startTime: "10:00", endTime: "15:00", estimatedCost: "540.00", actualCost: null, notes: "Frame built; shelves going up tomorrow.", completionNotes: null },
+      // --- scheduled (4) ---
+      { clientIndex: 6, categoryIndex: 0, title: "Install new water heater", description: "Replace 12-year-old 40-gal water heater with a 50-gal unit.", status: "scheduled", priority: "high", technicianIndex: 0, dayOffset: 0, startTime: "09:00", endTime: "12:00", estimatedCost: "1150.00", actualCost: null, notes: "Old unit drained and ready for haul-away.", completionNotes: null },
+      { clientIndex: 7, categoryIndex: 1, title: "Install ceiling fan in living room", description: "Install a 52-inch ceiling fan with remote; existing fixture has no fan-rated box.", status: "scheduled", priority: "medium", technicianIndex: 3, dayOffset: 1, startTime: "10:00", endTime: "12:00", estimatedCost: "210.00", actualCost: null, notes: null, completionNotes: null },
+      { clientIndex: 8, categoryIndex: 3, title: "Paint upstairs hallway", description: "Repaint upstairs hallway and stairwell, one accent wall in navy.", status: "scheduled", priority: "low", technicianIndex: 1, dayOffset: 2, startTime: "09:00", endTime: "15:00", estimatedCost: "480.00", actualCost: null, notes: null, completionNotes: null },
+      { clientIndex: 9, categoryIndex: 5, title: "Fall yard cleanup", description: "Leaf removal, gutter check and winterize outdoor faucets.", status: "scheduled", priority: "medium", technicianIndex: 3, dayOffset: 4, startTime: "08:00", endTime: "12:00", estimatedCost: "260.00", actualCost: null, notes: null, completionNotes: null },
+      // --- new (3, unassigned) ---
+      { clientIndex: 8, categoryIndex: 0, title: "Unclog bathroom drain", description: "Guest bathroom sink drains very slowly; likely hair buildup in the trap.", status: "new", priority: "medium", technicianIndex: null, dayOffset: null, startTime: null, endTime: null, estimatedCost: "120.00", actualCost: null, notes: null, completionNotes: null },
+      { clientIndex: 9, categoryIndex: 4, title: "Fix hole in hallway drywall", description: "Doorknob punched a hole in the hallway drywall.", status: "new", priority: "low", technicianIndex: null, dayOffset: null, startTime: null, endTime: null, estimatedCost: "140.00", actualCost: null, notes: null, completionNotes: null },
+      { clientIndex: 0, categoryIndex: 1, title: "Add outdoor outlet on patio", description: "Install a GFCI outlet on the back patio for holiday lights.", status: "new", priority: "low", technicianIndex: null, dayOffset: null, startTime: null, endTime: null, estimatedCost: "190.00", actualCost: null, notes: null, completionNotes: null },
+      // --- cancelled (2) ---
+      { clientIndex: 4, categoryIndex: 5, title: "Assemble backyard shed kit", description: "Assemble an 8x10 shed kit in the backyard.", status: "cancelled", priority: "low", technicianIndex: 2, dayOffset: -8, startTime: "09:00", endTime: "16:00", estimatedCost: "450.00", actualCost: null, notes: "Client cancelled — decided to return the kit.", completionNotes: null },
+      { clientIndex: 7, categoryIndex: 3, title: "Paint basement stairwell", description: "Paint basement stairwell walls and steps.", status: "cancelled", priority: "low", technicianIndex: 1, dayOffset: -5, startTime: "09:00", endTime: "13:00", estimatedCost: "380.00", actualCost: null, notes: "Client cancelled — selling the house instead.", completionNotes: null },
+    ],
+
+    invoices: [
+      // --- paid (4): 1 today, 1 this week (Fri), 2 earlier this month ---
+      { invoiceNumber: "INV-DEMO-0001", clientIndex: 0, requestIndex: 0, items: [{ description: "Faucet cartridge + supply lines", quantity: 1, unitPrice: 75, total: 75 }, { description: "Labor — faucet repair (2 hrs)", quantity: 2, unitPrice: 45, total: 90 }], status: "paid", dueDayOffset: -1, paidDayOffset: 0, paidHourUTC: 15, notes: "Paid in full." },
+      { invoiceNumber: "INV-DEMO-0002", clientIndex: 1, requestIndex: 1, items: [{ description: "200A breaker panel", quantity: 1, unitPrice: 420, total: 420 }, { description: "Labor — panel replacement (8 hrs)", quantity: 8, unitPrice: 50, total: 400 }], status: "paid", dueDayOffset: -4, paidDayOffset: -2, paidHourUTC: 15, notes: "Paid by card." },
+      { invoiceNumber: "INV-DEMO-0003", clientIndex: 2, requestIndex: 2, items: [{ description: "Pressure-treated deck boards", quantity: 6, unitPrice: 28, total: 168 }, { description: "Joists + hardware", quantity: 1, unitPrice: 92, total: 92 }, { description: "Labor — deck repair (6 hrs)", quantity: 6, unitPrice: 50, total: 300 }, { description: "Stain + supplies", quantity: 1, unitPrice: 50, total: 50 }], status: "paid", dueDayOffset: -6, paidDayOffset: -9, paidHourUTC: 16, notes: "Paid by check." },
+      { invoiceNumber: "INV-DEMO-0004", clientIndex: 3, requestIndex: 3, items: [{ description: "Paint + primer (White Dove)", quantity: 1, unitPrice: 185, total: 185 }, { description: "Labor — painting (12 hrs)", quantity: 12, unitPrice: 50, total: 600 }, { description: "Supplies + drop cloths", quantity: 1, unitPrice: 40, total: 40 }, { description: "Ceiling paint", quantity: 1, unitPrice: 100, total: 100 }], status: "paid", dueDayOffset: -3, paidDayOffset: -13, paidHourUTC: 17, notes: "Paid by card." },
+      // --- sent (3) ---
+      { invoiceNumber: "INV-DEMO-0005", clientIndex: 4, requestIndex: 4, items: [{ description: "Drywall sheets + mud", quantity: 1, unitPrice: 85, total: 85 }, { description: "Labor — drywall patch (4 hrs)", quantity: 4, unitPrice: 50, total: 200 }], status: "sent", dueDayOffset: 7, paidDayOffset: null, paidHourUTC: 15, notes: "Net 14." },
+      { invoiceNumber: "INV-DEMO-0006", clientIndex: 5, requestIndex: 5, items: [{ description: "Lumber + brackets", quantity: 1, unitPrice: 190, total: 190 }, { description: "Labor — shelving (6 hrs)", quantity: 6, unitPrice: 50, total: 300 }], status: "sent", dueDayOffset: 4, paidDayOffset: null, paidHourUTC: 15, notes: "Net 14." },
+      { invoiceNumber: "INV-DEMO-0007", clientIndex: 6, requestIndex: 6, items: [{ description: "50-gal water heater", quantity: 1, unitPrice: 720, total: 720 }, { description: "Labor — install (3 hrs)", quantity: 3, unitPrice: 50, total: 150 }], status: "sent", dueDayOffset: 14, paidDayOffset: null, paidHourUTC: 15, notes: "Deposit of $500 already discussed; balance on completion." },
+      // --- overdue (1) ---
+      { invoiceNumber: "INV-DEMO-0008", clientIndex: 7, requestIndex: null, items: [{ description: "Ceiling fan + fan-rated box", quantity: 1, unitPrice: 120, total: 120 }, { description: "Labor — install (2 hrs)", quantity: 2, unitPrice: 50, total: 100 }], status: "overdue", dueDayOffset: -7, paidDayOffset: null, paidHourUTC: 15, notes: "Past due — follow up with client." },
+      // --- draft (2) ---
+      { invoiceNumber: "INV-DEMO-0009", clientIndex: 8, requestIndex: 8, items: [{ description: "Drain snake service", quantity: 1, unitPrice: 120, total: 120 }], status: "draft", dueDayOffset: 14, paidDayOffset: null, paidHourUTC: 15, notes: "Draft — not yet sent." },
+      { invoiceNumber: "INV-DEMO-0010", clientIndex: 9, requestIndex: 9, items: [{ description: "Leaf removal + haul-away", quantity: 1, unitPrice: 150, total: 150 }, { description: "Faucet winterizing", quantity: 1, unitPrice: 60, total: 60 }], status: "draft", dueDayOffset: 14, paidDayOffset: null, paidHourUTC: 15, notes: "Draft — not yet sent." },
+    ],
+
+    paymentMethods: ["credit_card", "cash", "check", "credit_card"],
+
+    recurring: [
+      {
+        clientIndex: 5, categoryIndex: 5, title: "Weekly Lawn Care & Yard Cleanup", description: "Mow, trim edges and clear clippings every week.",
+        frequency: "weekly", dayOfWeek: 0, dayOfMonth: null, monthOfYear: null, estimatedCost: "85.00",
+        address: "915 Livernois Ave, Troy, MI 48083", startDayOffset: -21, lastServiceDayOffset: -7,
+        nextServiceDayOffset: "today-start", // start of today (00:00 UTC): due NOW, so the scheduler generates a job on its next tick
+      },
+      {
+        clientIndex: 0, categoryIndex: 5, title: "Monthly HVAC Filter Replacement", description: "Replace furnace filters and check airflow monthly.",
+        frequency: "monthly", dayOfWeek: null, dayOfMonth: 15, monthOfYear: null, estimatedCost: "45.00",
+        address: "1420 W Grand Blvd, Detroit, MI 48208", startDayOffset: -60, lastServiceDayOffset: -14,
+        nextServiceDayOffset: 16, // Dec 15
+      },
+      {
+        clientIndex: 6, categoryIndex: 5, title: "Quarterly Gutter Cleaning", description: "Clean gutters and downspouts; flush and check for leaks.",
+        frequency: "quarterly", dayOfWeek: null, dayOfMonth: 10, monthOfYear: null, estimatedCost: "180.00",
+        address: "44 Ann Arbor Rd, Ann Arbor, MI 48103", startDayOffset: -90, lastServiceDayOffset: -50,
+        nextServiceDayOffset: 11, // Dec 10
+      },
+      {
+        clientIndex: 2, categoryIndex: 2, title: "Annual Furnace Tune-Up", description: "Full furnace inspection, cleaning and safety check each fall.",
+        frequency: "annually", dayOfWeek: null, dayOfMonth: 15, monthOfYear: 10, estimatedCost: "220.00",
+        address: "2210 Woodward Ave, Ferndale, MI 48220", startDayOffset: -365, lastServiceDayOffset: -45,
+        nextServiceDayOffset: 320, // Oct 15 next year
+      },
+    ],
+  };
+}
+
+/** Resolve a recurring service's nextServiceDate from its definition. */
+export function recurringNextServiceDate(now: Date, r: SeedData["recurring"][number]): Date {
+  if (r.nextServiceDayOffset === "today-start") return startOfToday(now);
+  return atDay(now, r.nextServiceDayOffset, 9, 0);
+}

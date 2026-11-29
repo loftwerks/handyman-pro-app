@@ -1,0 +1,300 @@
+import "dotenv/config";
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from "vitest";
+import { eq } from "drizzle-orm";
+import {
+  clients,
+  invoices,
+  notifications,
+  pushTokens,
+  recurringServiceInstances,
+  recurringServices,
+  serviceRequests,
+} from "../drizzle/schema";
+import * as db from "../server/db";
+import { runSchedulerTick, sendAppointmentReminders } from "../server/recurring-scheduler";
+
+// Mock the Expo server SDK so no test ever hits the real Expo push API.
+// The mock records every call so tests can assert the exact payload and
+// simulate ticket/receipt outcomes (including DeviceNotRegistered).
+const expoMock = vi.hoisted(() => ({
+  sendPushNotificationsAsync: vi.fn(),
+  getPushNotificationReceiptsAsync: vi.fn(),
+  chunkPushNotifications: vi.fn((messages: unknown[]) => [messages]),
+  chunkPushNotificationReceiptIds: vi.fn((ids: unknown[]) => [ids]),
+}));
+
+vi.mock("expo-server-sdk", () => {
+  class MockExpo {
+    static isExpoPushToken(token: unknown) {
+      return typeof token === "string" && token.startsWith("ExponentPushToken[");
+    }
+    static pushNotificationChunkSizeLimit = 100;
+    static pushNotificationReceiptChunkSizeLimit = 1000;
+    sendPushNotificationsAsync = expoMock.sendPushNotificationsAsync;
+    getPushNotificationReceiptsAsync = expoMock.getPushNotificationReceiptsAsync;
+    chunkPushNotifications = expoMock.chunkPushNotifications;
+    chunkPushNotificationReceiptIds = expoMock.chunkPushNotificationReceiptIds;
+  }
+  return { Expo: MockExpo, default: MockExpo };
+});
+
+const TEST_CLIENT_NAME = "Phase0 Scheduler Test Client";
+
+let clientId = 0;
+const createdRequestIds: number[] = [];
+const createdRecurringIds: number[] = [];
+const createdInvoiceIds: number[] = [];
+
+async function cleanupTestRows() {
+  const conn = await db.getDb();
+  if (!conn) return;
+  // Delete in dependency order (children first).
+  if (createdRequestIds.length > 0) {
+    for (const id of createdRequestIds) {
+      await conn.delete(notifications).where(eq(notifications.relatedEntityId, id));
+    }
+    await conn.delete(recurringServiceInstances).where(eq(recurringServiceInstances.recurringServiceId, createdRecurringIds[0] ?? -1));
+    for (const id of createdRequestIds) {
+      await conn.delete(serviceRequests).where(eq(serviceRequests.id, id));
+    }
+  }
+  for (const id of createdRecurringIds) {
+    await conn.delete(recurringServices).where(eq(recurringServices.id, id));
+  }
+  if (clientId) {
+    await conn.delete(pushTokens).where(eq(pushTokens.recipientId, clientId));
+    await conn.delete(notifications).where(eq(notifications.recipientId, clientId));
+    for (const id of createdInvoiceIds) {
+      await conn.delete(invoices).where(eq(invoices.id, id));
+    }
+    await conn.delete(clients).where(eq(clients.id, clientId));
+  }
+  createdRequestIds.length = 0;
+  createdRecurringIds.length = 0;
+  createdInvoiceIds.length = 0;
+}
+
+beforeAll(async () => {
+  const conn = await db.getDb();
+  expect(conn, "dev DB must be available (DATABASE_URL from .env)").toBeTruthy();
+  clientId = await db.createClient({ name: TEST_CLIENT_NAME });
+});
+
+afterAll(async () => {
+  await cleanupTestRows();
+});
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  expoMock.sendPushNotificationsAsync.mockResolvedValue([]);
+  expoMock.getPushNotificationReceiptsAsync.mockResolvedValue({});
+});
+
+function startOfDay(d: Date) {
+  const out = new Date(d);
+  out.setHours(0, 0, 0, 0);
+  return out;
+}
+
+describe("scheduler tick (real dev DB)", () => {
+  it("generates a service request from a due recurring service", async () => {
+    const today = startOfDay(new Date());
+    const recurringId = await db.createRecurringService({
+      clientId,
+      title: "Phase0 Test Weekly Clean",
+      frequency: "weekly",
+      status: "active",
+      startDate: today,
+      nextServiceDate: today,
+    });
+    createdRecurringIds.push(recurringId);
+
+    const status = await runSchedulerTick();
+
+    expect(status.servicesExamined).toBeGreaterThanOrEqual(1);
+    expect(status.jobsGenerated).toBeGreaterThanOrEqual(1);
+    expect(status.lastRunAt).not.toBeNull();
+    expect(status.lastError).toBeNull();
+
+    const jobs = await db.getServiceRequests({ clientId });
+    const generated = jobs.filter((j) => j.title === "Phase0 Test Weekly Clean");
+    expect(generated.length).toBe(1);
+    expect(generated[0].status).toBe("scheduled");
+    createdRequestIds.push(generated[0].id);
+
+    // The recurring service advanced to its next date.
+    const updated = await db.getRecurringServiceById(recurringId);
+    expect(updated?.nextServiceDate).not.toBeNull();
+    expect(new Date(updated!.nextServiceDate!).getTime()).toBeGreaterThan(today.getTime());
+  });
+});
+
+describe("Expo push delivery (mocked Expo API)", () => {
+  const fakeToken = "ExponentPushToken[phase0-test-token-000000000001]";
+
+  it("sends the right payload to the Expo endpoint for a test token", async () => {
+    expoMock.sendPushNotificationsAsync.mockResolvedValue([{ status: "ok", id: "receipt-1" }]);
+    expoMock.getPushNotificationReceiptsAsync.mockResolvedValue({ "receipt-1": { status: "ok" } });
+
+    await db.registerPushToken({
+      recipientType: "client",
+      recipientId: clientId,
+      token: fakeToken,
+      platform: "android",
+    });
+
+    const notificationId = await db.sendNotification({
+      recipientType: "client",
+      recipientId: clientId,
+      type: "general",
+      title: "Phase0 Test Push",
+      message: "Hello from the Phase 0 push test",
+    });
+
+    // In-app notification record is still created exactly as before.
+    expect(notificationId).not.toBeNull();
+    const stored = await db.getNotificationById(notificationId as number);
+    expect(stored?.title).toBe("Phase0 Test Push");
+
+    // The Expo client was called with the token, title, body and data.
+    expect(expoMock.sendPushNotificationsAsync).toHaveBeenCalledTimes(1);
+    const sentMessages = expoMock.sendPushNotificationsAsync.mock.calls[0][0] as {
+      to: string;
+      title: string;
+      body: string;
+      data: Record<string, unknown>;
+    }[];
+    expect(sentMessages).toHaveLength(1);
+    expect(sentMessages[0].to).toBe(fakeToken);
+    expect(sentMessages[0].title).toBe("Phase0 Test Push");
+    expect(sentMessages[0].body).toBe("Hello from the Phase 0 push test");
+    expect(sentMessages[0].data.type).toBe("general");
+
+    // Receipts were checked and the token stays active on success.
+    expect(expoMock.getPushNotificationReceiptsAsync).toHaveBeenCalledWith(["receipt-1"]);
+    const tokenRow = await db.getPushTokenByToken(fakeToken);
+    expect(tokenRow?.isActive).toBe(true);
+  });
+
+  it("deactivates the token when a receipt reports DeviceNotRegistered", async () => {
+    expoMock.sendPushNotificationsAsync.mockResolvedValue([{ status: "ok", id: "receipt-2" }]);
+    expoMock.getPushNotificationReceiptsAsync.mockResolvedValue({
+      "receipt-2": {
+        status: "error",
+        message: "DeviceNotRegistered",
+        details: { error: "DeviceNotRegistered" },
+      },
+    });
+
+    await db.sendNotification({
+      recipientType: "client",
+      recipientId: clientId,
+      type: "general",
+      title: "Phase0 Test Push 2",
+      message: "This token is dead",
+    });
+
+    const tokenRow = await db.getPushTokenByToken(fakeToken);
+    expect(tokenRow?.isActive).toBe(false);
+  });
+
+  it("deactivates the token on a ticket-level DeviceNotRegistered error", async () => {
+    // Re-activate the token for this case.
+    await db.registerPushToken({
+      recipientType: "client",
+      recipientId: clientId,
+      token: fakeToken,
+      platform: "android",
+    });
+    expoMock.sendPushNotificationsAsync.mockResolvedValue([
+      { status: "error", message: "DeviceNotRegistered", details: { error: "DeviceNotRegistered" } },
+    ]);
+
+    await db.sendNotification({
+      recipientType: "client",
+      recipientId: clientId,
+      type: "general",
+      title: "Phase0 Test Push 3",
+      message: "Ticket-level failure",
+    });
+
+    const tokenRow = await db.getPushTokenByToken(fakeToken);
+    expect(tokenRow?.isActive).toBe(false);
+  });
+});
+
+describe("appointment reminder dedupe (real dev DB)", () => {
+  it("second tick on the same day sends nothing new", async () => {
+    const tomorrow = startOfDay(new Date());
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    tomorrow.setHours(10, 0, 0, 0);
+
+    const requestId = await db.createServiceRequest({
+      clientId,
+      title: "Phase0 Test Reminder Job",
+      status: "scheduled",
+      scheduledDate: tomorrow,
+      scheduledStartTime: "10:00",
+    });
+    createdRequestIds.push(requestId);
+
+    const first = await sendAppointmentReminders();
+    expect(first.sent).toBeGreaterThanOrEqual(1);
+
+    const remindersAfterFirst = await db.getNotifications({ type: "appointment_reminder" });
+    const forJobAfterFirst = remindersAfterFirst.filter((n) => n.relatedEntityId === requestId);
+    expect(forJobAfterFirst.length).toBe(1);
+
+    const second = await sendAppointmentReminders();
+    expect(second.sent).toBe(0);
+
+    const remindersAfterSecond = await db.getNotifications({ type: "appointment_reminder" });
+    const forJobAfterSecond = remindersAfterSecond.filter((n) => n.relatedEntityId === requestId);
+    expect(forJobAfterSecond.length).toBe(1);
+  });
+});
+
+describe("dashboard stats periods (real dev DB)", () => {
+  it("sums PAID invoices by paidAt into today / week / month buckets", async () => {
+    const now = new Date();
+    const today = startOfDay(now);
+    const threeDaysAgo = new Date(today);
+    threeDaysAgo.setDate(threeDaysAgo.getDate() - 3);
+    const tenDaysAgo = new Date(today);
+    tenDaysAgo.setDate(tenDaysAgo.getDate() - 10);
+
+    const mkInvoice = async (n: string, total: string, status: "paid" | "sent", paidAt: Date | null) => {
+      const id = await db.createInvoice({
+        invoiceNumber: n,
+        clientId,
+        subtotal: total,
+        total,
+        status,
+        paidAt,
+      });
+      createdInvoiceIds.push(id);
+      return id;
+    };
+
+    // Baseline first: the dev DB may already hold seeded demo invoices, so
+    // assert the DELTAS this test's invoices add, not absolute totals.
+    const before = await db.getDashboardStats();
+    const add = (base: string, delta: number) => (parseFloat(base) + delta).toFixed(2);
+
+    // Today: $100.00 paid today + $25.00 paid with null paidAt (falls back to createdAt = today).
+    await mkInvoice("INV-P0-TODAY", "100.00", "paid", today);
+    await mkInvoice("INV-P0-NOPAIDAT", "25.00", "paid", null);
+    // This week (but not today): $50.00 paid 3 days ago.
+    await mkInvoice("INV-P0-WEEK", "50.00", "paid", threeDaysAgo);
+    // This month (but not this week): $200.00 paid 10 days ago.
+    await mkInvoice("INV-P0-MONTH", "200.00", "paid", tenDaysAgo);
+    // Unpaid: $999.00 sent invoice must not count anywhere.
+    await mkInvoice("INV-P0-UNPAID", "999.00", "sent", null);
+
+    const stats = await db.getDashboardStats();
+
+    expect(stats.revenueToday).toBe(add(before.revenueToday, 125));
+    expect(stats.revenueThisWeek).toBe(add(before.revenueThisWeek, 175));
+    expect(stats.revenueThisMonth).toBe(add(before.revenueThisMonth, 375));
+  });
+});

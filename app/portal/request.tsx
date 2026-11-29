@@ -1,5 +1,5 @@
 import { ScrollView, Text, View, Pressable, TextInput, Alert, ActivityIndicator } from "react-native";
-import { useRouter, useLocalSearchParams } from "expo-router";
+import { useRouter } from "expo-router";
 import { useState } from "react";
 
 import { ScreenContainer } from "@/components/screen-container";
@@ -52,13 +52,12 @@ function FormField({ label, value, onChangeText, placeholder, multiline = false,
 
 export default function CustomerRequestScreen() {
   const router = useRouter();
-  const { clientId } = useLocalSearchParams<{ clientId: string }>();
   const colors = useColors();
   const utils = trpc.useUtils();
 
-  const parsedClientId = parseInt(clientId || "0", 10);
-
-  const { data: client } = trpc.clients.get.useQuery({ id: parsedClientId });
+  // Portal callers are already authenticated as one client; the server
+  // forces the new request onto that client's id.
+  const { data: client } = trpc.portal.me.useQuery();
 
   const [serviceType, setServiceType] = useState<string | null>(null);
   const [description, setDescription] = useState("");
@@ -67,9 +66,9 @@ export default function CustomerRequestScreen() {
   const [address, setAddress] = useState(client?.address || "");
   const [notes, setNotes] = useState("");
 
-  const createMutation = trpc.requests.create.useMutation({
+  const createMutation = trpc.portal.createRequest.useMutation({
     onSuccess: () => {
-      utils.requests.list.invalidate();
+      utils.portal.myRequests.invalidate();
       Alert.alert(
         "Request Submitted",
         "Your service request has been submitted. We'll contact you shortly to confirm your appointment.",
@@ -92,7 +91,6 @@ export default function CustomerRequestScreen() {
     }
 
     createMutation.mutate({
-      clientId: parsedClientId,
       title: `${SERVICE_TYPES.find((s) => s.key === serviceType)?.label} Service`,
       description: description.trim(),
       priority: "medium",

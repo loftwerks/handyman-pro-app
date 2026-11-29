@@ -1,0 +1,400 @@
+/**
+ * HandyPro demo-data seed — Phase 0 (repeatable).
+ *
+ * Usage:  pnpm seed        (runs: tsx scripts/seed-demo.ts)
+ *
+ * REPEATABLE: the script clears every demo-owned table first (and resets
+ * AUTO_INCREMENT), then re-inserts the same fictional dataset from
+ * ./seed-demo-data.ts. Running it twice produces identical row counts
+ * and identical ids.
+ *
+ * SAFETY GUARD (mandatory): refuses to run unless DATABASE_URL points at a
+ * local dev/demo database (host 127.0.0.1/localhost/::1 AND database name
+ * containing "dev" or "demo"). It will NEVER run against a
+ * production-looking database. See isDevDatabaseUrl() in seed-demo-data.ts.
+ *
+ * This also removes the throwaway verification admin
+ * (phase0-verify-admin@test.local): the seed clears the users table.
+ *
+ * DEV-ONLY CREDENTIALS (see the printed summary and the Phase 0 runbook):
+ *   staff password: DemoPass123!   portal password: ClientPass123!
+ * NEVER use these outside this local dev database.
+ */
+import "dotenv/config";
+import { eq, sql } from "drizzle-orm";
+import {
+  businessSettings,
+  clients,
+  invoices,
+  notificationPreferences,
+  notifications,
+  payments,
+  portalAccounts,
+  pushTokens,
+  recurringServiceInstances,
+  recurringServices,
+  scheduleSlots,
+  serviceCategories,
+  serviceRequests,
+  technicians,
+  users,
+} from "../drizzle/schema";
+import { getDb } from "../server/db";
+import { hashPassword } from "../server/_core/passwords";
+import {
+  atDay,
+  buildSeedData,
+  EXPECTED_COUNTS,
+  invoiceTotals,
+  isDevDatabaseUrl,
+  PORTAL_PASSWORD,
+  recurringNextServiceDate,
+  STAFF_PASSWORD,
+  startOfToday,
+  TAX_RATE_PCT,
+} from "./seed-demo-data";
+
+// Tables cleared on every run, children first (portalAccounts has an FK to
+// clients; the rest are cleared in dependency order for safety).
+const TABLES_TO_CLEAR: { table: any; sqlName: string }[] = [
+  { table: payments, sqlName: "payments" },
+  { table: recurringServiceInstances, sqlName: "recurringServiceInstances" },
+  { table: notifications, sqlName: "notifications" },
+  { table: notificationPreferences, sqlName: "notificationPreferences" },
+  { table: pushTokens, sqlName: "pushTokens" },
+  { table: invoices, sqlName: "invoices" },
+  { table: serviceRequests, sqlName: "serviceRequests" },
+  { table: recurringServices, sqlName: "recurringServices" },
+  { table: scheduleSlots, sqlName: "scheduleSlots" },
+  { table: portalAccounts, sqlName: "portalAccounts" },
+  { table: clients, sqlName: "clients" },
+  { table: technicians, sqlName: "technicians" },
+  { table: users, sqlName: "users" },
+  { table: serviceCategories, sqlName: "serviceCategories" },
+  { table: businessSettings, sqlName: "businessSettings" },
+] as const;
+
+type Db = NonNullable<Awaited<ReturnType<typeof getDb>>>;
+
+async function countRows(conn: Db, table: any) {
+  const rows = await conn.select({ c: sql<number>`COUNT(*)` }).from(table);
+  return Number(rows[0]?.c ?? 0);
+}
+
+async function main(): Promise<void> {
+  const guard = isDevDatabaseUrl(process.env.DATABASE_URL);
+  if (!guard.ok) {
+    console.error(`[seed] REFUSED: ${guard.reason}.`);
+    console.error("[seed] The demo seed only runs against a local dev/demo database");
+    console.error('[seed] (host 127.0.0.1/localhost and database name containing "dev" or "demo").');
+    console.error("[seed] Nothing was changed. Check DATABASE_URL in .env and try again.");
+    process.exitCode = 1;
+    return;
+  }
+  console.log(`[seed] Guard passed: ${guard.reason}.`);
+
+  const conn = await getDb();
+  if (!conn) {
+    console.error("[seed] ERROR: could not connect to the database (getDb() returned null).");
+    process.exitCode = 1;
+    return;
+  }
+
+  const now = new Date();
+  const data = buildSeedData(now);
+
+  // --- 1. Clear all demo-owned tables (repeatability) + reset ids. ---
+  for (const { table, sqlName } of TABLES_TO_CLEAR) {
+    await conn.delete(table);
+    await conn.execute(sql.raw(`ALTER TABLE \`${sqlName}\` AUTO_INCREMENT = 1`));
+  }
+  console.log("[seed] Cleared demo tables (users table cleared — throwaway admin removed).");
+
+  // --- 2. Business settings + categories. ---
+  await conn.insert(businessSettings).values({
+    businessName: data.businessSettings.businessName,
+    phone: data.businessSettings.phone,
+    email: data.businessSettings.email,
+    address: data.businessSettings.address,
+    taxRate: data.businessSettings.taxRate,
+    currency: data.businessSettings.currency,
+    timezone: data.businessSettings.timezone,
+    workingHoursStart: data.businessSettings.workingHoursStart,
+    workingHoursEnd: data.businessSettings.workingHoursEnd,
+  });
+  const categoryIds: number[] = [];
+  for (const category of data.categories) {
+    const result = await conn.insert(serviceCategories).values(category);
+    categoryIds.push(result[0].insertId);
+  }
+
+  // --- 3. Staff users: owner admin + 4 technicians (scrypt passwords). ---
+  const staffPasswordHash = await hashPassword(STAFF_PASSWORD);
+  const ownerResult = await conn.insert(users).values({
+    openId: data.owner.openId,
+    name: data.owner.name,
+    email: data.owner.email,
+    role: data.owner.role,
+    loginMethod: "password",
+    passwordHash: staffPasswordHash,
+  });
+  const ownerUserId = ownerResult[0].insertId;
+
+  const technicianUserIds: number[] = [];
+  for (const techUser of data.technicianUsers) {
+    const result = await conn.insert(users).values({
+      openId: techUser.openId,
+      name: techUser.name,
+      email: techUser.email,
+      role: techUser.role,
+      loginMethod: "password",
+      passwordHash: staffPasswordHash,
+    });
+    technicianUserIds.push(result[0].insertId);
+  }
+
+  // --- 4. Technicians linked to their staff users. ---
+  const technicianIds: number[] = [];
+  for (let i = 0; i < data.technicians.length; i++) {
+    const tech = data.technicians[i];
+    const result = await conn.insert(technicians).values({
+      userId: technicianUserIds[i],
+      name: tech.name,
+      email: tech.email,
+      phone: tech.phone,
+      skills: tech.skills,
+      certifications: tech.certifications,
+      status: tech.status,
+      hourlyRate: tech.hourlyRate,
+      rating: tech.rating,
+    });
+    technicianIds.push(result[0].insertId);
+  }
+
+  // --- 5. Clients + portal accounts for 2 of them. ---
+  const clientIds: number[] = [];
+  for (const client of data.clients) {
+    const result = await conn.insert(clients).values(client);
+    clientIds.push(result[0].insertId);
+  }
+  const portalPasswordHash = await hashPassword(PORTAL_PASSWORD);
+  for (const clientIndex of data.portalClientIndexes) {
+    await conn.insert(portalAccounts).values({
+      clientId: clientIds[clientIndex],
+      email: data.clients[clientIndex].email,
+      passwordHash: portalPasswordHash,
+    });
+  }
+
+  // --- 6. Service requests (+ schedule slots for scheduled/in-progress jobs). ---
+  const requestIds: number[] = [];
+  for (const req of data.requests) {
+    const scheduledDate = req.dayOffset === null ? null : atDay(now, req.dayOffset, 14, 0);
+    const result = await conn.insert(serviceRequests).values({
+      clientId: clientIds[req.clientIndex],
+      categoryId: categoryIds[req.categoryIndex],
+      title: req.title,
+      description: req.description,
+      status: req.status,
+      priority: req.priority,
+      technicianId: req.technicianIndex === null ? null : technicianIds[req.technicianIndex],
+      scheduledDate,
+      scheduledStartTime: req.startTime,
+      scheduledEndTime: req.endTime,
+      actualStartTime:
+        req.status === "in_progress" || req.status === "completed"
+          ? atDay(now, req.dayOffset ?? 0, 14, 0)
+          : null,
+      actualEndTime: req.status === "completed" ? atDay(now, req.dayOffset ?? 0, 17, 0) : null,
+      estimatedCost: req.estimatedCost,
+      actualCost: req.actualCost,
+      address: data.clients[req.clientIndex].address,
+      notes: req.notes,
+      completionNotes: req.completionNotes,
+    });
+    const requestId = result[0].insertId;
+    requestIds.push(requestId);
+    if ((req.status === "scheduled" || req.status === "in_progress") && req.technicianIndex !== null && scheduledDate) {
+      await conn.insert(scheduleSlots).values({
+        technicianId: technicianIds[req.technicianIndex],
+        serviceRequestId: requestId,
+        date: scheduledDate,
+        startTime: req.startTime ?? "09:00",
+        endTime: req.endTime ?? "12:00",
+        type: "job",
+      });
+    }
+  }
+
+  // --- 7. Invoices (6% tax math via invoiceTotals) + payments for paid ones. ---
+  const invoiceIds: number[] = [];
+  const paidInvoiceIndexes: number[] = [];
+  for (let i = 0; i < data.invoices.length; i++) {
+    const inv = data.invoices[i];
+    const totals = invoiceTotals(inv.items, TAX_RATE_PCT);
+    const paidAt = inv.paidDayOffset === null ? null : atDay(now, inv.paidDayOffset, inv.paidHourUTC, 30);
+    const result = await conn.insert(invoices).values({
+      invoiceNumber: inv.invoiceNumber,
+      clientId: clientIds[inv.clientIndex],
+      serviceRequestId: inv.requestIndex === null ? null : requestIds[inv.requestIndex],
+      items: inv.items,
+      subtotal: totals.subtotal,
+      taxRate: TAX_RATE_PCT.toFixed(2),
+      taxAmount: totals.taxAmount,
+      total: totals.total,
+      status: inv.status,
+      dueDate: atDay(now, inv.dueDayOffset, 17, 0),
+      paidAt,
+      notes: inv.notes,
+    });
+    invoiceIds.push(result[0].insertId);
+    if (inv.status === "paid") paidInvoiceIndexes.push(i);
+  }
+  for (let p = 0; p < paidInvoiceIndexes.length; p++) {
+    const invIndex = paidInvoiceIndexes[p];
+    const inv = data.invoices[invIndex];
+    const totals = invoiceTotals(inv.items, TAX_RATE_PCT);
+    await conn.insert(payments).values({
+      invoiceId: invoiceIds[invIndex],
+      clientId: clientIds[inv.clientIndex],
+      amount: totals.total,
+      method: data.paymentMethods[p],
+      transactionId: data.paymentMethods[p] === "cash" ? null : `DEMO-TXN-${String(invIndex + 1).padStart(4, "0")}`,
+      status: "completed",
+      notes: "Demo payment.",
+      processedAt: atDay(now, inv.paidDayOffset ?? 0, inv.paidHourUTC, 30),
+    });
+  }
+
+  // --- 8. Recurring services (one with nextServiceDate = start of today, so
+  // the scheduler generates a job on its next tick). ---
+  const recurringIds: number[] = [];
+  for (const rec of data.recurring) {
+    const result = await conn.insert(recurringServices).values({
+      clientId: clientIds[rec.clientIndex],
+      categoryId: categoryIds[rec.categoryIndex],
+      title: rec.title,
+      description: rec.description,
+      frequency: rec.frequency,
+      dayOfWeek: rec.dayOfWeek,
+      dayOfMonth: rec.dayOfMonth,
+      monthOfYear: rec.monthOfYear,
+      estimatedCost: rec.estimatedCost,
+      address: rec.address,
+      status: "active",
+      startDate: atDay(now, rec.startDayOffset, 9, 0),
+      lastServiceDate: rec.lastServiceDayOffset === null ? null : atDay(now, rec.lastServiceDayOffset, 9, 0),
+      nextServiceDate: recurringNextServiceDate(now, rec),
+    });
+    recurringIds.push(result[0].insertId);
+  }
+
+  // --- 9. Notifications + notification preferences. ---
+  const todayJob = requestIds[6]; // "Install new water heater", scheduled today
+  const tomorrowJob = requestIds[7]; // "Install ceiling fan", scheduled tomorrow
+  const paidTodayInvoice = invoiceIds[0];
+  const completedRequest = requestIds[0];
+  const cancelledRequest = requestIds[13];
+  await conn.insert(notifications).values([
+    { recipientType: "technician", recipientId: technicianIds[0], type: "job_assignment", title: "New Job Assignment", message: "You have been assigned to: Install new water heater for Tom Becker", relatedEntityType: "serviceRequest", relatedEntityId: todayJob },
+    { recipientType: "technician", recipientId: technicianIds[3], type: "job_assignment", title: "New Job Assignment", message: "You have been assigned to: Install ceiling fan in living room for Latoya Brown", relatedEntityType: "serviceRequest", relatedEntityId: tomorrowJob },
+    { recipientType: "client", recipientId: clientIds[7], type: "appointment_reminder", title: "Upcoming Appointment", message: "Reminder: Install ceiling fan in living room is scheduled for tomorrow at 10:00", relatedEntityType: "serviceRequest", relatedEntityId: tomorrowJob },
+    { recipientType: "client", recipientId: clientIds[0], type: "payment_confirmation", title: "Payment Received", message: "Thank you! Your payment for invoice INV-DEMO-0001 has been received.", relatedEntityType: "invoice", relatedEntityId: paidTodayInvoice },
+    { recipientType: "admin", recipientId: ownerUserId, type: "payment_confirmation", title: "Payment Received", message: "Payment received from Marcus Johnson for invoice INV-DEMO-0001", relatedEntityType: "invoice", relatedEntityId: paidTodayInvoice },
+    { recipientType: "client", recipientId: clientIds[3], type: "status_update", title: "Service Update", message: "Your service request has been completed: Repaint master bedroom", relatedEntityType: "serviceRequest", relatedEntityId: completedRequest },
+    { recipientType: "client", recipientId: clientIds[4], type: "status_update", title: "Service Update", message: "Your service request has been cancelled: Assemble backyard shed kit", relatedEntityType: "serviceRequest", relatedEntityId: cancelledRequest },
+    { recipientType: "admin", recipientId: ownerUserId, type: "general", title: "Welcome to HandyPro Demo Co.", message: "Demo data seeded. Owner login: owner@demo.handyman.", relatedEntityType: null, relatedEntityId: null },
+  ]);
+  await conn.insert(notificationPreferences).values([
+    { recipientType: "admin", recipientId: ownerUserId, jobAssignments: true, appointmentReminders: true, paymentConfirmations: true, statusUpdates: true, reminderHoursBefore: 24 },
+    ...technicianIds.map((techId, i) => ({
+      recipientType: "technician" as const,
+      recipientId: techId,
+      jobAssignments: true,
+      appointmentReminders: true,
+      paymentConfirmations: false,
+      statusUpdates: true,
+      reminderHoursBefore: i === 1 ? 48 : 24,
+    })),
+    ...data.portalClientIndexes.map((clientIndex) => ({
+      recipientType: "client" as const,
+      recipientId: clientIds[clientIndex],
+      jobAssignments: false,
+      appointmentReminders: true,
+      paymentConfirmations: true,
+      statusUpdates: true,
+      reminderHoursBefore: 24,
+    })),
+  ]);
+
+  // --- 10. Client rollups: totalJobs / totalSpent (paid invoices only). ---
+  for (let i = 0; i < clientIds.length; i++) {
+    const jobCount = data.requests.filter((r) => r.clientIndex === i).length;
+    const spent = data.invoices
+      .filter((inv) => inv.clientIndex === i && inv.status === "paid")
+      .reduce((sum, inv) => sum + Number(invoiceTotals(inv.items, TAX_RATE_PCT).total), 0);
+    await conn
+      .update(clients)
+      .set({ totalJobs: jobCount, totalSpent: spent.toFixed(2) })
+      .where(eq(clients.id, clientIds[i]));
+  }
+
+  // --- 11. Verify + report counts. ---
+  const tables: { label: string; table: any; sqlName: string }[] = [
+    { label: "businessSettings", table: businessSettings, sqlName: "businessSettings" },
+    { label: "serviceCategories", table: serviceCategories, sqlName: "serviceCategories" },
+    { label: "users", table: users, sqlName: "users" },
+    { label: "technicians", table: technicians, sqlName: "technicians" },
+    { label: "clients", table: clients, sqlName: "clients" },
+    { label: "portalAccounts", table: portalAccounts, sqlName: "portalAccounts" },
+    { label: "serviceRequests", table: serviceRequests, sqlName: "serviceRequests" },
+    { label: "scheduleSlots", table: scheduleSlots, sqlName: "scheduleSlots" },
+    { label: "invoices", table: invoices, sqlName: "invoices" },
+    { label: "payments", table: payments, sqlName: "payments" },
+    { label: "recurringServices", table: recurringServices, sqlName: "recurringServices" },
+    { label: "recurringServiceInstances", table: recurringServiceInstances, sqlName: "recurringServiceInstances" },
+    { label: "notifications", table: notifications, sqlName: "notifications" },
+    { label: "notificationPreferences", table: notificationPreferences, sqlName: "notificationPreferences" },
+    { label: "pushTokens", table: pushTokens, sqlName: "pushTokens" },
+  ];
+  console.log("[seed] Demo data seeded. Row counts:");
+  let mismatch = false;
+  for (const { label, table } of tables) {
+    const count = await countRows(conn, table);
+    const expected = (EXPECTED_COUNTS as Record<string, number>)[label];
+    const flag = expected !== undefined && count !== expected ? `  <-- MISMATCH (expected ${expected})` : "";
+    if (flag) mismatch = true;
+    console.log(`[seed]   ${label}: ${count}${flag}`);
+  }
+  if (mismatch) {
+    console.error("[seed] ERROR: counts do not match EXPECTED_COUNTS — see mismatches above.");
+    process.exitCode = 1;
+    return;
+  }
+
+  console.log("[seed] Scheduler note: recurring service 'Weekly Lawn Care & Yard Cleanup'");
+  console.log(`[seed]   has nextServiceDate = start of today (${startOfToday(now).toISOString()}), so the`);
+  console.log("[seed]   scheduler will generate a job from it on the server's next tick.");
+  console.log("[seed] Demo logins (DEV-ONLY — local dev database only):");
+  console.log(`[seed]   Owner (admin):        owner@demo.handyman / ${STAFF_PASSWORD}`);
+  for (let i = 0; i < data.technicianUsers.length; i++) {
+    console.log(`[seed]   Technician ${i + 1}:        ${data.technicianUsers[i].email} / ${STAFF_PASSWORD} (${data.technicians[i].name})`);
+  }
+  for (const clientIndex of data.portalClientIndexes) {
+    console.log(`[seed]   Portal client:        ${data.clients[clientIndex].email} / ${PORTAL_PASSWORD} (${data.clients[clientIndex].name})`);
+  }
+  console.log(`[seed]   Recurring service ids: ${recurringIds.join(", ")} (weekly lawn care = ${recurringIds[0]})`);
+}
+
+// Run only when invoked directly (`pnpm seed` / `tsx scripts/seed-demo.ts`),
+// never when imported by a test. Explicit process.exit is required: the
+// drizzle/mysql2 pool from getDb() keeps the event loop alive otherwise.
+const invokedAsScript = Boolean(process.argv[1]) && /seed-demo\.(ts|js)$/.test(process.argv[1]);
+if (invokedAsScript) {
+  main()
+    .then(() => process.exit(process.exitCode ?? 0))
+    .catch((error) => {
+      console.error("[seed] FATAL:", error);
+      process.exit(1);
+    });
+}

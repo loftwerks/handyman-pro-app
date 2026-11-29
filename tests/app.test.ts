@@ -1,40 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-
-// Mock database functions
-vi.mock("../server/db", () => ({
-  getClients: vi.fn(),
-  getClientById: vi.fn(),
-  createClient: vi.fn(),
-  updateClient: vi.fn(),
-  deleteClient: vi.fn(),
-  getTechnicians: vi.fn(),
-  getTechnicianById: vi.fn(),
-  createTechnician: vi.fn(),
-  updateTechnician: vi.fn(),
-  deleteTechnician: vi.fn(),
-  getServiceRequests: vi.fn(),
-  getServiceRequestById: vi.fn(),
-  createServiceRequest: vi.fn(),
-  updateServiceRequest: vi.fn(),
-  deleteServiceRequest: vi.fn(),
-  getInvoices: vi.fn(),
-  getInvoiceById: vi.fn(),
-  createInvoice: vi.fn(),
-  updateInvoice: vi.fn(),
-  deleteInvoice: vi.fn(),
-  getPayments: vi.fn(),
-  createPayment: vi.fn(),
-  getDashboardStats: vi.fn(),
-  getServiceRequestsByDate: vi.fn(),
-  getScheduleSlots: vi.fn(),
-  createScheduleSlot: vi.fn(),
-  getSettings: vi.fn(),
-  updateSettings: vi.fn(),
-  getServiceCategories: vi.fn(),
-  createServiceCategory: vi.fn(),
-  updateServiceCategory: vi.fn(),
-  generateInvoiceNumber: vi.fn(),
-}));
+import { describe, it, expect } from "vitest";
+import { calculateNextServiceDate } from "../server/db";
 
 describe("Handyman Pro App - Data Models", () => {
   describe("Client Model", () => {
@@ -604,7 +569,7 @@ describe("Handyman Pro App - Recurring Services", () => {
     it("should calculate next weekly service date", () => {
       const startDate = new Date("2025-01-08"); // Wednesday
       const nextDate = calculateNextServiceDate("weekly", startDate, 3); // Thursday
-      
+
       expect(nextDate.getDay()).toBe(3); // Thursday
       expect(nextDate > startDate).toBe(true);
     });
@@ -612,7 +577,7 @@ describe("Handyman Pro App - Recurring Services", () => {
     it("should calculate next biweekly service date", () => {
       const startDate = new Date("2025-01-08");
       const nextDate = calculateNextServiceDate("biweekly", startDate);
-      
+
       const daysDiff = (nextDate.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24);
       expect(daysDiff).toBe(14);
     });
@@ -620,7 +585,7 @@ describe("Handyman Pro App - Recurring Services", () => {
     it("should calculate next monthly service date", () => {
       const startDate = new Date("2025-01-15");
       const nextDate = calculateNextServiceDate("monthly", startDate, undefined, 15);
-      
+
       expect(nextDate.getMonth()).toBe(1); // February
       expect(nextDate.getDate()).toBe(15);
       expect(nextDate.getFullYear()).toBe(2025);
@@ -629,7 +594,7 @@ describe("Handyman Pro App - Recurring Services", () => {
     it("should calculate next quarterly service date", () => {
       const startDate = new Date("2025-01-15");
       const nextDate = calculateNextServiceDate("quarterly", startDate, undefined, 15);
-      
+
       expect(nextDate.getMonth()).toBe(3); // April (3 months later)
       expect(nextDate.getDate()).toBe(15);
     });
@@ -637,7 +602,7 @@ describe("Handyman Pro App - Recurring Services", () => {
     it("should calculate next semiannual service date", () => {
       const startDate = new Date("2025-01-15");
       const nextDate = calculateNextServiceDate("semiannually", startDate, undefined, 15);
-      
+
       expect(nextDate.getMonth()).toBe(6); // July (6 months later)
       expect(nextDate.getDate()).toBe(15);
     });
@@ -645,7 +610,7 @@ describe("Handyman Pro App - Recurring Services", () => {
     it("should calculate next annual service date", () => {
       const startDate = new Date("2025-01-15");
       const nextDate = calculateNextServiceDate("annually", startDate, undefined, 15, 1);
-      
+
       expect(nextDate.getFullYear()).toBe(2026);
       expect(nextDate.getMonth()).toBe(0); // January
       expect(nextDate.getDate()).toBe(15);
@@ -699,63 +664,3 @@ describe("Handyman Pro App - Recurring Services", () => {
     });
   });
 });
-
-// Helper function for testing
-function calculateNextServiceDate(
-  frequency: string,
-  startDate: Date,
-  dayOfWeek?: number,
-  dayOfMonth?: number,
-  monthOfYear?: number
-): Date {
-  const next = new Date(startDate);
-
-  switch (frequency) {
-    case "weekly":
-      if (dayOfWeek !== undefined) {
-        const currentDay = next.getDay();
-        const daysToAdd = dayOfWeek >= currentDay ? dayOfWeek - currentDay : 7 - currentDay + dayOfWeek;
-        next.setDate(next.getDate() + (daysToAdd || 7));
-      } else {
-        next.setDate(next.getDate() + 7);
-      }
-      break;
-
-    case "biweekly":
-      next.setDate(next.getDate() + 14);
-      break;
-
-    case "monthly":
-      if (dayOfMonth !== undefined) {
-        next.setMonth(next.getMonth() + 1);
-        next.setDate(dayOfMonth);
-      } else {
-        next.setMonth(next.getMonth() + 1);
-      }
-      break;
-
-    case "quarterly":
-      next.setMonth(next.getMonth() + 3);
-      if (dayOfMonth !== undefined) {
-        next.setDate(dayOfMonth);
-      }
-      break;
-
-    case "semiannually":
-      next.setMonth(next.getMonth() + 6);
-      if (dayOfMonth !== undefined) {
-        next.setDate(dayOfMonth);
-      }
-      break;
-
-    case "annually":
-      next.setFullYear(next.getFullYear() + 1);
-      if (monthOfYear !== undefined && dayOfMonth !== undefined) {
-        next.setMonth(monthOfYear - 1);
-        next.setDate(dayOfMonth);
-      }
-      break;
-  }
-
-  return next;
-}

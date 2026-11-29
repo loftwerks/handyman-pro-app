@@ -1,0 +1,179 @@
+/**
+ * Seed invariants — PURE tests, no database required.
+ *
+ * These assert the demo dataset defined in scripts/seed-demo-data.ts is
+ * internally consistent (counts, statuses, invoice math, recurring
+ * frequencies, login coverage) so a broken seed definition fails here
+ * before it ever touches the DB. The runner itself (scripts/seed-demo.ts)
+ * is verified live by running `pnpm seed` twice and checking row counts.
+ */
+import { describe, it, expect } from "vitest";
+import {
+  buildSeedData,
+  EXPECTED_COUNTS,
+  INVOICE_STATUSES,
+  invoiceTotals,
+  isDevDatabaseUrl,
+  NOTIFICATION_TYPES,
+  PAYMENT_METHODS,
+  PORTAL_PASSWORD,
+  RECURRING_FREQUENCIES,
+  recurringNextServiceDate,
+  REQUEST_STATUSES,
+  STAFF_PASSWORD,
+  startOfToday,
+  TAX_RATE_PCT,
+} from "../scripts/seed-demo-data";
+
+// Fixed reference date: Sunday 2026-11-29 19:44 UTC (= 14:44 EST).
+const NOW = new Date("2026-11-29T19:44:00Z");
+
+describe("seed safety guard (isDevDatabaseUrl)", () => {
+  it("accepts the local dev database", () => {
+    expect(isDevDatabaseUrl("mysql://handypro:secret@127.0.0.1:3307/handypro_dev").ok).toBe(true);
+    expect(isDevDatabaseUrl("mysql://user:pw@localhost:3306/handypro_demo").ok).toBe(true);
+  });
+
+  it("refuses production-looking databases", () => {
+    expect(isDevDatabaseUrl("mysql://u:p@db.example.com:3306/handypro_prod").ok).toBe(false);
+    expect(isDevDatabaseUrl("mysql://u:p@127.0.0.1:3307/handypro_prod").ok).toBe(false);
+    expect(isDevDatabaseUrl("mysql://u:p@127.0.0.1:3307/handypro").ok).toBe(false);
+    expect(isDevDatabaseUrl(undefined).ok).toBe(false);
+    expect(isDevDatabaseUrl("not a url").ok).toBe(false);
+  });
+});
+
+describe("invoiceTotals (6% tax, integer cents)", () => {
+  it("sums line items and applies 6% tax with rounding", () => {
+    expect(invoiceTotals([{ description: "a", quantity: 1, unitPrice: 100, total: 100 }])).toEqual({
+      subtotal: "100.00",
+      taxAmount: "6.00",
+      total: "106.00",
+    });
+    // 333.33 * 6% = 19.9998 -> rounds to 20.00
+    expect(
+      invoiceTotals([{ description: "a", quantity: 1, unitPrice: 333.33, total: 333.33 }]),
+    ).toEqual({ subtotal: "333.33", taxAmount: "20.00", total: "353.33" });
+    expect(invoiceTotals([])).toEqual({ subtotal: "0.00", taxAmount: "0.00", total: "0.00" });
+  });
+});
+
+describe("buildSeedData invariants", () => {
+  const data = buildSeedData(NOW);
+
+  it("defines the expected counts", () => {
+    expect(data.categories.length).toBe(EXPECTED_COUNTS.serviceCategories);
+    expect(data.clients.length).toBe(EXPECTED_COUNTS.clients);
+    expect(data.technicians.length).toBe(EXPECTED_COUNTS.technicians);
+    expect(data.technicianUsers.length).toBe(EXPECTED_COUNTS.technicians);
+    expect(data.requests.length).toBe(EXPECTED_COUNTS.serviceRequests);
+    expect(data.invoices.length).toBe(EXPECTED_COUNTS.invoices);
+    expect(data.recurring.length).toBe(EXPECTED_COUNTS.recurringServices);
+    expect(data.portalClientIndexes.length).toBe(EXPECTED_COUNTS.portalAccounts);
+    // 1 owner + 4 technicians
+    expect(1 + data.technicianUsers.length).toBe(EXPECTED_COUNTS.users);
+    // schedule slots: one per scheduled/in_progress request with a technician
+    const slotted = data.requests.filter(
+      (r) => (r.status === "scheduled" || r.status === "in_progress") && r.technicianIndex !== null,
+    ).length;
+    expect(slotted).toBe(EXPECTED_COUNTS.scheduleSlots);
+    // notifications + prefs are built by the runner: 8 notifications, 1 owner + 4 tech + 2 client prefs
+    expect(EXPECTED_COUNTS.notifications).toBe(8);
+    expect(EXPECTED_COUNTS.notificationPreferences).toBe(1 + 4 + 2);
+  });
+
+  it("covers every request status and every invoice status mix", () => {
+    const requestStatuses = new Set(data.requests.map((r) => r.status));
+    for (const status of REQUEST_STATUSES) expect(requestStatuses.has(status)).toBe(true);
+    const invoiceStatuses = data.invoices.map((i) => i.status);
+    for (const status of INVOICE_STATUSES.slice(0, 4)) expect(invoiceStatuses).toContain(status);
+    expect(invoiceStatuses.filter((s) => s === "paid").length).toBe(4);
+    expect(invoiceStatuses.filter((s) => s === "sent").length).toBe(3);
+    expect(invoiceStatuses.filter((s) => s === "overdue").length).toBe(1);
+    expect(invoiceStatuses.filter((s) => s === "draft").length).toBe(2);
+  });
+
+  it("has valid invoice math on every invoice (subtotal/tax/total)", () => {
+    for (const inv of data.invoices) {
+      const totals = invoiceTotals(inv.items, TAX_RATE_PCT);
+      const lineSum = inv.items.reduce((sum, item) => sum + item.total, 0);
+      expect(Number(totals.subtotal)).toBeCloseTo(lineSum, 2);
+      expect(Number(totals.taxAmount)).toBeCloseTo(Number(totals.subtotal) * 0.06, 2);
+      expect(Number(totals.total)).toBeCloseTo(Number(totals.subtotal) + Number(totals.taxAmount), 2);
+      expect(inv.items.every((item) => item.total === item.quantity * item.unitPrice)).toBe(true);
+    }
+  });
+
+  it("has at least 2 invoices paid this week and 1 paid today", () => {
+    // Week starts Monday 2026-11-23 (NOW is Sunday 2026-11-29).
+    const weekStart = new Date("2026-11-23T00:00:00Z");
+    const weekEnd = new Date("2026-11-30T00:00:00Z");
+    const todayStart = startOfToday(NOW);
+    const paid = data.invoices.filter((i) => i.status === "paid" && i.paidDayOffset !== null);
+    expect(paid.length).toBe(4);
+    const paidDates = paid.map((i) => {
+      const d = new Date(NOW);
+      d.setUTCDate(d.getUTCDate() + (i.paidDayOffset ?? 0));
+      return d;
+    });
+    expect(paidDates.filter((d) => d >= weekStart && d < weekEnd).length).toBeGreaterThanOrEqual(2);
+    expect(paidDates.filter((d) => d >= todayStart && d < weekEnd).length).toBe(1);
+    // one payment method per paid invoice, all valid enum values
+    expect(data.paymentMethods.length).toBe(paid.length);
+    for (const method of data.paymentMethods) expect(PAYMENT_METHODS).toContain(method);
+  });
+
+  it("has valid recurring frequencies with one service due today", () => {
+    for (const rec of data.recurring) expect(RECURRING_FREQUENCIES).toContain(rec.frequency);
+    const dueToday = data.recurring.filter(
+      (rec) => recurringNextServiceDate(NOW, rec).getTime() === startOfToday(NOW).getTime(),
+    );
+    expect(dueToday.length).toBe(1);
+    expect(dueToday[0].title).toContain("Lawn");
+  });
+
+  it("has unique client emails and portal accounts that match client rows", () => {
+    const emails = data.clients.map((c) => c.email);
+    expect(new Set(emails).size).toBe(emails.length);
+    for (const idx of data.portalClientIndexes) {
+      expect(data.clients[idx]).toBeDefined();
+      expect(data.clients[idx].email).toContain("@");
+    }
+  });
+
+  it("links every technician to a staff user with matching email and role", () => {
+    expect(data.owner.role).toBe("admin");
+    expect(data.owner.email).toBe("owner@demo.handyman");
+    for (let i = 0; i < data.technicians.length; i++) {
+      expect(data.technicianUsers[i].email).toBe(data.technicians[i].email);
+      expect(data.technicianUsers[i].role).toBe("technician");
+      expect(data.technicianUsers[i].name).toBe(data.technicians[i].name);
+    }
+  });
+
+  it("uses only valid notification types and documents dev-only passwords", () => {
+    for (const type of ["job_assignment", "appointment_reminder", "payment_confirmation", "status_update"]) {
+      expect(NOTIFICATION_TYPES).toContain(type);
+    }
+    expect(STAFF_PASSWORD.length).toBeGreaterThanOrEqual(8);
+    expect(PORTAL_PASSWORD.length).toBeGreaterThanOrEqual(8);
+    expect(STAFF_PASSWORD).not.toBe(PORTAL_PASSWORD);
+  });
+
+  it("keeps request/client/category/technician indexes in range", () => {
+    for (const req of data.requests) {
+      expect(req.clientIndex).toBeGreaterThanOrEqual(0);
+      expect(req.clientIndex).toBeLessThan(data.clients.length);
+      expect(req.categoryIndex).toBeLessThan(data.categories.length);
+      if (req.technicianIndex !== null) expect(req.technicianIndex).toBeLessThan(data.technicians.length);
+      if (req.status === "new") expect(req.technicianIndex).toBeNull();
+    }
+    for (const inv of data.invoices) {
+      expect(inv.clientIndex).toBeLessThan(data.clients.length);
+      if (inv.requestIndex !== null) {
+        expect(inv.requestIndex).toBeLessThan(data.requests.length);
+        expect(data.requests[inv.requestIndex].clientIndex).toBe(inv.clientIndex);
+      }
+    }
+  });
+});

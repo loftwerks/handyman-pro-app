@@ -1,11 +1,12 @@
-import { ScrollView, Text, View, Pressable, TextInput, ActivityIndicator, Alert } from "react-native";
+import { ScrollView, Text, View, Pressable, TextInput, ActivityIndicator } from "react-native";
 import { useRouter } from "expo-router";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { ScreenContainer } from "@/components/screen-container";
 import { IconSymbol } from "@/components/ui/icon-symbol";
 import { useColors } from "@/hooks/use-colors";
 import { trpc } from "@/lib/trpc";
+import * as PortalAuth from "@/lib/portal-auth";
 
 interface ServiceRequestCardProps {
   title: string;
@@ -65,48 +66,83 @@ function ServiceRequestCard({ title, status, scheduledDate, onPress }: ServiceRe
 export default function CustomerPortalScreen() {
   const router = useRouter();
   const colors = useColors();
-  const [searchEmail, setSearchEmail] = useState("");
-  const [selectedClientId, setSelectedClientId] = useState<number | null>(null);
+  const utils = trpc.useUtils();
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  // A stored portal token from a previous session; null = not signed in.
+  const [portalToken, setPortalToken] = useState<string | null>(null);
+  const [tokenChecked, setTokenChecked] = useState(false);
 
-  const { data: clients } = trpc.clients.list.useQuery({ search: searchEmail || undefined });
-  const { data: requests, isLoading: requestsLoading } = trpc.requests.list.useQuery(
-    selectedClientId ? { clientId: selectedClientId } : undefined,
-    { enabled: !!selectedClientId }
-  );
-  const { data: invoices } = trpc.invoices.list.useQuery(
-    selectedClientId ? { clientId: selectedClientId } : undefined,
-    { enabled: !!selectedClientId }
-  );
+  useEffect(() => {
+    PortalAuth.getPortalToken().then((token) => {
+      setPortalToken(token);
+      setTokenChecked(true);
+    });
+  }, []);
 
-  const handleSearch = () => {
-    if (!searchEmail.trim()) {
-      Alert.alert("Error", "Please enter your email address");
+  // Only the signed-in client's own records, via the portal router.
+  // Nothing (no invoices, no requests) loads before sign-in.
+  const { data: client, isLoading: clientLoading } = trpc.portal.me.useQuery(undefined, {
+    enabled: !!portalToken,
+    retry: false,
+  });
+  const { data: requests, isLoading: requestsLoading } = trpc.portal.myRequests.useQuery(undefined, {
+    enabled: !!portalToken,
+  });
+  const { data: invoices } = trpc.portal.myInvoices.useQuery(undefined, {
+    enabled: !!portalToken,
+  });
+
+  const loginMutation = trpc.portal.login.useMutation({
+    onSuccess: async (result) => {
+      await PortalAuth.setPortalToken(result.token);
+      setError(null);
+      setPortalToken(result.token);
+      await utils.portal.me.invalidate();
+      await utils.portal.myRequests.invalidate();
+      await utils.portal.myInvoices.invalidate();
+    },
+    onError: () => {
+      // Generic message: the server never says whether the email exists.
+      setError("Invalid email or password");
+    },
+  });
+
+  const handleLogin = () => {
+    if (!email.trim() || !password) {
+      setError("Please enter your email and password");
       return;
     }
+    setError(null);
+    loginMutation.mutate({ email: email.trim(), password });
+  };
 
-    const client = clients?.find(
-      (c) => c.email?.toLowerCase() === searchEmail.trim().toLowerCase()
-    );
+  const handleLogout = async () => {
+    await PortalAuth.removePortalToken();
+    setPortalToken(null);
+    setEmail("");
+    setPassword("");
+    setError(null);
+    await utils.portal.me.invalidate();
+    await utils.portal.myRequests.invalidate();
+    await utils.portal.myInvoices.invalidate();
+  };
 
-    if (client) {
-      setSelectedClientId(client.id);
-    } else {
-      Alert.alert("Not Found", "No account found with this email address. Please contact us to create an account.");
+  // A stored token that the server rejects (expired/revoked) drops back to login.
+  useEffect(() => {
+    if (portalToken && !clientLoading && !client) {
+      void handleLogout();
     }
-  };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [portalToken, clientLoading, client]);
 
-  const handleLogout = () => {
-    setSelectedClientId(null);
-    setSearchEmail("");
-  };
-
-  const selectedClient = clients?.find((c) => c.id === selectedClientId);
   const pendingInvoices = invoices?.filter((i) => i.status === "sent" || i.status === "overdue") || [];
   const upcomingRequests = requests?.filter((r) => r.status === "scheduled" || r.status === "new") || [];
   const pastRequests = requests?.filter((r) => r.status === "completed" || r.status === "cancelled") || [];
 
   // Customer Portal Login
-  if (!selectedClientId) {
+  if (!portalToken || !tokenChecked) {
     return (
       <ScreenContainer edges={["top", "left", "right", "bottom"]}>
         {/* Header */}
@@ -129,7 +165,7 @@ export default function CustomerPortalScreen() {
             </View>
             <Text className="text-2xl font-bold text-foreground">Welcome Back</Text>
             <Text className="text-base text-muted mt-2 text-center">
-              Enter your email to view your service history and upcoming appointments
+              Sign in to view your service history, upcoming appointments, and invoices
             </Text>
           </View>
 
@@ -137,28 +173,61 @@ export default function CustomerPortalScreen() {
             <Text className="text-sm font-medium text-foreground mb-2">Email Address</Text>
             <TextInput
               className="bg-surface border border-border rounded-xl px-4 py-3 text-base text-foreground"
-              value={searchEmail}
-              onChangeText={setSearchEmail}
+              value={email}
+              onChangeText={setEmail}
               placeholder="your@email.com"
               placeholderTextColor={colors.muted}
               keyboardType="email-address"
               autoCapitalize="none"
-              returnKeyType="done"
-              onSubmitEditing={handleSearch}
+              autoCorrect={false}
+              textContentType="emailAddress"
+              returnKeyType="next"
             />
           </View>
 
+          <View className="mb-4">
+            <Text className="text-sm font-medium text-foreground mb-2">Password</Text>
+            <TextInput
+              className="bg-surface border border-border rounded-xl px-4 py-3 text-base text-foreground"
+              value={password}
+              onChangeText={setPassword}
+              placeholder="Password"
+              placeholderTextColor={colors.muted}
+              secureTextEntry
+              autoCapitalize="none"
+              autoCorrect={false}
+              textContentType="password"
+              returnKeyType="done"
+              onSubmitEditing={handleLogin}
+            />
+          </View>
+
+          {error ? <Text className="mb-4 text-base text-error">{error}</Text> : null}
+
           <Pressable
-            onPress={handleSearch}
+            onPress={handleLogin}
+            disabled={loginMutation.isPending}
             style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
             className="bg-primary py-4 rounded-xl items-center"
           >
-            <Text className="text-white font-semibold">Continue</Text>
+            {loginMutation.isPending ? (
+              <ActivityIndicator size="small" color="#FFFFFF" />
+            ) : (
+              <Text className="text-white font-semibold">Sign In</Text>
+            )}
+          </Pressable>
+
+          <Pressable
+            onPress={() => router.push("/portal/forgot" as any)}
+            style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+            className="mt-4 items-center"
+          >
+            <Text className="text-sm text-primary font-medium">Forgot your password?</Text>
           </Pressable>
 
           <View className="mt-8 items-center">
             <Text className="text-sm text-muted text-center">
-              Don't have an account?{"\n"}Contact us to get started.
+              Don&apos;t have an account?{"\n"}Contact us to get started.
             </Text>
           </View>
         </View>
@@ -180,7 +249,7 @@ export default function CustomerPortalScreen() {
         </Pressable>
         <Text className="text-lg font-semibold text-foreground">My Account</Text>
         <Pressable
-          onPress={handleLogout}
+          onPress={() => void handleLogout()}
           style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
           className="w-10 h-10 items-center justify-center"
         >
@@ -192,15 +261,15 @@ export default function CustomerPortalScreen() {
         {/* Welcome Section */}
         <View className="px-4 py-6 border-b border-border">
           <Text className="text-2xl font-bold text-foreground">
-            Hello, {selectedClient?.name?.split(" ")[0] || "Customer"}
+            Hello, {client?.name?.split(" ")[0] || "Customer"}
           </Text>
-          <Text className="text-base text-muted mt-1">{selectedClient?.email}</Text>
+          <Text className="text-base text-muted mt-1">{client?.email}</Text>
         </View>
 
         {/* Quick Actions */}
         <View className="px-4 py-4 border-b border-border">
           <Pressable
-            onPress={() => router.push(`/portal/request?clientId=${selectedClientId}` as any)}
+            onPress={() => router.push("/portal/request" as any)}
             style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
             className="flex-row items-center bg-primary rounded-xl p-4"
           >
@@ -224,7 +293,7 @@ export default function CustomerPortalScreen() {
             {pendingInvoices.map((invoice) => (
               <Pressable
                 key={invoice.id}
-                onPress={() => router.push(`/portal/invoice/${invoice.id}?clientId=${selectedClientId}` as any)}
+                onPress={() => router.push(`/portal/invoice/${invoice.id}` as any)}
                 style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
                 className="flex-row items-center bg-warning/10 rounded-xl p-4 mb-2"
               >
@@ -237,7 +306,7 @@ export default function CustomerPortalScreen() {
                     ${parseFloat(invoice.total).toFixed(2)} due
                   </Text>
                 </View>
-                <Text className="text-sm font-semibold text-warning">Pay Now</Text>
+                <Text className="text-sm font-semibold text-warning">View</Text>
               </Pressable>
             ))}
           </View>

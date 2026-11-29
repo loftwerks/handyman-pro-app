@@ -4,6 +4,7 @@ import superjson from "superjson";
 import type { AppRouter } from "@/server/routers";
 import { getApiBaseUrl } from "@/constants/oauth";
 import * as Auth from "@/lib/_core/auth";
+import * as PortalAuth from "@/lib/portal-auth";
 
 /**
  * tRPC React client for type-safe API calls.
@@ -27,7 +28,13 @@ export function createTRPCClient() {
         transformer: superjson,
         async headers() {
           const token = await Auth.getSessionToken();
-          return token ? { Authorization: `Bearer ${token}` } : {};
+          // Portal token rides on its own header so it never collides with
+          // (or substitutes for) the staff session token.
+          const portalToken = await PortalAuth.getPortalToken();
+          return {
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            ...(portalToken ? { "x-portal-token": portalToken } : {}),
+          };
         },
         // Custom fetch to include credentials for cookie-based auth
         fetch(url, options) {

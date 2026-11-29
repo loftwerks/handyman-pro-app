@@ -6,6 +6,7 @@ import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { registerOAuthRoutes } from "./oauth";
 import { appRouter } from "../routers";
 import { createContext } from "./context";
+import { initializeScheduler } from "../recurring-scheduler";
 
 function isPortAvailable(port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -74,6 +75,10 @@ async function startServer() {
   if (port !== preferredPort) {
     console.log(`Port ${preferredPort} is busy, using port ${port} instead`);
   }
+
+  // Start the recurring-services + appointment-reminder scheduler. It runs a
+  // tick immediately on startup, then daily at midnight.
+  await initializeScheduler();
 
   server.listen(port, () => {
     console.log(`[api] server listening on port ${port}`);

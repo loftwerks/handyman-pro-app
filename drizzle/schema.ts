@@ -1,4 +1,4 @@
-import { int, mysqlEnum, mysqlTable, text, timestamp, varchar, decimal, boolean, json } from "drizzle-orm/mysql-core";
+import { int, mysqlEnum, mysqlTable, text, timestamp, varchar, decimal, boolean, json, uniqueIndex } from "drizzle-orm/mysql-core";
 
 /**
  * Core user table backing auth flow.
@@ -8,12 +8,13 @@ export const users = mysqlTable("users", {
   openId: varchar("openId", { length: 64 }).notNull().unique(),
   name: text("name"),
   email: varchar("email", { length: 320 }),
+  passwordHash: varchar("passwordHash", { length: 255 }),
   loginMethod: varchar("loginMethod", { length: 64 }),
   role: mysqlEnum("role", ["user", "admin", "technician", "customer"]).default("user").notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
   lastSignedIn: timestamp("lastSignedIn").defaultNow().notNull(),
-});
+}, (table) => [uniqueIndex("users_email_unique").on(table.email)]);
 
 export type User = typeof users.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;
@@ -39,6 +40,26 @@ export const clients = mysqlTable("clients", {
 
 export type Client = typeof clients.$inferSelect;
 export type InsertClient = typeof clients.$inferInsert;
+
+/**
+ * Portal accounts table - customer-portal credentials (Phase 0).
+ * Separate from staff `users`: a portal account belongs to one client and
+ * can only ever access that client's own requests/invoices via the portal
+ * router. Passwords and reset tokens are stored as scrypt hashes only.
+ */
+export const portalAccounts = mysqlTable("portalAccounts", {
+  id: int("id").autoincrement().primaryKey(),
+  clientId: int("clientId").notNull().unique().references(() => clients.id),
+  email: varchar("email", { length: 320 }).notNull().unique(),
+  passwordHash: varchar("passwordHash", { length: 255 }).notNull(),
+  resetTokenHash: varchar("resetTokenHash", { length: 255 }),
+  resetExpiresAt: timestamp("resetExpiresAt"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type PortalAccount = typeof portalAccounts.$inferSelect;
+export type InsertPortalAccount = typeof portalAccounts.$inferInsert;
 
 /**
  * Technicians table - stores technician/worker information

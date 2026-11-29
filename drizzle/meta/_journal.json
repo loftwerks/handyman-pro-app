@@ -29,6 +29,20 @@
       "when": 1770319841095,
       "tag": "0003_chilly_silver_samurai",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "5",
+      "when": 1795980496682,
+      "tag": "0004_strange_raza",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "5",
+      "when": 1795980723783,
+      "tag": "0005_elite_nitro",
+      "breakpoints": true
     }
   ]
 }
