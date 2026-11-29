@@ -961,8 +961,12 @@ export async function recordStripeWebhookEvent(eventId: string, eventType: strin
     await db.insert(stripeWebhookEvents).values({ eventId, eventType });
     return true;
   } catch (err) {
+    // Drizzle wraps the driver error: the mysql2 duplicate-entry code lives
+    // on err.cause, not on the outer error. Check both, or a replay throws
+    // a 500 instead of returning false (found by the live smoke test).
     const code = (err as { code?: string })?.code;
-    if (code === "ER_DUP_ENTRY") return false;
+    const causeCode = (err as { cause?: { code?: string } })?.cause?.code;
+    if (code === "ER_DUP_ENTRY" || causeCode === "ER_DUP_ENTRY") return false;
     throw err;
   }
 }

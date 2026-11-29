@@ -51,7 +51,11 @@ export function getStripeClient(): Stripe | null {
     cachedClient = null;
     return null;
   }
-  cachedClient = new Stripe(secret);
+  // Fetch client (not the default Node https client): the default client
+  // bypasses proxy env vars, so in proxied environments (this dev VM routes
+  // all egress through an HTTP proxy) its requests never reach Stripe.
+  // The fetch client honours NODE_USE_ENV_PROXY and works direct elsewhere.
+  cachedClient = new Stripe(secret, { httpClient: Stripe.createFetchHttpClient() });
   return cachedClient;
 }
 
@@ -167,6 +171,17 @@ export function buildCheckoutSessionParams(
       invoiceId: String(invoice.id),
       paymentId: String(opts.paymentId),
       kind: opts.kind,
+    },
+    // Copy the same link onto the PaymentIntent itself. Session metadata
+    // does NOT flow to the PaymentIntent, so without this a declined card
+    // (payment_intent.payment_failed) carries no paymentId and the webhook
+    // cannot match it to its payment row (found by the live smoke test).
+    payment_intent_data: {
+      metadata: {
+        invoiceId: String(invoice.id),
+        paymentId: String(opts.paymentId),
+        kind: opts.kind,
+      },
     },
     success_url: `${baseUrl}/portal/invoice/${invoice.id}?payment=success&session_id={CHECKOUT_SESSION_ID}`,
     cancel_url: `${baseUrl}/portal/invoice/${invoice.id}?payment=cancelled`,
@@ -412,8 +427,16 @@ export async function applyStripeEvent(event: Stripe.Event): Promise<WebhookAppl
       // A declined/failed card must not corrupt invoice state: the payment
       // is marked failed and the invoice is left exactly as it was.
       const obj = event.data.object as Stripe.PaymentIntent | Stripe.Checkout.Session;
+      // A payment_intent event IS the PaymentIntent, so its id is obj.id;
+      // only a Checkout Session object carries a payment_intent field.
+      // The old code read obj.payment_intent for both, so a declined card
+      // never matched its payment row (found by the live smoke test).
       const paymentIntentId =
-        "payment_intent" in obj && typeof obj.payment_intent === "string" ? obj.payment_intent : null;
+        event.type === "payment_intent.payment_failed" && "id" in obj
+          ? (obj as Stripe.PaymentIntent).id
+          : "payment_intent" in obj && typeof obj.payment_intent === "string"
+            ? obj.payment_intent
+            : null;
       const sessionId = "id" in obj && event.type === "checkout.session.async_payment_failed" ? obj.id : null;
       let payment =
         (paymentIntentId ? await db.getPaymentByStripePaymentIntentId(paymentIntentId) : undefined) ??
