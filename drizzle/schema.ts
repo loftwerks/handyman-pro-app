@@ -153,6 +153,16 @@ export const invoices = mysqlTable("invoices", {
   status: mysqlEnum("status", ["draft", "sent", "paid", "overdue", "cancelled"]).default("draft").notNull(),
   dueDate: timestamp("dueDate"),
   paidAt: timestamp("paidAt"),
+  // Phase 2 (Stripe): amount actually collected against this invoice.
+  // balanceDue is derived (total - amountPaid) and never stored, so a
+  // partial / deposit payment can never desync it from the payments rows.
+  // Status is NOT overloaded for partial payment: a partially paid invoice
+  // stays "sent"/"overdue" until amountPaid >= total, when it flips paid.
+  amountPaid: decimal("amountPaid", { precision: 10, scale: 2 }).default("0.00").notNull(),
+  // Deposit requested on this invoice: a fixed amount, or a percentage of
+  // the total (percentage wins when both are set). Both default to "off".
+  depositAmount: decimal("depositAmount", { precision: 10, scale: 2 }).default("0.00").notNull(),
+  depositPercentage: decimal("depositPercentage", { precision: 5, scale: 2 }).default("0.00").notNull(),
   notes: text("notes"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
@@ -175,10 +185,91 @@ export const payments = mysqlTable("payments", {
   notes: text("notes"),
   processedAt: timestamp("processedAt"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
+  // Phase 2 (Stripe): where the money actually came from. "stripe" rows
+  // are gateway-verified (webhook is the source of truth for paid status);
+  // "manual" rows are cash/cheque/bank transfer recorded by a staff member
+  // and must never claim gateway verification.
+  source: mysqlEnum("source", ["stripe", "manual"]).default("manual").notNull(),
+  stripeCheckoutSessionId: varchar("stripeCheckoutSessionId", { length: 255 }),
+  stripePaymentIntentId: varchar("stripePaymentIntentId", { length: 255 }),
+  stripeChargeId: varchar("stripeChargeId", { length: 255 }),
+  stripeCheckoutUrl: text("stripeCheckoutUrl"),
+  // Manual-payment audit trail: which staff user recorded it, and when.
+  // Gateway rows leave these null (Stripe is the audit trail there).
+  recordedBy: int("recordedBy"),
+  recordedAt: timestamp("recordedAt"),
 });
 
 export type Payment = typeof payments.$inferSelect;
 export type InsertPayment = typeof payments.$inferInsert;
+
+/**
+ * Invoice delivery queue/log (Phase 2).
+ *
+ * No email provider exists yet, so a "send" is recorded here as status
+ * "queued" with a note saying so — the row is the honest record of what
+ * happened, and a real provider (Phase 7) flips queued rows to "sent"
+ * and stamps sentAt. One row per delivery attempt: re-sends and
+ * reminders add rows, they never overwrite. `pdfReference` names the
+ * generated PDF (e.g. "INV-000123.pdf") — the PDF bytes are generated
+ * on demand by server/invoicePdf.ts, not stored in the DB.
+ */
+export const invoiceDeliveries = mysqlTable("invoiceDeliveries", {
+  id: int("id").autoincrement().primaryKey(),
+  invoiceId: int("invoiceId").notNull(),
+  channel: mysqlEnum("channel", ["email"]).default("email").notNull(),
+  type: mysqlEnum("type", ["invoice", "reminder", "receipt"]).default("invoice").notNull(),
+  status: mysqlEnum("status", ["queued", "sent", "failed"]).default("queued").notNull(),
+  recipient: varchar("recipient", { length: 320 }),
+  subject: varchar("subject", { length: 255 }),
+  note: text("note"),
+  error: text("error"),
+  pdfReference: varchar("pdfReference", { length: 100 }),
+  sentAt: timestamp("sentAt"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export type InvoiceDelivery = typeof invoiceDeliveries.$inferSelect;
+export type InsertInvoiceDelivery = typeof invoiceDeliveries.$inferInsert;
+
+/**
+ * Payment receipts (Phase 2). One row per completed payment, created
+ * exactly once from the payment-completion path (notifyPaymentConfirmation)
+ * — the row is also the idempotency key that stops a retried completion
+ * from double-counting the client's totalSpent. A receipt is a record
+ * referencing the payment + invoice; its PDF is generated on demand by
+ * server/invoicePdf.ts (generateReceiptPdf).
+ */
+export const invoiceReceipts = mysqlTable("invoiceReceipts", {
+  id: int("id").autoincrement().primaryKey(),
+  receiptNumber: varchar("receiptNumber", { length: 50 }).notNull().unique(),
+  invoiceId: int("invoiceId").notNull(),
+  paymentId: int("paymentId").notNull().unique(),
+  clientId: int("clientId").notNull(),
+  amount: decimal("amount", { precision: 10, scale: 2 }).notNull(),
+  method: varchar("method", { length: 50 }).notNull(),
+  issuedAt: timestamp("issuedAt").defaultNow().notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export type InvoiceReceipt = typeof invoiceReceipts.$inferSelect;
+export type InsertInvoiceReceipt = typeof invoiceReceipts.$inferInsert;
+
+/**
+ * Stripe webhook events table (Phase 2) — idempotency log. Stripe retries
+ * deliveries and replays events; a row is inserted for an event id BEFORE
+ * it is applied, and the unique index makes a replay a no-op instead of a
+ * second payment. Rows are never deleted (audit trail).
+ */
+export const stripeWebhookEvents = mysqlTable("stripeWebhookEvents", {
+  id: int("id").autoincrement().primaryKey(),
+  eventId: varchar("eventId", { length: 255 }).notNull().unique(),
+  eventType: varchar("eventType", { length: 100 }).notNull(),
+  processedAt: timestamp("processedAt").defaultNow().notNull(),
+});
+
+export type StripeWebhookEvent = typeof stripeWebhookEvents.$inferSelect;
+export type InsertStripeWebhookEvent = typeof stripeWebhookEvents.$inferInsert;
 
 /**
  * Schedule/Jobs table - for calendar scheduling
@@ -212,8 +303,22 @@ export const businessSettings = mysqlTable("businessSettings", {
   taxRate: decimal("taxRate", { precision: 5, scale: 2 }).default("0.00").notNull(),
   currency: varchar("currency", { length: 10 }).default("USD").notNull(),
   timezone: varchar("timezone", { length: 50 }).default("America/New_York").notNull(),
+  // Phase 2 (Stripe): who bears card fees. "absorb" (default) = the
+  // business eats the fee, no surcharge on the invoice. "pass_through" is
+  // configurable but MUST NOT be enabled by default — surcharging is
+  // regulated and Lord has not approved it.
+  cardFeeHandling: mysqlEnum("cardFeeHandling", ["absorb", "pass_through"]).default("absorb").notNull(),
+  // Default deposit requested on new invoices, as a percentage of the
+  // total. 0 = off (default). Per-invoice depositAmount /
+  // depositPercentage on the invoice override this.
+  depositPercentage: decimal("depositPercentage", { precision: 5, scale: 2 }).default("0.00").notNull(),
   workingHoursStart: varchar("workingHoursStart", { length: 10 }).default("08:00").notNull(),
   workingHoursEnd: varchar("workingHoursEnd", { length: 10 }).default("18:00").notNull(),
+  // Phase 2: days between overdue-payment reminders (0 = remind on every
+  // daily scheduler tick while overdue). The scheduler queues one reminder
+  // when an invoice first goes overdue, then again only after this many
+  // days since the last reminder.
+  overdueReminderDays: int("overdueReminderDays").default(7).notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 });
 

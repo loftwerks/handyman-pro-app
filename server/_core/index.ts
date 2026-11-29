@@ -7,6 +7,7 @@ import { registerOAuthRoutes } from "./oauth";
 import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { initializeScheduler } from "../recurring-scheduler";
+import { stripeWebhookHandler } from "../stripe";
 
 function isPortAvailable(port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -51,6 +52,12 @@ async function startServer() {
     }
     next();
   });
+
+  // Stripe webhook — registered BEFORE express.json() on purpose. The
+  // webhook signature is computed over the RAW request body; the JSON
+  // parser would re-serialise it and break every signature. express.raw()
+  // hands the handler the untouched Buffer.
+  app.post("/api/stripe/webhook", express.raw({ type: "application/json" }), stripeWebhookHandler);
 
   app.use(express.json({ limit: "50mb" }));
   app.use(express.urlencoded({ limit: "50mb", extended: true }));

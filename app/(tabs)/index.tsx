@@ -124,15 +124,16 @@ export default function DashboardScreen() {
   const { data: todayJobs, isLoading: jobsLoading, refetch: refetchJobs } = trpc.dashboard.todayJobs.useQuery();
   const { data: clients } = trpc.clients.list.useQuery();
   const { data: schedulerStatus } = trpc.system.schedulerStatus.useQuery();
+  const { data: overdueInvoices, refetch: refetchOverdue } = trpc.invoices.overdue.useQuery();
 
   const formatMoney = (value: string | undefined) =>
     `$${parseFloat(value || "0").toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
-    await Promise.all([refetchStats(), refetchJobs()]);
+    await Promise.all([refetchStats(), refetchJobs(), refetchOverdue()]);
     setRefreshing(false);
-  }, [refetchStats, refetchJobs]);
+  }, [refetchStats, refetchJobs, refetchOverdue]);
 
   const getClientName = (clientId: number) => {
     const client = clients?.find((c) => c.id === clientId);
@@ -207,6 +208,18 @@ export default function DashboardScreen() {
               color={colors.warning}
             />
             <StatCard
+              title="Overdue invoices"
+              value={stats?.overdueInvoices || 0}
+              icon="clock.fill"
+              color={colors.error}
+            />
+            <StatCard
+              title="Overdue balance"
+              value={formatMoney(stats?.overdueTotal)}
+              icon="dollarsign.circle.fill"
+              color={colors.error}
+            />
+            <StatCard
               title="Revenue today"
               value={formatMoney(stats?.revenueToday)}
               icon="dollarsign.circle.fill"
@@ -279,6 +292,53 @@ export default function DashboardScreen() {
             onPress={() => router.push("/technicians/map")}
           />
         </View>
+
+        {/* Overdue Invoices (Phase 2) — unpaid invoices past their due
+            date, flipped by the daily scheduler tick. Tapping one opens
+            the invoice detail, where a reminder can be queued. */}
+        {overdueInvoices && overdueInvoices.length > 0 && (
+          <View className="mb-6">
+            <View className="flex-row items-center justify-between mb-3">
+              <Text className="text-lg font-semibold text-foreground">Overdue Invoices</Text>
+              <Pressable
+                onPress={() => router.push("/invoices" as any)}
+                style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+              >
+                <Text className="text-sm text-primary font-medium">View All</Text>
+              </Pressable>
+            </View>
+            {overdueInvoices.slice(0, 5).map((invoice: any) => (
+              <Pressable
+                key={invoice.id}
+                onPress={() => router.push(`/invoices/${invoice.id}` as any)}
+                style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+                className="bg-surface rounded-xl p-4 border border-border mb-3"
+              >
+                <View className="flex-row items-start justify-between">
+                  <View className="flex-1 mr-3">
+                    <Text className="text-base font-semibold text-foreground">
+                      {invoice.invoiceNumber}
+                    </Text>
+                    <Text className="text-sm text-muted mt-1">{getClientName(invoice.clientId)}</Text>
+                    <Text className="text-sm mt-1" style={{ color: colors.error }}>
+                      Due{" "}
+                      {invoice.dueDate
+                        ? new Date(invoice.dueDate).toLocaleDateString()
+                        : "date not set"}
+                    </Text>
+                  </View>
+                  <Text className="text-base font-bold text-foreground">
+                    $
+                    {Math.max(
+                      0,
+                      parseFloat(invoice.total) - parseFloat(invoice.amountPaid ?? "0")
+                    ).toFixed(2)}
+                  </Text>
+                </View>
+              </Pressable>
+            ))}
+          </View>
+        )}
 
         {/* Today's Jobs */}
         <View className="flex-row items-center justify-between mb-3">

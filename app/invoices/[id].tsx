@@ -17,6 +17,7 @@ export default function InvoiceDetailScreen() {
   const { data: invoice, isLoading } = trpc.invoices.get.useQuery({ id: invoiceId });
   const { data: clients } = trpc.clients.list.useQuery();
   const { data: settings } = trpc.settings.get.useQuery();
+  const { data: deliveries } = trpc.invoices.deliveries.useQuery({ invoiceId });
 
   const updateMutation = trpc.invoices.update.useMutation({
     onSuccess: () => {
@@ -38,15 +39,48 @@ export default function InvoiceDetailScreen() {
     },
   });
 
+  // Phase 2: "Send" generates the PDF and records a QUEUED delivery —
+  // no email provider is configured yet, so nothing is emailed. The
+  // alert says so plainly instead of pretending the invoice went out.
+  const deliverMutation = trpc.invoices.deliver.useMutation({
+    onSuccess: (result) => {
+      utils.invoices.list.invalidate();
+      utils.invoices.get.invalidate({ id: invoiceId });
+      utils.invoices.deliveries.invalidate({ invoiceId });
+      Alert.alert(
+        "Invoice Queued",
+        `Invoice ${result.invoice.invoiceNumber} was generated as PDF and queued for email delivery. No email provider is configured yet, so it has NOT been emailed — the delivery is recorded as queued.`
+      );
+    },
+    onError: (error) => {
+      Alert.alert("Error", error.message || "Failed to send invoice");
+    },
+  });
+
+  const remindMutation = trpc.invoices.remind.useMutation({
+    onSuccess: (result) => {
+      utils.invoices.deliveries.invalidate({ invoiceId });
+      Alert.alert(
+        result.queued ? "Reminder Queued" : "Reminder Not Queued",
+        result.queued
+          ? "An overdue-payment reminder was queued for this invoice (no email provider is configured yet, so it has NOT been emailed)."
+          : result.reason || "A reminder was already queued today."
+      );
+    },
+    onError: (error) => {
+      Alert.alert("Error", error.message || "Failed to queue reminder");
+    },
+  });
+
   const handleSendInvoice = () => {
     Alert.alert(
       "Send Invoice",
-      "This will mark the invoice as sent. In a production app, this would email the invoice to the client.",
+      "This will generate the invoice PDF and queue it for email delivery. No email provider is configured yet, so the invoice will be recorded as queued — not emailed.",
       [
         { text: "Cancel", style: "cancel" },
         {
-          text: "Send",
-          onPress: () => updateMutation.mutate({ id: invoiceId, status: "sent" }),
+          text: "Queue Send",
+          onPress: () => deliverMutation.mutate({ id: invoiceId }),
         },
       ]
     );
@@ -246,6 +280,66 @@ export default function InvoiceDetailScreen() {
             <Text className="text-xl font-bold text-foreground">Total</Text>
             <Text className="text-xl font-bold text-primary">${parseFloat(invoice.total).toFixed(2)}</Text>
           </View>
+          {parseFloat((invoice as any).amountPaid ?? "0") > 0 && (
+            <>
+              <View className="flex-row justify-between py-2">
+                <Text className="text-base text-muted">Amount Paid</Text>
+                <Text className="text-base text-foreground">
+                  ${parseFloat((invoice as any).amountPaid).toFixed(2)}
+                </Text>
+              </View>
+              <View className="flex-row justify-between py-2">
+                <Text className="text-base font-semibold text-foreground">Balance Due</Text>
+                <Text className="text-base font-bold text-foreground">
+                  $
+                  {Math.max(
+                    0,
+                    parseFloat(invoice.total) - parseFloat((invoice as any).amountPaid ?? "0")
+                  ).toFixed(2)}
+                </Text>
+              </View>
+            </>
+          )}
+        </View>
+
+        {/* Delivery history (Phase 2): every send / reminder / receipt
+            attempt, queued — never "sent" unless a provider confirms it. */}
+        <View className="px-4 py-4 border-b border-border">
+          <Text className="text-sm font-semibold text-muted uppercase tracking-wide mb-3">
+            Delivery History
+          </Text>
+          {!deliveries || deliveries.length === 0 ? (
+            <Text className="text-sm text-muted">
+              No deliveries recorded yet. Sending this invoice queues it for email delivery.
+            </Text>
+          ) : (
+            deliveries.map((delivery: any) => (
+              <View key={delivery.id} className="py-3 border-b border-border">
+                <View className="flex-row justify-between">
+                  <Text className="text-base font-medium text-foreground capitalize">
+                    {delivery.type === "invoice"
+                      ? "Invoice"
+                      : delivery.type === "reminder"
+                        ? "Overdue reminder"
+                        : "Receipt"}
+                  </Text>
+                  <Text
+                    className="text-sm font-semibold"
+                    style={{ color: delivery.status === "sent" ? colors.success : colors.warning }}
+                  >
+                    {delivery.status === "queued" ? "Queued (not emailed)" : delivery.status}
+                  </Text>
+                </View>
+                <Text className="text-sm text-muted mt-1">
+                  {delivery.recipient || "No email on file"} ·{" "}
+                  {new Date(delivery.createdAt).toLocaleString()}
+                </Text>
+                {delivery.note && (
+                  <Text className="text-sm text-muted mt-1">{delivery.note}</Text>
+                )}
+              </View>
+            ))
+          )}
         </View>
 
         {/* Notes */}
@@ -263,11 +357,11 @@ export default function InvoiceDetailScreen() {
           {invoice.status === "draft" && (
             <Pressable
               onPress={handleSendInvoice}
-              disabled={updateMutation.isPending}
+              disabled={deliverMutation.isPending}
               style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
               className="bg-primary py-4 rounded-xl items-center mb-3"
             >
-              {updateMutation.isPending ? (
+              {deliverMutation.isPending ? (
                 <ActivityIndicator size="small" color="#FFFFFF" />
               ) : (
                 <View className="flex-row items-center">
@@ -299,6 +393,23 @@ export default function InvoiceDetailScreen() {
               >
                 <Text className="text-success font-semibold">Mark as Paid</Text>
               </Pressable>
+
+              {invoice.status === "overdue" && (
+                <Pressable
+                  onPress={() => remindMutation.mutate({ id: invoiceId })}
+                  disabled={remindMutation.isPending}
+                  style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+                  className="bg-warning/10 py-4 rounded-xl items-center mb-3"
+                >
+                  {remindMutation.isPending ? (
+                    <ActivityIndicator size="small" color={colors.warning} />
+                  ) : (
+                    <Text className="font-semibold" style={{ color: colors.warning }}>
+                      Send Overdue Reminder
+                    </Text>
+                  )}
+                </Pressable>
+              )}
             </>
           )}
 

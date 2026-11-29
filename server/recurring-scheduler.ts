@@ -18,6 +18,8 @@ export interface SchedulerStatus {
   remindersSent: number;
   remindersSkipped: number;
   estimatesExpired: number;
+  invoicesOverdue: number;
+  overdueRemindersQueued: number;
   lastError: string | null;
   lastRunDurationMs: number | null;
   totalRuns: number;
@@ -30,6 +32,8 @@ const status: SchedulerStatus = {
   remindersSent: 0,
   remindersSkipped: 0,
   estimatesExpired: 0,
+  invoicesOverdue: 0,
+  overdueRemindersQueued: 0,
   lastError: null,
   lastRunDurationMs: null,
   totalRuns: 0,
@@ -177,12 +181,34 @@ export async function runSchedulerTick(): Promise<SchedulerStatus> {
     console.error(`[Scheduler] Tick ${runStarted}: estimate expiry failed:`, error);
   }
 
+  // Phase 2: flip past-due sent invoices to overdue and queue reminders
+  // on the configured cadence (businessSettings.overdueReminderDays).
+  // Own try/catch so an overdue failure never blocks the other tick work.
+  let invoicesOverdue = 0;
+  let overdueRemindersQueued = 0;
+  try {
+    const overdue = await db.processOverdueInvoices();
+    invoicesOverdue = overdue.overdueIds.length;
+    overdueRemindersQueued = overdue.remindersQueued;
+    if (invoicesOverdue > 0 || overdueRemindersQueued > 0) {
+      console.log(
+        `[Scheduler] Tick ${runStarted}: ${invoicesOverdue} invoice(s) newly overdue, ${overdueRemindersQueued} overdue reminder(s) queued`,
+      );
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    lastError = lastError ? `${lastError}; overdue processing failed: ${message}` : `overdue processing failed: ${message}`;
+    console.error(`[Scheduler] Tick ${runStarted}: overdue processing failed:`, error);
+  }
+
   status.lastRunAt = runStarted;
   status.servicesExamined = servicesExamined;
   status.jobsGenerated = jobsGenerated;
   status.remindersSent = remindersSent;
   status.remindersSkipped = remindersSkipped;
   status.estimatesExpired = estimatesExpired;
+  status.invoicesOverdue = invoicesOverdue;
+  status.overdueRemindersQueued = overdueRemindersQueued;
   status.lastError = lastError;
   status.lastRunDurationMs = Date.now() - startedAt;
   status.totalRuns += 1;
@@ -190,7 +216,7 @@ export async function runSchedulerTick(): Promise<SchedulerStatus> {
   console.log(
     `[Scheduler] Tick ${runStarted} finished in ${status.lastRunDurationMs}ms: ` +
       `jobsGenerated=${jobsGenerated}, remindersSent=${remindersSent}, remindersSkipped=${remindersSkipped}, ` +
-      `estimatesExpired=${estimatesExpired}, lastError=${lastError ?? "none"}`,
+      `estimatesExpired=${estimatesExpired}, invoicesOverdue=${invoicesOverdue}, overdueRemindersQueued=${overdueRemindersQueued}, lastError=${lastError ?? "none"}`,
   );
 
   return getSchedulerStatus();

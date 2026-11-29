@@ -23,6 +23,15 @@ import {
   payments,
   InsertPayment,
   Payment,
+  invoiceDeliveries,
+  InsertInvoiceDelivery,
+  InvoiceDelivery,
+  invoiceReceipts,
+  InsertInvoiceReceipt,
+  InvoiceReceipt,
+  stripeWebhookEvents,
+  InsertStripeWebhookEvent,
+  StripeWebhookEvent,
   scheduleSlots,
   InsertScheduleSlot,
   ScheduleSlot,
@@ -61,6 +70,11 @@ import {
   parseEstimateLineItems,
   type EstimateStatus,
 } from "./estimates";
+import {
+  generateInvoicePdf,
+  generateReceiptPdf,
+  type InvoicePdfInput,
+} from "./invoicePdf";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 
@@ -359,7 +373,18 @@ export async function updateServiceRequest(id: number, data: Partial<InsertServi
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
+  // Phase 2: client totalJobs counts COMPLETED jobs. Increment exactly
+  // once, on the transition into "completed" — a later edit of an already
+  // completed job must not count again. (Seed rows predate this, so their
+  // counters stay stale; see the Phase 2 invoicing notes.)
+  const existing = await getServiceRequestById(id);
   await db.update(serviceRequests).set(data).where(eq(serviceRequests.id, id));
+  if (data.status === "completed" && existing && existing.status !== "completed") {
+    await db
+      .update(clients)
+      .set({ totalJobs: sql`${clients.totalJobs} + 1` })
+      .where(eq(clients.id, existing.clientId));
+  }
 }
 
 export async function deleteServiceRequest(id: number) {
@@ -439,6 +464,425 @@ export async function generateInvoiceNumber() {
   return `INV-${String(count + 1).padStart(6, "0")}`;
 }
 
+// ============ INVOICE PDF + DELIVERY QUEUE (Phase 2) ============
+// No email provider exists in this codebase. A delivery is therefore
+// recorded as status "queued" with the note below — the Send button must
+// surface that honestly ("queued, not emailed") and a real provider
+// (Phase 7) is the only thing that may flip rows to "sent".
+export const NO_EMAIL_PROVIDER_NOTE =
+  "No email provider configured — delivery queued only, not emailed. Awaiting provider decision (Phase 7).";
+
+/** Build the PDF bytes for an invoice, with business + client details. */
+export async function buildInvoicePdf(
+  invoiceId: number,
+): Promise<{ pdf: Buffer; fileName: string; invoice: Invoice; client: Client | undefined }> {
+  const invoice = await getInvoiceById(invoiceId);
+  if (!invoice) throw new Error(`Invoice ${invoiceId} not found`);
+  const client = await getClientById(invoice.clientId);
+  const settings = await getBusinessSettings();
+  // Payment link: the latest Stripe Checkout URL recorded on a payment
+  // for this invoice, if the payments engineer has created one. Null
+  // until then — the PDF says so honestly instead of inventing a link.
+  const pays = await getPayments(invoiceId);
+  const paymentUrl =
+    [...pays].reverse().find((p) => p.stripeCheckoutUrl)?.stripeCheckoutUrl ?? null;
+  const input: InvoicePdfInput = {
+    invoiceNumber: invoice.invoiceNumber,
+    issuedAt: invoice.createdAt,
+    dueDate: invoice.dueDate,
+    business: {
+      name: settings?.businessName,
+      address: settings?.address,
+      phone: settings?.phone,
+      email: settings?.email,
+    },
+    client: {
+      name: client?.name ?? "Unknown Client",
+      email: client?.email,
+      address: client?.address,
+      city: client?.city,
+      state: client?.state,
+      zipCode: client?.zipCode,
+    },
+    items: (invoice.items ?? []) as InvoicePdfInput["items"],
+    subtotal: invoice.subtotal,
+    taxRate: invoice.taxRate,
+    taxAmount: invoice.taxAmount,
+    total: invoice.total,
+    amountPaid: invoice.amountPaid,
+    paymentUrl,
+    notes: invoice.notes,
+  };
+  return {
+    pdf: generateInvoicePdf(input),
+    fileName: `${invoice.invoiceNumber}.pdf`,
+    invoice,
+    client,
+  };
+}
+
+export async function createInvoiceDelivery(data: InsertInvoiceDelivery) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const result = await db.insert(invoiceDeliveries).values(data);
+  return result[0].insertId;
+}
+
+export async function getInvoiceDeliveries(invoiceId: number) {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db
+    .select()
+    .from(invoiceDeliveries)
+    .where(eq(invoiceDeliveries.invoiceId, invoiceId))
+    .orderBy(desc(invoiceDeliveries.createdAt));
+}
+
+/**
+ * "Send" an invoice — honestly. Generates the PDF (proving it renders),
+ * records a QUEUED delivery (no email provider exists), and flips a
+ * draft invoice to sent. Re-sending a sent/overdue invoice adds another
+ * queued delivery row and leaves the status alone.
+ */
+export async function deliverInvoice(id: number): Promise<{
+  deliveryId: number;
+  invoice: Invoice;
+  pdfBase64: string;
+  fileName: string;
+  status: string;
+}> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const invoice = await getInvoiceById(id);
+  if (!invoice) throw new Error(`Invoice ${id} not found`);
+  if (invoice.status === "cancelled") {
+    throw new Error(`Cannot deliver a cancelled invoice (${invoice.invoiceNumber})`);
+  }
+  if (invoice.status === "paid") {
+    throw new Error(`Invoice ${invoice.invoiceNumber} is already paid`);
+  }
+  if (invoice.status !== "draft" && invoice.status !== "sent" && invoice.status !== "overdue") {
+    throw new Error(`Cannot deliver an invoice with status "${invoice.status}"`);
+  }
+
+  const { pdf, fileName, client } = await buildInvoicePdf(id);
+  const deliveryId = await createInvoiceDelivery({
+    invoiceId: id,
+    channel: "email",
+    type: "invoice",
+    status: "queued",
+    recipient: client?.email ?? null,
+    subject: `Invoice ${invoice.invoiceNumber} from ${"HandyPro"}`,
+    note: NO_EMAIL_PROVIDER_NOTE,
+    pdfReference: fileName,
+  });
+
+  if (invoice.status === "draft") {
+    await db.update(invoices).set({ status: "sent" }).where(eq(invoices.id, id));
+  }
+  const updated = (await getInvoiceById(id)) ?? invoice;
+  return {
+    deliveryId,
+    invoice: updated,
+    pdfBase64: pdf.toString("base64"),
+    fileName,
+    status: "queued",
+  };
+}
+
+// ============ OVERDUE INVOICES (Phase 2) ============
+
+export async function getOverdueInvoices() {
+  const db = await getDb();
+  if (!db) return [];
+
+  const rows = await db
+    .select()
+    .from(invoices)
+    .where(eq(invoices.status, "overdue"))
+    .orderBy(invoices.dueDate);
+  return rows.map(normalizeInvoiceRow);
+}
+
+/** Configured days between overdue reminders (businessSettings, default 7). */
+export async function getOverdueReminderDays(): Promise<number> {
+  const settings = await getBusinessSettings();
+  const days = settings?.overdueReminderDays;
+  return typeof days === "number" && days >= 0 ? days : 7;
+}
+
+/** Flip unpaid `sent` invoices past their due date to `overdue`. Returns the flipped ids. */
+export async function markOverdueInvoices(now: Date = new Date()): Promise<number[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  const due = await db
+    .select()
+    .from(invoices)
+    .where(and(eq(invoices.status, "sent"), lte(invoices.dueDate, now)));
+  for (const invoice of due) {
+    await db.update(invoices).set({ status: "overdue" }).where(eq(invoices.id, invoice.id));
+  }
+  return due.map((invoice) => invoice.id);
+}
+
+async function getLastReminderAt(invoiceId: number): Promise<Date | null> {
+  const db = await getDb();
+  if (!db) return null;
+
+  const rows = await db
+    .select()
+    .from(invoiceDeliveries)
+    .where(
+      and(
+        eq(invoiceDeliveries.invoiceId, invoiceId),
+        eq(invoiceDeliveries.type, "reminder"),
+      ),
+    )
+    .orderBy(desc(invoiceDeliveries.createdAt))
+    .limit(1);
+  return rows.length > 0 ? new Date(rows[0].createdAt) : null;
+}
+
+/**
+ * Queue a payment reminder for an overdue invoice (log/queue only — no
+ * real email until a provider exists). Deduped to one reminder per
+ * invoice per day; returns { queued: false } when one already went out
+ * today. Only overdue invoices can be reminded.
+ */
+export async function queueOverdueReminder(
+  id: number,
+): Promise<{ queued: boolean; deliveryId?: number; reason?: string }> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const invoice = await getInvoiceById(id);
+  if (!invoice) throw new Error(`Invoice ${id} not found`);
+  if (invoice.status !== "overdue") {
+    throw new Error(`Cannot remind on an invoice with status "${invoice.status}" (must be overdue)`);
+  }
+
+  const startOfDay = new Date();
+  startOfDay.setHours(0, 0, 0, 0);
+  const rows = await db
+    .select({ count: sql<number>`COUNT(*)` })
+    .from(invoiceDeliveries)
+    .where(
+      and(
+        eq(invoiceDeliveries.invoiceId, id),
+        eq(invoiceDeliveries.type, "reminder"),
+        gte(invoiceDeliveries.createdAt, startOfDay),
+      ),
+    );
+  if ((rows[0]?.count || 0) > 0) {
+    return { queued: false, reason: "reminder already queued today" };
+  }
+
+  const client = await getClientById(invoice.clientId);
+  console.log(
+    `[Invoice] Overdue reminder queued for ${invoice.invoiceNumber} (client ${invoice.clientId}) — email provider pending Phase 2/7`,
+  );
+  const deliveryId = await createInvoiceDelivery({
+    invoiceId: id,
+    channel: "email",
+    type: "reminder",
+    status: "queued",
+    recipient: client?.email ?? null,
+    subject: `Payment reminder: invoice ${invoice.invoiceNumber} is overdue`,
+    note: NO_EMAIL_PROVIDER_NOTE,
+    pdfReference: `${invoice.invoiceNumber}.pdf`,
+  });
+  return { queued: true, deliveryId };
+}
+
+/**
+ * Daily overdue pass (called from the scheduler tick): flip past-due
+ * sent invoices to overdue, then queue a reminder for every overdue
+ * invoice whose last reminder is at least `overdueReminderDays` old
+ * (or never reminded — the first reminder goes out the day it flips).
+ */
+export async function processOverdueInvoices(now: Date = new Date()): Promise<{
+  overdueIds: number[];
+  remindersQueued: number;
+}> {
+  const overdueIds = await markOverdueInvoices(now);
+  const reminderDays = await getOverdueReminderDays();
+  const overdue = await getOverdueInvoices();
+  let remindersQueued = 0;
+  for (const invoice of overdue) {
+    const last = await getLastReminderAt(invoice.id);
+    const daysSinceLast = last
+      ? (now.getTime() - last.getTime()) / (1000 * 60 * 60 * 24)
+      : Number.POSITIVE_INFINITY;
+    if (daysSinceLast >= reminderDays) {
+      const result = await queueOverdueReminder(invoice.id);
+      if (result.queued) remindersQueued += 1;
+    }
+  }
+  return { overdueIds, remindersQueued };
+}
+
+// ============ RECEIPTS (Phase 2) ============
+
+export async function getInvoiceReceipts(invoiceId?: number) {
+  const db = await getDb();
+  if (!db) return [];
+
+  if (invoiceId) {
+    return db
+      .select()
+      .from(invoiceReceipts)
+      .where(eq(invoiceReceipts.invoiceId, invoiceId))
+      .orderBy(desc(invoiceReceipts.createdAt));
+  }
+  return db.select().from(invoiceReceipts).orderBy(desc(invoiceReceipts.createdAt));
+}
+
+export async function getInvoiceReceiptByPaymentId(paymentId: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db
+    .select()
+    .from(invoiceReceipts)
+    .where(eq(invoiceReceipts.paymentId, paymentId))
+    .limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+/** Build the receipt PDF bytes for a receipt row. */
+export async function buildReceiptPdf(receiptId: number): Promise<{ pdf: Buffer; fileName: string }> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const rows = await db
+    .select()
+    .from(invoiceReceipts)
+    .where(eq(invoiceReceipts.id, receiptId))
+    .limit(1);
+  const receipt = rows[0];
+  if (!receipt) throw new Error(`Receipt ${receiptId} not found`);
+  const invoice = await getInvoiceById(receipt.invoiceId);
+  const client = await getClientById(receipt.clientId);
+  const total = parseFloat(String(invoice?.total ?? receipt.amount)) || 0;
+  const paid = parseFloat(String(invoice?.amountPaid ?? receipt.amount)) || 0;
+  const pdf = generateReceiptPdf({
+    receiptNumber: receipt.receiptNumber,
+    issuedAt: receipt.issuedAt,
+    invoiceNumber: invoice?.invoiceNumber ?? `#${receipt.invoiceId}`,
+    clientName: client?.name ?? "Unknown Client",
+    amount: receipt.amount,
+    method: receipt.method,
+    invoiceTotal: total.toFixed(2),
+    balanceDue: Math.max(0, Math.round((total - paid) * 100) / 100).toFixed(2),
+  });
+  return { pdf, fileName: `${receipt.receiptNumber}.pdf` };
+}
+
+/**
+ * Create the receipt for a completed payment — exactly once. Called from
+ * notifyPaymentConfirmation, the shared payment-completion path (manual
+ * payments + Stripe webhook both land there via recomputeInvoicePaidAmount).
+ * The existing-receipt check is the idempotency key: a retried completion
+ * reuses the receipt and must NOT increment the client's totalSpent a
+ * second time.
+ *
+ * The completion path fires only when an invoice becomes fully paid, so
+ * this also reconciles any EARLIER partial payments on the same invoice
+ * that never got a receipt: every completed payment without a receipt
+ * gets one here, each incrementing totalSpent exactly once. A payment on
+ * an invoice that never completes therefore gets its receipt only when
+ * (if) the invoice completes — see the Phase 2 invoicing notes.
+ *
+ * amountPaid is deliberately NOT touched here: server/stripe.ts
+ * recomputeInvoicePaidAmount is the single place amountPaid moves.
+ */
+export async function createReceiptForPayment(
+  invoiceId: number,
+  paymentId: number,
+): Promise<InvoiceReceipt | null> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const payment = await getPaymentById(paymentId);
+  if (!payment) throw new Error(`Payment ${paymentId} not found`);
+  if (payment.status !== "completed") return null;
+
+  const invoice = await getInvoiceById(invoiceId);
+  if (!invoice) throw new Error(`Invoice ${invoiceId} not found`);
+
+  const receipt = await createReceiptForOnePayment(invoice, payment);
+
+  // Reconcile earlier partial payments on this invoice that completed
+  // without a receipt (the completion path only fires on full payment).
+  const pays = await getPayments(invoiceId);
+  for (const other of pays) {
+    if (other.id !== paymentId && other.status === "completed") {
+      await createReceiptForOnePayment(invoice, other);
+    }
+  }
+  return receipt;
+}
+
+/** Insert one receipt row (+ totalSpent increment + delivery log), or reuse the existing row. */
+async function createReceiptForOnePayment(
+  invoice: Invoice,
+  payment: Payment,
+): Promise<InvoiceReceipt | null> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const existing = await getInvoiceReceiptByPaymentId(payment.id);
+  if (existing) return existing;
+  if (payment.status !== "completed") return null;
+
+  const receiptNumber = `RCP-${String(payment.id).padStart(6, "0")}`;
+  try {
+    const result = await db.insert(invoiceReceipts).values({
+      receiptNumber,
+      invoiceId: invoice.id,
+      paymentId: payment.id,
+      clientId: invoice.clientId,
+      amount: payment.amount,
+      method: payment.method,
+    });
+    const receiptId = result[0].insertId;
+    // Client totalSpent: increment by THIS payment only, once per receipt.
+    // (Seed rows predate this, so seed counters stay stale — see notes.)
+    await db
+      .update(clients)
+      .set({ totalSpent: sql`${clients.totalSpent} + ${payment.amount}` })
+      .where(eq(clients.id, invoice.clientId));
+    // Log the receipt as a queued delivery so it shows in delivery history.
+    await createInvoiceDelivery({
+      invoiceId: invoice.id,
+      channel: "email",
+      type: "receipt",
+      status: "queued",
+      recipient: (await getClientById(invoice.clientId))?.email ?? null,
+      subject: `Receipt ${receiptNumber} for invoice ${invoice.invoiceNumber}`,
+      note: NO_EMAIL_PROVIDER_NOTE,
+      pdfReference: `${receiptNumber}.pdf`,
+    });
+    const rows = await db
+      .select()
+      .from(invoiceReceipts)
+      .where(eq(invoiceReceipts.id, receiptId))
+      .limit(1);
+    return rows[0] ?? null;
+  } catch (err) {
+    // A concurrent completion for the same payment hits the unique index
+    // on paymentId — that is the other writer winning, not an error.
+    if ((err as { code?: string })?.code === "ER_DUP_ENTRY") {
+      return (await getInvoiceReceiptByPaymentId(payment.id)) ?? null;
+    }
+    throw err;
+  }
+}
+
 // ============ PAYMENT FUNCTIONS ============
 export async function getPayments(invoiceId?: number) {
   const db = await getDb();
@@ -464,6 +908,63 @@ export async function updatePayment(id: number, data: Partial<InsertPayment>) {
   if (!db) throw new Error("Database not available");
 
   await db.update(payments).set(data).where(eq(payments.id, id));
+}
+
+export async function getPaymentById(id: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db.select().from(payments).where(eq(payments.id, id)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+async function getPaymentByStripeField(field: "stripeCheckoutSessionId" | "stripePaymentIntentId" | "stripeChargeId", value: string) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db.select().from(payments).where(eq(payments[field], value)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function getPaymentByStripeSessionId(sessionId: string) {
+  return getPaymentByStripeField("stripeCheckoutSessionId", sessionId);
+}
+
+export async function getPaymentByStripePaymentIntentId(paymentIntentId: string) {
+  return getPaymentByStripeField("stripePaymentIntentId", paymentIntentId);
+}
+
+export async function getPaymentByStripeChargeId(chargeId: string) {
+  return getPaymentByStripeField("stripeChargeId", chargeId);
+}
+
+// ============ STRIPE WEBHOOK IDEMPOTENCY (Phase 2) ============
+export async function getStripeWebhookEvent(eventId: string) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db.select().from(stripeWebhookEvents).where(eq(stripeWebhookEvents.eventId, eventId)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+/**
+ * Record a webhook event id BEFORE applying it. Returns true when this is
+ * the first sighting (caller should apply the event), false when the event
+ * was already recorded (replay — caller must skip it). The unique index on
+ * eventId makes this safe under concurrent redelivery.
+ */
+export async function recordStripeWebhookEvent(eventId: string, eventType: string): Promise<boolean> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  try {
+    await db.insert(stripeWebhookEvents).values({ eventId, eventType });
+    return true;
+  } catch (err) {
+    const code = (err as { code?: string })?.code;
+    if (code === "ER_DUP_ENTRY") return false;
+    throw err;
+  }
 }
 
 // ============ SCHEDULE FUNCTIONS ============
@@ -562,6 +1063,8 @@ export async function getDashboardStats() {
       revenueThisWeek: "0.00",
       revenueThisMonth: "0.00",
       unansweredEstimates: 0,
+      overdueInvoices: 0,
+      overdueTotal: "0.00",
     };
   }
 
@@ -608,6 +1111,8 @@ export async function getDashboardStats() {
     revenueWeekResult,
     revenueMonthResult,
     unansweredEstimatesResult,
+    overdueCountResult,
+    overdueTotalResult,
   ] = await Promise.all([
     db
       .select({ count: sql<number>`COUNT(*)` })
@@ -629,6 +1134,16 @@ export async function getDashboardStats() {
       .select({ count: sql<number>`COUNT(*)` })
       .from(estimates)
       .where(or(eq(estimates.status, "sent"), eq(estimates.status, "viewed"))),
+    db
+      .select({ count: sql<number>`COUNT(*)` })
+      .from(invoices)
+      .where(eq(invoices.status, "overdue")),
+    db
+      // Overdue exposure is balance due (total - amountPaid), not the
+      // headline total — a partially-paid overdue invoice owes less.
+      .select({ total: sql<string>`COALESCE(SUM(${invoices.total} - ${invoices.amountPaid}), 0)` })
+      .from(invoices)
+      .where(eq(invoices.status, "overdue")),
   ]);
 
   return {
@@ -640,6 +1155,8 @@ export async function getDashboardStats() {
     revenueThisWeek: formatMoney(revenueWeekResult[0]?.total),
     revenueThisMonth: formatMoney(revenueMonthResult[0]?.total),
     unansweredEstimates: unansweredEstimatesResult[0]?.count || 0,
+    overdueInvoices: overdueCountResult[0]?.count || 0,
+    overdueTotal: formatMoney(overdueTotalResult[0]?.total),
   };
 }
 
@@ -1111,6 +1628,13 @@ export async function notifyPaymentConfirmation(invoiceId: number, paymentId: nu
     relatedEntityType: "invoice",
     relatedEntityId: invoiceId,
   });
+
+  // Phase 2: receipt + client totalSpent, exactly once per payment.
+  // This is the shared completion path — manual payments.create and the
+  // Stripe webhook (via recomputeInvoicePaidAmount) both land here.
+  // createReceiptForPayment no-ops for non-completed payments and for a
+  // payment that already has a receipt (webhook retry / double call).
+  await createReceiptForPayment(invoiceId, paymentId);
 }
 
 export async function notifyStatusUpdate(serviceRequestId: number, newStatus: string) {

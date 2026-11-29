@@ -16,6 +16,13 @@ import {
   type EstimateLineItem,
   type EstimateStatus,
 } from "./estimates";
+import {
+  createCheckoutSessionForInvoice,
+  getStripePublishableKey,
+  isStripeConfigured,
+  recomputeInvoicePaidAmount,
+  refundStripePayment,
+} from "./stripe";
 
 // ---------- Auth scoping helpers (Phase 0) ----------
 
@@ -504,6 +511,11 @@ export const appRouter = router({
           total: z.string(),
           dueDate: z.string().optional().nullable(),
           notes: z.string().optional().nullable(),
+          // Phase 2 (Stripe): deposit requested on this invoice — a fixed
+          // amount, or a percentage of the total (percentage wins). Both
+          // default to 0 = no deposit requested.
+          depositAmount: z.string().optional(),
+          depositPercentage: z.string().optional(),
         })
       )
       .mutation(async ({ input }) => {
@@ -538,6 +550,8 @@ export const appRouter = router({
           status: z.enum(["draft", "sent", "paid", "overdue", "cancelled"]).optional(),
           dueDate: z.string().optional().nullable(),
           notes: z.string().optional().nullable(),
+          depositAmount: z.string().optional(),
+          depositPercentage: z.string().optional(),
         })
       )
       .mutation(({ input }) => {
@@ -550,12 +564,88 @@ export const appRouter = router({
       }),
 
     delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteInvoice(input.id)),
+
+    // Phase 2 (invoicing): PDF download + delivery queue/log.
+    // The PDF is generated on demand (server/invoicePdf.ts) and returned
+    // as base64 — the mobile app has no file-save wired yet, so the staff
+    // screen shows delivery history and the API is what QA verifies.
+    pdf: protectedProcedure
+      .input(z.object({ id: z.number() }))
+      .query(async ({ input }) => {
+        const { pdf, fileName } = await db.buildInvoicePdf(input.id);
+        return { fileName, contentType: "application/pdf", base64: pdf.toString("base64") };
+      }),
+
+    // "Send" — honestly. Generates the PDF, records a QUEUED delivery
+    // (no email provider exists; the row says so), flips draft -> sent.
+    // Re-send adds another queued row; paid/cancelled invoices reject.
+    deliver: adminProcedure
+      .input(z.object({ id: z.number() }))
+      .mutation(({ input }) => db.deliverInvoice(input.id)),
+
+    // Delivery history for one invoice (invoice sends, reminders, receipts).
+    deliveries: protectedProcedure
+      .input(z.object({ invoiceId: z.number() }))
+      .query(({ input }) => db.getInvoiceDeliveries(input.invoiceId)),
+
+    // Overdue list for the dashboard / invoices screens.
+    overdue: protectedProcedure.query(() => db.getOverdueInvoices()),
+
+    // Manual overdue reminder (queued/logged follow-up, no real email).
+    // The daily scheduler tick also queues reminders automatically on the
+    // configured cadence (businessSettings.overdueReminderDays).
+    remind: adminProcedure
+      .input(z.object({ id: z.number() }))
+      .mutation(({ input }) => db.queueOverdueReminder(input.id)),
+
+    // Receipts for one invoice (or all, when no invoiceId is given).
+    receipts: protectedProcedure
+      .input(z.object({ invoiceId: z.number().optional() }).optional())
+      .query(({ input }) => db.getInvoiceReceipts(input?.invoiceId)),
+
+    // Receipt PDF download (base64, like invoices.pdf).
+    receiptPdf: protectedProcedure
+      .input(z.object({ id: z.number() }))
+      .query(async ({ input }) => {
+        const { pdf, fileName } = await db.buildReceiptPdf(input.id);
+        return { fileName, contentType: "application/pdf", base64: pdf.toString("base64") };
+      }),
   }),
 
   // Payments
+  // Phase 2 (Stripe): gateway payments and manual payments are distinct.
+  // A payment is only ever "completed" because the Stripe webhook said so
+  // (gateway) or because a staff member recorded cash/cheque/bank transfer
+  // (manual, with recordedBy/recordedAt audit fields). Nothing in this
+  // router marks an invoice paid because a form was submitted.
   payments: router({
     list: protectedProcedure.input(z.object({ invoiceId: z.number().optional() }).optional()).query(({ input }) => db.getPayments(input?.invoiceId)),
 
+    // Staff view of Stripe configuration (keys themselves are never returned).
+    stripeConfig: protectedProcedure.query(() => ({
+      configured: isStripeConfigured(),
+      publishableKey: getStripePublishableKey(),
+    })),
+
+    // Create a Stripe Checkout Session (hosted payment page) for an invoice.
+    // Returns the URL the customer is sent to; the payment itself stays
+    // "pending" until the webhook confirms it.
+    createCheckoutSession: adminProcedure
+      .input(z.object({ invoiceId: z.number(), payDeposit: z.boolean().optional() }))
+      .mutation(async ({ input }) => {
+        const invoice = await db.getInvoiceById(input.invoiceId);
+        if (!invoice) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Invoice not found" });
+        }
+        return createCheckoutSessionForInvoice(invoice, { payDeposit: input.payDeposit });
+      }),
+
+    // Manual payment recording (cash / cheque / bank transfer / card taken
+    // off-gateway, e.g. a terminal). Honest labelling: source "manual",
+    // recordedBy/recordedAt stamped from the staff session, and the invoice
+    // flips to paid only when the summed completed payments cover the total
+    // — a partial manual payment leaves it sent/overdue with amountPaid
+    // tracked. This never claims gateway verification.
     create: adminProcedure
       .input(
         z.object({
@@ -567,24 +657,44 @@ export const appRouter = router({
           notes: z.string().optional().nullable(),
         })
       )
-      .mutation(async ({ input }) => {
+      .mutation(async ({ ctx, input }) => {
+        const invoice = await db.getInvoiceById(input.invoiceId);
+        if (!invoice) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Invoice not found" });
+        }
+        if (invoice.clientId !== input.clientId) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "clientId does not match the invoice's client" });
+        }
+        if (invoice.status === "cancelled") {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Cannot record a payment on a cancelled invoice" });
+        }
+        if (Number(input.amount) <= 0) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Payment amount must be greater than 0" });
+        }
         const paymentId = await db.createPayment({
           ...input,
+          source: "manual",
           status: "completed",
           processedAt: new Date(),
+          recordedBy: ctx.user.id,
+          recordedAt: new Date(),
         });
 
-        // Update invoice status to paid
-        await db.updateInvoice(input.invoiceId, {
-          status: "paid",
-          paidAt: new Date(),
-        });
-
-        // Send payment confirmation notification
-        await db.notifyPaymentConfirmation(input.invoiceId, paymentId);
+        // Recompute from the completed-payments sum (shared with the
+        // webhook path): partial payments track amountPaid, full payment
+        // flips the invoice paid and notifies. Never flips on the form
+        // submit alone — the sum is what decides.
+        await recomputeInvoicePaidAmount(input.invoiceId);
 
         return paymentId;
       }),
+
+    // Refund a completed Stripe payment through the gateway. Manual
+    // payments cannot be refunded here (use payments.update to record a
+    // reversal — they were never charged at Stripe).
+    refund: adminProcedure
+      .input(z.object({ id: z.number() }))
+      .mutation(({ input }) => refundStripePayment(input.id)),
 
     update: adminProcedure
       .input(
@@ -696,6 +806,15 @@ export const appRouter = router({
           timezone: z.string().optional(),
           workingHoursStart: z.string().optional(),
           workingHoursEnd: z.string().optional(),
+          // Phase 2 (Stripe): cardFeeHandling defaults to "absorb" — the
+          // business eats card fees, no surcharge. "pass_through" must only
+          // be enabled by an explicit Lord decision. depositPercentage
+          // defaults to 0 = no deposit requested.
+          cardFeeHandling: z.enum(["absorb", "pass_through"]).optional(),
+          depositPercentage: z.string().optional(),
+          // Phase 2 (invoicing): days between overdue-payment reminders.
+          // 0 = remind on every daily scheduler tick while overdue.
+          overdueReminderDays: z.number().int().min(0).max(90).optional(),
         })
       )
       .mutation(({ input }) => db.upsertBusinessSettings(input)),

@@ -10,6 +10,7 @@ import type { TrpcContext } from "./_core/context";
 import type { Client, Estimate } from "../drizzle/schema";
 import * as db from "./db";
 import * as portalDb from "./portalDb";
+import { createCheckoutSessionForInvoice } from "./stripe";
 
 /**
  * Customer-portal router (Phase 0).
@@ -294,6 +295,51 @@ export const portalRouter = router({
     if (invoice.clientId !== (ctx as PortalContext).portalClient.clientId) forbidden();
     return invoice;
   }),
+
+  // Phase 2 (invoicing): the owning customer only may download their own
+  // invoice PDF (base64). Cross-customer → 403, same as myInvoice.
+  myInvoicePdf: portalProcedure.input(z.object({ id: z.number() })).query(async ({ ctx, input }) => {
+    const invoice = await db.getInvoiceById(input.id);
+    if (!invoice) {
+      throw new TRPCError({ code: "NOT_FOUND", message: "Invoice not found" });
+    }
+    if (invoice.clientId !== (ctx as PortalContext).portalClient.clientId) forbidden();
+    const { pdf, fileName } = await db.buildInvoicePdf(input.id);
+    return { fileName, contentType: "application/pdf", base64: pdf.toString("base64") };
+  }),
+
+  // Phase 2 (invoicing): receipts for the caller's own invoices only.
+  myReceipts: portalProcedure
+    .input(z.object({ invoiceId: z.number().optional() }).optional())
+    .query(async ({ ctx, input }) => {
+      const clientId = (ctx as PortalContext).portalClient.clientId;
+      if (input?.invoiceId) {
+        const invoice = await db.getInvoiceById(input.invoiceId);
+        if (!invoice) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Invoice not found" });
+        }
+        if (invoice.clientId !== clientId) forbidden();
+        return db.getInvoiceReceipts(input.invoiceId);
+      }
+      const all = await db.getInvoiceReceipts();
+      return all.filter((receipt) => receipt.clientId === clientId);
+    }),
+
+  // Phase 2 (Stripe): create a Checkout Session for the caller's OWN
+  // invoice and return the hosted payment URL. Ownership is checked
+  // BEFORE any Stripe call (cross-customer → 403, no token → 401 via
+  // portalProcedure). The payment stays "pending" until the Stripe
+  // webhook confirms it — this procedure never marks anything paid.
+  createCheckoutSession: portalProcedure
+    .input(z.object({ id: z.number(), payDeposit: z.boolean().optional() }))
+    .mutation(async ({ ctx, input }) => {
+      const invoice = await db.getInvoiceById(input.id);
+      if (!invoice) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Invoice not found" });
+      }
+      if (invoice.clientId !== (ctx as PortalContext).portalClient.clientId) forbidden();
+      return createCheckoutSessionForInvoice(invoice, { payDeposit: input.payDeposit });
+    }),
 
   // --- Estimates (Phase 1, portal side) ---------------------------------
   // Ownership is enforced on every procedure: the row's clientId must match

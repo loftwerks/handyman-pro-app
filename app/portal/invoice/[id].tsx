@@ -1,5 +1,7 @@
+import { useState } from "react";
 import { ScrollView, Text, View, Pressable, ActivityIndicator } from "react-native";
 import { useRouter, useLocalSearchParams } from "expo-router";
+import { openBrowserAsync } from "expo-web-browser";
 
 import { ScreenContainer } from "@/components/screen-container";
 import { IconSymbol } from "@/components/ui/icon-symbol";
@@ -7,20 +9,33 @@ import { useColors } from "@/hooks/use-colors";
 import { trpc } from "@/lib/trpc";
 
 /**
- * Portal invoice detail (Phase 0). Loads only via portal.myInvoice, so a
- * client can never open another client's invoice.
- *
- * Online payment is NOT live yet (Phase 2 owns real payments): the Pay Now
- * control is disabled and says so honestly instead of pretending to take
- * a payment.
+ * Portal invoice detail (Phase 0, Pay Now wired in Phase 2). Loads only
+ * via portal.myInvoice, so a client can never open another client's
+ * invoice. Pay Now opens Stripe Checkout (hosted payment page — no card
+ * details are ever handled in-app); the invoice only shows paid once the
+ * Stripe webhook confirms the payment, so the screen refetches after the
+ * browser closes.
  */
 export default function PortalInvoiceScreen() {
   const router = useRouter();
-  const { id } = useLocalSearchParams<{ id: string }>();
+  const { id, payment } = useLocalSearchParams<{ id: string; payment?: string }>();
   const colors = useColors();
 
   const invoiceId = parseInt(id || "0", 10);
-  const { data: invoice, isLoading, error } = trpc.portal.myInvoice.useQuery({ id: invoiceId });
+  const { data: invoice, isLoading, error, refetch } = trpc.portal.myInvoice.useQuery({ id: invoiceId });
+  const [payError, setPayError] = useState<string | null>(null);
+
+  const payNow = trpc.portal.createCheckoutSession.useMutation({
+    onSuccess: async (session) => {
+      setPayError(null);
+      // Hosted Stripe Checkout in an in-app browser. When it closes,
+      // refetch: paid status comes from the webhook-updated record, and
+      // may take a moment to land — the refetch shows the latest state.
+      await openBrowserAsync(session.url);
+      await refetch();
+    },
+    onError: (err) => setPayError(err.message),
+  });
 
   const statusColors: Record<string, string> = {
     draft: colors.muted,
@@ -145,6 +160,22 @@ export default function PortalInvoiceScreen() {
             <Text className="text-base font-semibold text-foreground">Total</Text>
             <Text className="text-base font-bold text-foreground">${parseFloat(invoice.total).toFixed(2)}</Text>
           </View>
+          {parseFloat(invoice.amountPaid ?? "0") > 0 && (
+            <>
+              <View className="flex-row justify-between py-2">
+                <Text className="text-base text-muted">Amount paid</Text>
+                <Text className="text-base text-success">
+                  −${parseFloat(invoice.amountPaid).toFixed(2)}
+                </Text>
+              </View>
+              <View className="flex-row justify-between py-2 border-t border-border mt-2 pt-3">
+                <Text className="text-base font-semibold text-foreground">Balance due</Text>
+                <Text className="text-base font-bold text-foreground">
+                  ${Math.max(0, parseFloat(invoice.total) - parseFloat(invoice.amountPaid)).toFixed(2)}
+                </Text>
+              </View>
+            </>
+          )}
         </View>
 
         {invoice.notes && (
@@ -154,19 +185,34 @@ export default function PortalInvoiceScreen() {
           </View>
         )}
 
-        {/* Payment — not live yet (Phase 2). Never pretend to take payment. */}
+        {/* Payment — Stripe Checkout (Phase 2). Paid status comes from the
+            webhook-updated record, never from the redirect alone. */}
         {isPayable && (
           <View className="px-4 py-4">
+            {payment === "success" && invoice.status !== "paid" && (
+              <Text className="text-sm text-muted text-center mb-3">
+                Payment submitted — confirming with our payment provider. This
+                page updates once it is confirmed.
+              </Text>
+            )}
             <Pressable
-              disabled
-              style={{ opacity: 0.5 }}
+              disabled={payNow.isPending}
+              onPress={() => payNow.mutate({ id: invoiceId })}
+              style={({ pressed }) => [{ opacity: pressed || payNow.isPending ? 0.7 : 1 }]}
               className="bg-primary py-4 rounded-xl items-center"
             >
-              <Text className="text-white font-semibold">Pay Now — Coming Soon</Text>
+              <Text className="text-white font-semibold">
+                {payNow.isPending
+                  ? "Opening secure checkout…"
+                  : `Pay $${Math.max(0, parseFloat(invoice.total) - parseFloat(invoice.amountPaid ?? "0")).toFixed(2)} Now`}
+              </Text>
             </Pressable>
+            {payError && (
+              <Text className="text-sm text-error text-center mt-3">{payError}</Text>
+            )}
             <Text className="text-sm text-muted text-center mt-3">
-              Online payment isn&apos;t available yet. Please contact us to arrange payment for
-              this invoice.
+              Secure checkout by Stripe. Your card details are entered on
+              Stripe&apos;s page, never in this app.
             </Text>
           </View>
         )}

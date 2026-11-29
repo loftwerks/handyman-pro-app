@@ -28,6 +28,8 @@ import {
   counters,
   estimates,
   estimateTemplates,
+  invoiceDeliveries,
+  invoiceReceipts,
   invoices,
   notificationPreferences,
   notifications,
@@ -39,6 +41,7 @@ import {
   scheduleSlots,
   serviceCategories,
   serviceRequests,
+  stripeWebhookEvents,
   technicians,
   users,
 } from "../drizzle/schema";
@@ -61,6 +64,9 @@ import {
 // Tables cleared on every run, children first (portalAccounts has an FK to
 // clients; the rest are cleared in dependency order for safety).
 const TABLES_TO_CLEAR: { table: any; sqlName: string }[] = [
+  { table: invoiceReceipts, sqlName: "invoiceReceipts" },
+  { table: invoiceDeliveries, sqlName: "invoiceDeliveries" },
+  { table: stripeWebhookEvents, sqlName: "stripeWebhookEvents" },
   { table: payments, sqlName: "payments" },
   { table: recurringServiceInstances, sqlName: "recurringServiceInstances" },
   { table: notifications, sqlName: "notifications" },
@@ -250,6 +256,9 @@ async function main(): Promise<void> {
       taxAmount: totals.taxAmount,
       total: totals.total,
       status: inv.status,
+      // Phase 2 (Stripe): amountPaid is the sum of completed payments —
+      // seeded paid invoices are fully paid, so it equals the total.
+      amountPaid: inv.status === "paid" ? totals.total : "0.00",
       dueDate: atDay(now, inv.dueDayOffset, 17, 0),
       paidAt,
       notes: inv.notes,
@@ -268,7 +277,10 @@ async function main(): Promise<void> {
       method: data.paymentMethods[p],
       transactionId: data.paymentMethods[p] === "cash" ? null : `DEMO-TXN-${String(invIndex + 1).padStart(4, "0")}`,
       status: "completed",
+      source: "manual",
       notes: "Demo payment.",
+      recordedBy: ownerUserId,
+      recordedAt: atDay(now, inv.paidDayOffset ?? 0, inv.paidHourUTC, 30),
       processedAt: atDay(now, inv.paidDayOffset ?? 0, inv.paidHourUTC, 30),
     });
   }
