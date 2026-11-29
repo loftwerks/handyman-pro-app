@@ -35,8 +35,27 @@ export function getApiBaseUrl(): string {
     return API_BASE_URL.replace(/\/$/, "");
   }
 
+  // On native (Expo Go / device), derive the API origin from the JS bundle
+  // URL when running in dev. In tunnel mode the bundle loads from the
+  // tunnel host (e.g. https://xxx-anonymous-8081.exp.direct), and Metro
+  // proxies /api/* to the local API server — so the tunnel origin IS the
+  // API origin. In a standalone production build the bundle URL is a
+  // local file path, so this falls through to "".
+  if (ReactNative.Platform.OS !== "web") {
+    try {
+      const scriptURL: string | undefined =
+        (ReactNative.NativeModules as Record<string, { scriptURL?: string } | undefined>)
+          ?.SourceCode?.scriptURL;
+      const match = scriptURL?.match(/^(https?:\/\/[^/]+)/);
+      if (match) return match[1];
+    } catch {
+      // fall through
+    }
+    return "";
+  }
+
   // On web, derive from current hostname by replacing port 8081 with 3000
-  if (ReactNative.Platform.OS === "web" && typeof window !== "undefined" && window.location) {
+  if (typeof window !== "undefined" && window.location) {
     const { protocol, hostname } = window.location;
     // Pattern: 8081-sandboxid.region.domain -> 3000-sandboxid.region.domain
     const apiHostname = hostname.replace(/^8081-/, "3000-");
