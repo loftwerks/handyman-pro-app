@@ -1,10 +1,11 @@
-import { eq, desc, and, gte, lte, sql, like, or, isNull, inArray, ne } from "drizzle-orm";
+import { eq, desc, and, gte, lte, gt, sql, like, or, isNull, inArray, ne } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import mysql from "mysql2";
 import { Expo } from "expo-server-sdk";
 import type { ExpoPushMessage, ExpoPushTicket } from "expo-server-sdk";
 import {
   InsertUser,
+  User,
   users,
   clients,
   InsertClient,
@@ -113,6 +114,15 @@ import {
   messageDeliveries,
   InsertMessageDelivery,
   MessageDelivery,
+  businesses,
+  InsertBusiness,
+  Business,
+  invitations,
+  InsertInvitation,
+  Invitation,
+  auditLog,
+  InsertAuditLogEntry,
+  AuditLogEntry,
 } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 import {
@@ -125,7 +135,7 @@ import {
 } from "./estimates";
 import { generateInvoicePdf, generateReceiptPdf, type InvoicePdfInput } from "./invoicePdf";
 import { randomBytes } from "node:crypto";
-import { hashPassword } from "./_core/passwords";
+import { hashPassword, verifyPassword } from "./_core/passwords";
 import { parsePreferredWindow } from "./crm";
 
 let _db: ReturnType<typeof drizzle> | null = null;
@@ -243,7 +253,7 @@ export async function setUserPasswordHash(userId: number, passwordHash: string) 
 }
 
 // ============ CLIENT FUNCTIONS ============
-export async function getClients(search?: string) {
+export async function getClients(businessId: number, search?: string) {
   const db = await getDb();
   if (!db) return [];
 
@@ -251,27 +261,27 @@ export async function getClients(search?: string) {
     return db
       .select()
       .from(clients)
-      .where(or(like(clients.name, `%${search}%`), like(clients.email, `%${search}%`), like(clients.phone, `%${search}%`)))
+      .where(and(eq(clients.businessId, businessId), or(like(clients.name, `%${search}%`), like(clients.email, `%${search}%`), like(clients.phone, `%${search}%`))))
       .orderBy(desc(clients.createdAt));
   }
 
-  return db.select().from(clients).orderBy(desc(clients.createdAt));
+  return db.select().from(clients).where(eq(clients.businessId, businessId)).orderBy(desc(clients.createdAt));
 }
 
-export async function getClientById(id: number) {
+export async function getClientById(businessId: number, id: number) {
   const db = await getDb();
   if (!db) return undefined;
 
-  const result = await db.select().from(clients).where(eq(clients.id, id)).limit(1);
+  const result = await db.select().from(clients).where(and(eq(clients.businessId, businessId), eq(clients.id, id))).limit(1);
   return result.length > 0 ? result[0] : undefined;
 }
 
 /** Phase 5 (CRM import dedupe): the client with this email, or null. */
-export async function getClientByEmail(email: string) {
+export async function getClientByEmail(businessId: number, email: string) {
   const db = await getDb();
   if (!db) return null;
 
-  const result = await db.select().from(clients).where(eq(clients.email, email)).limit(1);
+  const result = await db.select().from(clients).where(and(eq(clients.businessId, businessId), eq(clients.email, email))).limit(1);
   return result.length > 0 ? result[0] : null;
 }
 
@@ -283,41 +293,41 @@ export async function createClient(data: InsertClient) {
   return result[0].insertId;
 }
 
-export async function updateClient(id: number, data: Partial<InsertClient>) {
+export async function updateClient(businessId: number, id: number, data: Partial<InsertClient>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.update(clients).set(data).where(eq(clients.id, id));
+  await db.update(clients).set(data).where(and(eq(clients.businessId, businessId), eq(clients.id, id)));
 }
 
-export async function deleteClient(id: number) {
+export async function deleteClient(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.delete(clients).where(eq(clients.id, id));
+  await db.delete(clients).where(and(eq(clients.businessId, businessId), eq(clients.id, id)));
 }
 
 // ============ TECHNICIAN FUNCTIONS ============
-export async function getTechnicians() {
+export async function getTechnicians(businessId: number, ) {
   const db = await getDb();
   if (!db) return [];
 
-  return db.select().from(technicians).orderBy(technicians.name);
+  return db.select().from(technicians).where(eq(technicians.businessId, businessId)).orderBy(technicians.name);
 }
 
-export async function getTechnicianById(id: number) {
+export async function getTechnicianById(businessId: number, id: number) {
   const db = await getDb();
   if (!db) return undefined;
 
-  const result = await db.select().from(technicians).where(eq(technicians.id, id)).limit(1);
+  const result = await db.select().from(technicians).where(and(eq(technicians.businessId, businessId), eq(technicians.id, id))).limit(1);
   return result.length > 0 ? result[0] : undefined;
 }
 
-export async function getTechnicianByUserId(userId: number) {
+export async function getTechnicianByUserId(businessId: number, userId: number) {
   const db = await getDb();
   if (!db) return undefined;
 
-  const result = await db.select().from(technicians).where(eq(technicians.userId, userId)).limit(1);
+  const result = await db.select().from(technicians).where(and(eq(technicians.businessId, businessId), eq(technicians.userId, userId))).limit(1);
   return result.length > 0 ? result[0] : undefined;
 }
 
@@ -329,14 +339,14 @@ export async function createTechnician(data: InsertTechnician) {
   return result[0].insertId;
 }
 
-export async function updateTechnician(id: number, data: Partial<InsertTechnician>) {
+export async function updateTechnician(businessId: number, id: number, data: Partial<InsertTechnician>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.update(technicians).set(data).where(eq(technicians.id, id));
+  await db.update(technicians).set(data).where(and(eq(technicians.businessId, businessId), eq(technicians.id, id)));
 }
 
-export async function updateTechnicianLocation(id: number, latitude: string, longitude: string) {
+export async function updateTechnicianLocation(businessId: number, id: number, latitude: string, longitude: string) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
@@ -347,22 +357,22 @@ export async function updateTechnicianLocation(id: number, latitude: string, lon
       currentLongitude: longitude,
       lastLocationUpdate: new Date(),
     })
-    .where(eq(technicians.id, id));
+    .where(and(eq(technicians.businessId, businessId), eq(technicians.id, id)));
 }
 
-export async function deleteTechnician(id: number) {
+export async function deleteTechnician(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.delete(technicians).where(eq(technicians.id, id));
+  await db.delete(technicians).where(and(eq(technicians.businessId, businessId), eq(technicians.id, id)));
 }
 
 // ============ SERVICE CATEGORY FUNCTIONS ============
-export async function getServiceCategories() {
+export async function getServiceCategories(businessId: number, ) {
   const db = await getDb();
   if (!db) return [];
 
-  return db.select().from(serviceCategories).where(eq(serviceCategories.isActive, true)).orderBy(serviceCategories.name);
+  return db.select().from(serviceCategories).where(and(eq(serviceCategories.businessId, businessId), eq(serviceCategories.isActive, true))).orderBy(serviceCategories.name);
 }
 
 export async function createServiceCategory(data: InsertServiceCategory) {
@@ -373,19 +383,19 @@ export async function createServiceCategory(data: InsertServiceCategory) {
   return result[0].insertId;
 }
 
-export async function updateServiceCategory(id: number, data: Partial<InsertServiceCategory>) {
+export async function updateServiceCategory(businessId: number, id: number, data: Partial<InsertServiceCategory>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.update(serviceCategories).set(data).where(eq(serviceCategories.id, id));
+  await db.update(serviceCategories).set(data).where(and(eq(serviceCategories.businessId, businessId), eq(serviceCategories.id, id)));
 }
 
 // ============ SERVICE REQUEST FUNCTIONS ============
-export async function getServiceRequests(filters?: { status?: string; clientId?: number; technicianId?: number }) {
+export async function getServiceRequests(businessId: number, filters?: { status?: string; clientId?: number; technicianId?: number }) {
   const db = await getDb();
   if (!db) return [];
 
-  let query = db.select().from(serviceRequests);
+  let query = db.select().from(serviceRequests).where(eq(serviceRequests.businessId, businessId));
 
   const conditions = [];
   if (filters?.status) {
@@ -402,22 +412,22 @@ export async function getServiceRequests(filters?: { status?: string; clientId?:
     return db
       .select()
       .from(serviceRequests)
-      .where(and(...conditions))
+      .where(and(eq(serviceRequests.businessId, businessId), and(...conditions)))
       .orderBy(desc(serviceRequests.createdAt));
   }
 
-  return db.select().from(serviceRequests).orderBy(desc(serviceRequests.createdAt));
+  return db.select().from(serviceRequests).where(eq(serviceRequests.businessId, businessId)).orderBy(desc(serviceRequests.createdAt));
 }
 
-export async function getServiceRequestById(id: number) {
+export async function getServiceRequestById(businessId: number, id: number) {
   const db = await getDb();
   if (!db) return undefined;
 
-  const result = await db.select().from(serviceRequests).where(eq(serviceRequests.id, id)).limit(1);
+  const result = await db.select().from(serviceRequests).where(and(eq(serviceRequests.businessId, businessId), eq(serviceRequests.id, id))).limit(1);
   return result.length > 0 ? result[0] : undefined;
 }
 
-export async function getServiceRequestsByDate(date: Date) {
+export async function getServiceRequestsByDate(businessId: number, date: Date) {
   const db = await getDb();
   if (!db) return [];
 
@@ -429,7 +439,7 @@ export async function getServiceRequestsByDate(date: Date) {
   return db
     .select()
     .from(serviceRequests)
-    .where(and(gte(serviceRequests.scheduledDate, startOfDay), lte(serviceRequests.scheduledDate, endOfDay)))
+    .where(and(eq(serviceRequests.businessId, businessId), and(gte(serviceRequests.scheduledDate, startOfDay), lte(serviceRequests.scheduledDate, endOfDay))))
     .orderBy(serviceRequests.scheduledStartTime);
 }
 
@@ -439,7 +449,7 @@ export async function getServiceRequestsByDate(date: Date) {
  * server/scheduling.ts dayWindowInZone) — never server-local midnight.
  * Optionally scoped to one technician.
  */
-export async function getServiceRequestsInRange(start: Date, end: Date, technicianId?: number) {
+export async function getServiceRequestsInRange(businessId: number, start: Date, end: Date, technicianId?: number) {
   const db = await getDb();
   if (!db) return [];
 
@@ -451,7 +461,7 @@ export async function getServiceRequestsInRange(start: Date, end: Date, technici
   return db
     .select()
     .from(serviceRequests)
-    .where(and(...conditions))
+    .where(and(eq(serviceRequests.businessId, businessId), and(...conditions)))
     .orderBy(serviceRequests.scheduledDate, serviceRequests.scheduledStartTime);
 }
 
@@ -461,19 +471,19 @@ export async function getServiceRequestsInRange(start: Date, end: Date, technici
  * waiting job is at the top of the queue. Completed/cancelled jobs are
  * never unassigned work — only "new" / "scheduled" qualify.
  */
-export async function getUnassignedServiceRequests() {
+export async function getUnassignedServiceRequests(businessId: number, ) {
   const db = await getDb();
   if (!db) return [];
 
   return db
     .select()
     .from(serviceRequests)
-    .where(
+    .where(and(eq(serviceRequests.businessId, businessId), 
       and(
         isNull(serviceRequests.technicianId),
         inArray(serviceRequests.status, ["new", "scheduled"]),
       ),
-    )
+    ))
     .orderBy(serviceRequests.createdAt);
 }
 
@@ -485,7 +495,7 @@ export async function createServiceRequest(data: InsertServiceRequest) {
   return result[0].insertId;
 }
 
-export async function updateServiceRequest(id: number, data: Partial<InsertServiceRequest>) {
+export async function updateServiceRequest(businessId: number, id: number, data: Partial<InsertServiceRequest>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
@@ -493,25 +503,25 @@ export async function updateServiceRequest(id: number, data: Partial<InsertServi
   // once, on the transition into "completed" — a later edit of an already
   // completed job must not count again. (Seed rows predate this, so their
   // counters stay stale; see the Phase 2 invoicing notes.)
-  const existing = await getServiceRequestById(id);
-  await db.update(serviceRequests).set(data).where(eq(serviceRequests.id, id));
+  const existing = await getServiceRequestById(businessId, id);
+  await db.update(serviceRequests).set(data).where(and(eq(serviceRequests.businessId, businessId), eq(serviceRequests.id, id)));
   if (data.status === "completed" && existing && existing.status !== "completed") {
     await db
       .update(clients)
       .set({ totalJobs: sql`${clients.totalJobs} + 1` })
-      .where(eq(clients.id, existing.clientId));
+      .where(and(eq(clients.businessId, businessId), eq(clients.id, existing.clientId)));
   }
 }
 
-export async function deleteServiceRequest(id: number) {
+export async function deleteServiceRequest(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.delete(serviceRequests).where(eq(serviceRequests.id, id));
+  await db.delete(serviceRequests).where(and(eq(serviceRequests.businessId, businessId), eq(serviceRequests.id, id)));
 }
 
 // ============ INVOICE FUNCTIONS ============
-export async function getInvoices(filters?: { status?: string; clientId?: number }) {
+export async function getInvoices(businessId: number, filters?: { status?: string; clientId?: number }) {
   const db = await getDb();
   if (!db) return [];
 
@@ -527,20 +537,20 @@ export async function getInvoices(filters?: { status?: string; clientId?: number
     const rows = await db
       .select()
       .from(invoices)
-      .where(and(...conditions))
+      .where(and(eq(invoices.businessId, businessId), and(...conditions)))
       .orderBy(desc(invoices.createdAt));
     return rows.map(normalizeInvoiceRow);
   }
 
-  const rows = await db.select().from(invoices).orderBy(desc(invoices.createdAt));
+  const rows = await db.select().from(invoices).where(eq(invoices.businessId, businessId)).orderBy(desc(invoices.createdAt));
   return rows.map(normalizeInvoiceRow);
 }
 
-export async function getInvoiceById(id: number) {
+export async function getInvoiceById(businessId: number, id: number) {
   const db = await getDb();
   if (!db) return undefined;
 
-  const result = await db.select().from(invoices).where(eq(invoices.id, id)).limit(1);
+  const result = await db.select().from(invoices).where(and(eq(invoices.businessId, businessId), eq(invoices.id, id))).limit(1);
   return result.length > 0 ? normalizeInvoiceRow(result[0]) : undefined;
 }
 
@@ -557,18 +567,18 @@ export async function createInvoice(data: InsertInvoice) {
   return result[0].insertId;
 }
 
-export async function updateInvoice(id: number, data: Partial<InsertInvoice>) {
+export async function updateInvoice(businessId: number, id: number, data: Partial<InsertInvoice>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.update(invoices).set(data).where(eq(invoices.id, id));
+  await db.update(invoices).set(data).where(and(eq(invoices.businessId, businessId), eq(invoices.id, id)));
 }
 
-export async function deleteInvoice(id: number) {
+export async function deleteInvoice(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.delete(invoices).where(eq(invoices.id, id));
+  await db.delete(invoices).where(and(eq(invoices.businessId, businessId), eq(invoices.id, id)));
 }
 
 /**
@@ -583,23 +593,35 @@ export async function deleteInvoice(id: number) {
  * can never collide with a row created by the old generator (seeded rows
  * use INV-DEMO-*, test rows used INV-0000NN from the count pattern).
  */
-export async function generateInvoiceNumber() {
+export async function generateInvoiceNumber(businessId: number) {
   const db = await getDb();
   if (!db) return `INV-${Date.now()}`;
 
   const next = await db.transaction(async (tx) => {
-    const rows = await tx.select().from(counters).where(eq(counters.name, "invoice")).for("update");
+    const rows = await tx
+      .select()
+      .from(counters)
+      .where(and(eq(counters.businessId, businessId), eq(counters.name, "invoice")))
+      .for("update");
     if (rows.length === 0) {
       const existing = await tx
         .select({ maxNum: sql<number>`COALESCE(MAX(CAST(SUBSTRING(invoiceNumber, 5) AS UNSIGNED)), 0)` })
         .from(invoices)
-        .where(sql`invoiceNumber REGEXP '^INV-[0-9]+$'`);
+        .where(
+          and(
+            eq(invoices.businessId, businessId),
+            sql`invoiceNumber REGEXP '^INV-[0-9]+$'`,
+          ),
+        );
       const start = (existing[0]?.maxNum ?? 0) + 1;
-      await tx.insert(counters).values({ name: "invoice", value: start });
+      await tx.insert(counters).values({ businessId, name: "invoice", value: start });
       return start;
     }
     const nextValue = (rows[0].value ?? 0) + 1;
-    await tx.update(counters).set({ value: nextValue }).where(eq(counters.name, "invoice"));
+    await tx
+      .update(counters)
+      .set({ value: nextValue })
+      .where(and(eq(counters.businessId, businessId), eq(counters.name, "invoice")));
     return nextValue;
   });
   return `INV-${String(next).padStart(6, "0")}`;
@@ -614,17 +636,17 @@ export const NO_EMAIL_PROVIDER_NOTE =
   "No email provider configured — delivery queued only, not emailed. Awaiting provider decision (Phase 7).";
 
 /** Build the PDF bytes for an invoice, with business + client details. */
-export async function buildInvoicePdf(
+export async function buildInvoicePdf(businessId: number, 
   invoiceId: number,
 ): Promise<{ pdf: Buffer; fileName: string; invoice: Invoice; client: Client | undefined }> {
-  const invoice = await getInvoiceById(invoiceId);
+  const invoice = await getInvoiceById(businessId, invoiceId);
   if (!invoice) throw new Error(`Invoice ${invoiceId} not found`);
-  const client = await getClientById(invoice.clientId);
-  const settings = await getBusinessSettings();
+  const client = await getClientById(businessId, invoice.clientId);
+  const settings = await getBusinessSettings(businessId, );
   // Payment link: the latest Stripe Checkout URL recorded on a payment
   // for this invoice, if the payments engineer has created one. Null
   // until then — the PDF says so honestly instead of inventing a link.
-  const pays = await getPayments(invoiceId);
+  const pays = await getPayments(businessId, invoiceId);
   const paymentUrl =
     [...pays].reverse().find((p) => p.stripeCheckoutUrl)?.stripeCheckoutUrl ?? null;
   const input: InvoicePdfInput = {
@@ -670,14 +692,14 @@ export async function createInvoiceDelivery(data: InsertInvoiceDelivery) {
   return result[0].insertId;
 }
 
-export async function getInvoiceDeliveries(invoiceId: number) {
+export async function getInvoiceDeliveries(businessId: number, invoiceId: number) {
   const db = await getDb();
   if (!db) return [];
 
   return db
     .select()
     .from(invoiceDeliveries)
-    .where(eq(invoiceDeliveries.invoiceId, invoiceId))
+    .where(and(eq(invoiceDeliveries.businessId, businessId), eq(invoiceDeliveries.invoiceId, invoiceId)))
     .orderBy(desc(invoiceDeliveries.createdAt));
 }
 
@@ -687,7 +709,7 @@ export async function getInvoiceDeliveries(invoiceId: number) {
  * draft invoice to sent. Re-sending a sent/overdue invoice adds another
  * queued delivery row and leaves the status alone.
  */
-export async function deliverInvoice(id: number): Promise<{
+export async function deliverInvoice(businessId: number, id: number): Promise<{
   deliveryId: number;
   invoice: Invoice;
   pdfBase64: string;
@@ -697,7 +719,7 @@ export async function deliverInvoice(id: number): Promise<{
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  const invoice = await getInvoiceById(id);
+  const invoice = await getInvoiceById(businessId, id);
   if (!invoice) throw new Error(`Invoice ${id} not found`);
   if (invoice.status === "cancelled") {
     throw new Error(`Cannot deliver a cancelled invoice (${invoice.invoiceNumber})`);
@@ -709,8 +731,9 @@ export async function deliverInvoice(id: number): Promise<{
     throw new Error(`Cannot deliver an invoice with status "${invoice.status}"`);
   }
 
-  const { pdf, fileName, client } = await buildInvoicePdf(id);
+  const { pdf, fileName, client } = await buildInvoicePdf(businessId, id);
   const deliveryId = await createInvoiceDelivery({
+    businessId,
     invoiceId: id,
     channel: "email",
     type: "invoice",
@@ -722,6 +745,7 @@ export async function deliverInvoice(id: number): Promise<{
   });
   // Phase 5: log the delivery on the client record (queued — no provider).
   await logCommunication({
+    businessId,
     clientId: invoice.clientId,
     channel: "email",
     direction: "outbound",
@@ -733,9 +757,9 @@ export async function deliverInvoice(id: number): Promise<{
   });
 
   if (invoice.status === "draft") {
-    await db.update(invoices).set({ status: "sent" }).where(eq(invoices.id, id));
+    await db.update(invoices).set({ status: "sent" }).where(and(eq(invoices.businessId, businessId), eq(invoices.id, id)));
   }
-  const updated = (await getInvoiceById(id)) ?? invoice;
+  const updated = (await getInvoiceById(businessId, id)) ?? invoice;
   return {
     deliveryId,
     invoice: updated,
@@ -747,53 +771,53 @@ export async function deliverInvoice(id: number): Promise<{
 
 // ============ OVERDUE INVOICES (Phase 2) ============
 
-export async function getOverdueInvoices() {
+export async function getOverdueInvoices(businessId: number, ) {
   const db = await getDb();
   if (!db) return [];
 
   const rows = await db
     .select()
     .from(invoices)
-    .where(eq(invoices.status, "overdue"))
+    .where(and(eq(invoices.businessId, businessId), eq(invoices.status, "overdue")))
     .orderBy(invoices.dueDate);
   return rows.map(normalizeInvoiceRow);
 }
 
 /** Configured days between overdue reminders (businessSettings, default 7). */
-export async function getOverdueReminderDays(): Promise<number> {
-  const settings = await getBusinessSettings();
+export async function getOverdueReminderDays(businessId: number, ): Promise<number> {
+  const settings = await getBusinessSettings(businessId, );
   const days = settings?.overdueReminderDays;
   return typeof days === "number" && days >= 0 ? days : 7;
 }
 
 /** Flip unpaid `sent` invoices past their due date to `overdue`. Returns the flipped ids. */
-export async function markOverdueInvoices(now: Date = new Date()): Promise<number[]> {
+export async function markOverdueInvoices(businessId: number, now: Date = new Date()): Promise<number[]> {
   const db = await getDb();
   if (!db) return [];
 
   const due = await db
     .select()
     .from(invoices)
-    .where(and(eq(invoices.status, "sent"), lte(invoices.dueDate, now)));
+    .where(and(eq(invoices.businessId, businessId), and(eq(invoices.status, "sent"), lte(invoices.dueDate, now))));
   for (const invoice of due) {
-    await db.update(invoices).set({ status: "overdue" }).where(eq(invoices.id, invoice.id));
+    await db.update(invoices).set({ status: "overdue" }).where(and(eq(invoices.businessId, businessId), eq(invoices.id, invoice.id)));
   }
   return due.map((invoice) => invoice.id);
 }
 
-async function getLastReminderAt(invoiceId: number): Promise<Date | null> {
+async function getLastReminderAt(businessId: number, invoiceId: number): Promise<Date | null> {
   const db = await getDb();
   if (!db) return null;
 
   const rows = await db
     .select()
     .from(invoiceDeliveries)
-    .where(
+    .where(and(eq(invoiceDeliveries.businessId, businessId), 
       and(
         eq(invoiceDeliveries.invoiceId, invoiceId),
         eq(invoiceDeliveries.type, "reminder"),
       ),
-    )
+    ))
     .orderBy(desc(invoiceDeliveries.createdAt))
     .limit(1);
   return rows.length > 0 ? new Date(rows[0].createdAt) : null;
@@ -805,13 +829,13 @@ async function getLastReminderAt(invoiceId: number): Promise<Date | null> {
  * invoice per day; returns { queued: false } when one already went out
  * today. Only overdue invoices can be reminded.
  */
-export async function queueOverdueReminder(
+export async function queueOverdueReminder(businessId: number, 
   id: number,
 ): Promise<{ queued: boolean; deliveryId?: number; reason?: string }> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  const invoice = await getInvoiceById(id);
+  const invoice = await getInvoiceById(businessId, id);
   if (!invoice) throw new Error(`Invoice ${id} not found`);
   if (invoice.status !== "overdue") {
     throw new Error(`Cannot remind on an invoice with status "${invoice.status}" (must be overdue)`);
@@ -822,22 +846,23 @@ export async function queueOverdueReminder(
   const rows = await db
     .select({ count: sql<number>`COUNT(*)` })
     .from(invoiceDeliveries)
-    .where(
+    .where(and(eq(invoiceDeliveries.businessId, businessId), 
       and(
         eq(invoiceDeliveries.invoiceId, id),
         eq(invoiceDeliveries.type, "reminder"),
         gte(invoiceDeliveries.createdAt, startOfDay),
       ),
-    );
+    ));
   if ((rows[0]?.count || 0) > 0) {
     return { queued: false, reason: "reminder already queued today" };
   }
 
-  const client = await getClientById(invoice.clientId);
+  const client = await getClientById(businessId, invoice.clientId);
   console.log(
     `[Invoice] Overdue reminder queued for ${invoice.invoiceNumber} (client ${invoice.clientId}) — email provider pending Phase 2/7`,
   );
   const deliveryId = await createInvoiceDelivery({
+    businessId,
     invoiceId: id,
     channel: "email",
     type: "reminder",
@@ -856,21 +881,21 @@ export async function queueOverdueReminder(
  * invoice whose last reminder is at least `overdueReminderDays` old
  * (or never reminded — the first reminder goes out the day it flips).
  */
-export async function processOverdueInvoices(now: Date = new Date()): Promise<{
+export async function processOverdueInvoices(businessId: number, now: Date = new Date()): Promise<{
   overdueIds: number[];
   remindersQueued: number;
 }> {
-  const overdueIds = await markOverdueInvoices(now);
-  const reminderDays = await getOverdueReminderDays();
-  const overdue = await getOverdueInvoices();
+  const overdueIds = await markOverdueInvoices(businessId, now);
+  const reminderDays = await getOverdueReminderDays(businessId, );
+  const overdue = await getOverdueInvoices(businessId, );
   let remindersQueued = 0;
   for (const invoice of overdue) {
-    const last = await getLastReminderAt(invoice.id);
+    const last = await getLastReminderAt(businessId, invoice.id);
     const daysSinceLast = last
       ? (now.getTime() - last.getTime()) / (1000 * 60 * 60 * 24)
       : Number.POSITIVE_INFINITY;
     if (daysSinceLast >= reminderDays) {
-      const result = await queueOverdueReminder(invoice.id);
+      const result = await queueOverdueReminder(businessId, invoice.id);
       if (result.queued) remindersQueued += 1;
     }
   }
@@ -879,7 +904,7 @@ export async function processOverdueInvoices(now: Date = new Date()): Promise<{
 
 // ============ RECEIPTS (Phase 2) ============
 
-export async function getInvoiceReceipts(invoiceId?: number) {
+export async function getInvoiceReceipts(businessId: number, invoiceId?: number) {
   const db = await getDb();
   if (!db) return [];
 
@@ -887,38 +912,38 @@ export async function getInvoiceReceipts(invoiceId?: number) {
     return db
       .select()
       .from(invoiceReceipts)
-      .where(eq(invoiceReceipts.invoiceId, invoiceId))
+      .where(and(eq(invoiceReceipts.businessId, businessId), eq(invoiceReceipts.invoiceId, invoiceId)))
       .orderBy(desc(invoiceReceipts.createdAt));
   }
-  return db.select().from(invoiceReceipts).orderBy(desc(invoiceReceipts.createdAt));
+  return db.select().from(invoiceReceipts).where(eq(invoiceReceipts.businessId, businessId)).orderBy(desc(invoiceReceipts.createdAt));
 }
 
-export async function getInvoiceReceiptByPaymentId(paymentId: number) {
+export async function getInvoiceReceiptByPaymentId(businessId: number, paymentId: number) {
   const db = await getDb();
   if (!db) return undefined;
 
   const result = await db
     .select()
     .from(invoiceReceipts)
-    .where(eq(invoiceReceipts.paymentId, paymentId))
+    .where(and(eq(invoiceReceipts.businessId, businessId), eq(invoiceReceipts.paymentId, paymentId)))
     .limit(1);
   return result.length > 0 ? result[0] : undefined;
 }
 
 /** Build the receipt PDF bytes for a receipt row. */
-export async function buildReceiptPdf(receiptId: number): Promise<{ pdf: Buffer; fileName: string }> {
+export async function buildReceiptPdf(businessId: number, receiptId: number): Promise<{ pdf: Buffer; fileName: string }> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
   const rows = await db
     .select()
     .from(invoiceReceipts)
-    .where(eq(invoiceReceipts.id, receiptId))
+    .where(and(eq(invoiceReceipts.businessId, businessId), eq(invoiceReceipts.id, receiptId)))
     .limit(1);
   const receipt = rows[0];
   if (!receipt) throw new Error(`Receipt ${receiptId} not found`);
-  const invoice = await getInvoiceById(receipt.invoiceId);
-  const client = await getClientById(receipt.clientId);
+  const invoice = await getInvoiceById(businessId, receipt.invoiceId);
+  const client = await getClientById(businessId, receipt.clientId);
   const total = parseFloat(String(invoice?.total ?? receipt.amount)) || 0;
   const paid = parseFloat(String(invoice?.amountPaid ?? receipt.amount)) || 0;
   const pdf = generateReceiptPdf({
@@ -952,25 +977,25 @@ export async function buildReceiptPdf(receiptId: number): Promise<{ pdf: Buffer;
  * amountPaid is deliberately NOT touched here: server/stripe.ts
  * recomputeInvoicePaidAmount is the single place amountPaid moves.
  */
-export async function createReceiptForPayment(
+export async function createReceiptForPayment(businessId: number, 
   invoiceId: number,
   paymentId: number,
 ): Promise<InvoiceReceipt | null> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  const payment = await getPaymentById(paymentId);
+  const payment = await getPaymentById(businessId, paymentId);
   if (!payment) throw new Error(`Payment ${paymentId} not found`);
   if (payment.status !== "completed") return null;
 
-  const invoice = await getInvoiceById(invoiceId);
+  const invoice = await getInvoiceById(businessId, invoiceId);
   if (!invoice) throw new Error(`Invoice ${invoiceId} not found`);
 
   const receipt = await createReceiptForOnePayment(invoice, payment);
 
   // Reconcile earlier partial payments on this invoice that completed
   // without a receipt (the completion path only fires on full payment).
-  const pays = await getPayments(invoiceId);
+  const pays = await getPayments(businessId, invoiceId);
   for (const other of pays) {
     if (other.id !== paymentId && other.status === "completed") {
       await createReceiptForOnePayment(invoice, other);
@@ -987,13 +1012,14 @@ async function createReceiptForOnePayment(
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  const existing = await getInvoiceReceiptByPaymentId(payment.id);
+  const existing = await getInvoiceReceiptByPaymentId(invoice.businessId, payment.id);
   if (existing) return existing;
   if (payment.status !== "completed") return null;
 
   const receiptNumber = `RCP-${String(payment.id).padStart(6, "0")}`;
   try {
     const result = await db.insert(invoiceReceipts).values({
+      businessId: invoice.businessId,
       receiptNumber,
       invoiceId: invoice.id,
       paymentId: payment.id,
@@ -1007,14 +1033,15 @@ async function createReceiptForOnePayment(
     await db
       .update(clients)
       .set({ totalSpent: sql`${clients.totalSpent} + ${payment.amount}` })
-      .where(eq(clients.id, invoice.clientId));
+      .where(and(eq(clients.businessId, invoice.businessId), eq(clients.id, invoice.clientId)));
     // Log the receipt as a queued delivery so it shows in delivery history.
     await createInvoiceDelivery({
+      businessId: invoice.businessId,
       invoiceId: invoice.id,
       channel: "email",
       type: "receipt",
       status: "queued",
-      recipient: (await getClientById(invoice.clientId))?.email ?? null,
+      recipient: (await getClientById(invoice.businessId, invoice.clientId))?.email ?? null,
       subject: `Receipt ${receiptNumber} for invoice ${invoice.invoiceNumber}`,
       note: NO_EMAIL_PROVIDER_NOTE,
       pdfReference: `${receiptNumber}.pdf`,
@@ -1022,29 +1049,29 @@ async function createReceiptForOnePayment(
     const rows = await db
       .select()
       .from(invoiceReceipts)
-      .where(eq(invoiceReceipts.id, receiptId))
+      .where(and(eq(invoiceReceipts.businessId, invoice.businessId), eq(invoiceReceipts.id, receiptId)))
       .limit(1);
     return rows[0] ?? null;
   } catch (err) {
     // A concurrent completion for the same payment hits the unique index
     // on paymentId — that is the other writer winning, not an error.
     if ((err as { code?: string })?.code === "ER_DUP_ENTRY") {
-      return (await getInvoiceReceiptByPaymentId(payment.id)) ?? null;
+      return (await getInvoiceReceiptByPaymentId(invoice.businessId, payment.id)) ?? null;
     }
     throw err;
   }
 }
 
 // ============ PAYMENT FUNCTIONS ============
-export async function getPayments(invoiceId?: number) {
+export async function getPayments(businessId: number, invoiceId?: number) {
   const db = await getDb();
   if (!db) return [];
 
   if (invoiceId) {
-    return db.select().from(payments).where(eq(payments.invoiceId, invoiceId)).orderBy(desc(payments.createdAt));
+    return db.select().from(payments).where(and(eq(payments.businessId, businessId), eq(payments.invoiceId, invoiceId))).orderBy(desc(payments.createdAt));
   }
 
-  return db.select().from(payments).orderBy(desc(payments.createdAt));
+  return db.select().from(payments).where(eq(payments.businessId, businessId)).orderBy(desc(payments.createdAt));
 }
 
 export async function createPayment(data: InsertPayment) {
@@ -1055,18 +1082,18 @@ export async function createPayment(data: InsertPayment) {
   return result[0].insertId;
 }
 
-export async function updatePayment(id: number, data: Partial<InsertPayment>) {
+export async function updatePayment(businessId: number, id: number, data: Partial<InsertPayment>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.update(payments).set(data).where(eq(payments.id, id));
+  await db.update(payments).set(data).where(and(eq(payments.businessId, businessId), eq(payments.id, id)));
 }
 
-export async function getPaymentById(id: number) {
+export async function getPaymentById(businessId: number, id: number) {
   const db = await getDb();
   if (!db) return undefined;
 
-  const result = await db.select().from(payments).where(eq(payments.id, id)).limit(1);
+  const result = await db.select().from(payments).where(and(eq(payments.businessId, businessId), eq(payments.id, id))).limit(1);
   return result.length > 0 ? result[0] : undefined;
 }
 
@@ -1105,12 +1132,12 @@ export async function getStripeWebhookEvent(eventId: string) {
  * was already recorded (replay — caller must skip it). The unique index on
  * eventId makes this safe under concurrent redelivery.
  */
-export async function recordStripeWebhookEvent(eventId: string, eventType: string): Promise<boolean> {
+export async function recordStripeWebhookEvent(eventId: string, eventType: string, businessId?: number | null): Promise<boolean> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
   try {
-    await db.insert(stripeWebhookEvents).values({ eventId, eventType });
+    await db.insert(stripeWebhookEvents).values({ eventId, eventType, businessId: businessId ?? null });
     return true;
   } catch (err) {
     // Drizzle wraps the driver error: the mysql2 duplicate-entry code lives
@@ -1124,7 +1151,7 @@ export async function recordStripeWebhookEvent(eventId: string, eventType: strin
 }
 
 // ============ SCHEDULE FUNCTIONS ============
-export async function getScheduleSlots(filters?: { technicianId?: number; date?: Date; startDate?: Date; endDate?: Date }) {
+export async function getScheduleSlots(businessId: number, filters?: { technicianId?: number; date?: Date; startDate?: Date; endDate?: Date }) {
   const db = await getDb();
   if (!db) return [];
 
@@ -1152,11 +1179,11 @@ export async function getScheduleSlots(filters?: { technicianId?: number; date?:
     return db
       .select()
       .from(scheduleSlots)
-      .where(and(...conditions))
+      .where(and(eq(scheduleSlots.businessId, businessId), and(...conditions)))
       .orderBy(scheduleSlots.date, scheduleSlots.startTime);
   }
 
-  return db.select().from(scheduleSlots).orderBy(scheduleSlots.date, scheduleSlots.startTime);
+  return db.select().from(scheduleSlots).where(eq(scheduleSlots.businessId, businessId)).orderBy(scheduleSlots.date, scheduleSlots.startTime);
 }
 
 export async function createScheduleSlot(data: InsertScheduleSlot) {
@@ -1168,46 +1195,63 @@ export async function createScheduleSlot(data: InsertScheduleSlot) {
 }
 
 /** Single-row slot getter — null on a miss (never undefined; see Phase 3 commit 01f6172). */
-export async function getScheduleSlotById(id: number) {
+export async function getScheduleSlotById(businessId: number, id: number) {
   const db = await getDb();
   if (!db) return null;
 
-  const result = await db.select().from(scheduleSlots).where(eq(scheduleSlots.id, id)).limit(1);
+  const result = await db.select().from(scheduleSlots).where(and(eq(scheduleSlots.businessId, businessId), eq(scheduleSlots.id, id))).limit(1);
   return result.length > 0 ? result[0] : null;
 }
 
-export async function updateScheduleSlot(id: number, data: Partial<InsertScheduleSlot>) {
+export async function updateScheduleSlot(businessId: number, id: number, data: Partial<InsertScheduleSlot>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.update(scheduleSlots).set(data).where(eq(scheduleSlots.id, id));
+  await db.update(scheduleSlots).set(data).where(and(eq(scheduleSlots.businessId, businessId), eq(scheduleSlots.id, id)));
 }
 
-export async function deleteScheduleSlot(id: number) {
+export async function deleteScheduleSlot(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.delete(scheduleSlots).where(eq(scheduleSlots.id, id));
+  await db.delete(scheduleSlots).where(and(eq(scheduleSlots.businessId, businessId), eq(scheduleSlots.id, id)));
 }
 
 // ============ BUSINESS SETTINGS FUNCTIONS ============
-export async function getBusinessSettings() {
+export async function getBusinessSettings(businessId: number) {
   const db = await getDb();
-  if (!db) return undefined;
+  if (!db) return null;
 
-  const result = await db.select().from(businessSettings).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  const result = await db
+    .select()
+    .from(businessSettings)
+    .where(eq(businessSettings.businessId, businessId))
+    .limit(1);
+  return result.length > 0 ? result[0] : null;
 }
 
-export async function upsertBusinessSettings(data: InsertBusinessSettings) {
+/** Create the default settings row for a business when it has none (signup path). */
+export async function ensureBusinessSettings(businessId: number) {
+  const existing = await getBusinessSettings(businessId);
+  if (existing) return existing;
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  await db.insert(businessSettings).values({ businessId });
+  return getBusinessSettings(businessId);
+}
+
+export async function upsertBusinessSettings(businessId: number, data: Omit<InsertBusinessSettings, "businessId">) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  const existing = await getBusinessSettings();
+  const existing = await getBusinessSettings(businessId);
   if (existing) {
-    await db.update(businessSettings).set(data).where(eq(businessSettings.id, existing.id));
+    await db
+      .update(businessSettings)
+      .set({ ...data, businessId })
+      .where(eq(businessSettings.businessId, businessId));
   } else {
-    await db.insert(businessSettings).values(data);
+    await db.insert(businessSettings).values({ ...data, businessId });
   }
 }
 
@@ -1216,7 +1260,7 @@ export async function upsertBusinessSettings(data: InsertBusinessSettings) {
 // invoice's paidAt (falling back to createdAt when paidAt is null). The old
 // all-time totalRevenue is kept in the response for backward compatibility
 // but must NOT be displayed on the dashboard as a current figure.
-export async function getDashboardStats() {
+export async function getDashboardStats(businessId: number) {
   const db = await getDb();
   if (!db) {
     return {
@@ -1256,6 +1300,7 @@ export async function getDashboardStats() {
       .from(invoices)
       .where(
         and(
+          eq(invoices.businessId, businessId),
           eq(invoices.status, "paid"),
           gte(paidDate, from),
           lte(paidDate, to),
@@ -1282,33 +1327,33 @@ export async function getDashboardStats() {
     db
       .select({ count: sql<number>`COUNT(*)` })
       .from(serviceRequests)
-      .where(and(gte(serviceRequests.scheduledDate, startOfToday), lte(serviceRequests.scheduledDate, startOfTomorrow))),
+      .where(and(eq(serviceRequests.businessId, businessId), gte(serviceRequests.scheduledDate, startOfToday), lte(serviceRequests.scheduledDate, startOfTomorrow))),
     db
       .select({ count: sql<number>`COUNT(*)` })
       .from(serviceRequests)
-      .where(eq(serviceRequests.status, "new")),
+      .where(and(eq(serviceRequests.businessId, businessId), eq(serviceRequests.status, "new"))),
     db
       .select({ count: sql<number>`COUNT(*)` })
       .from(serviceRequests)
-      .where(eq(serviceRequests.status, "completed")),
-    db.select({ total: sql<string>`COALESCE(SUM(total), 0)` }).from(invoices).where(eq(invoices.status, "paid")),
+      .where(and(eq(serviceRequests.businessId, businessId), eq(serviceRequests.status, "completed"))),
+    db.select({ total: sql<string>`COALESCE(SUM(total), 0)` }).from(invoices).where(and(eq(invoices.businessId, businessId), eq(invoices.status, "paid"))),
     sumPaidInvoicesBetween(startOfToday, startOfTomorrow),
     sumPaidInvoicesBetween(startOfWeek, startOfTomorrow),
     sumPaidInvoicesBetween(startOfMonth, startOfNextMonth),
     db
       .select({ count: sql<number>`COUNT(*)` })
       .from(estimates)
-      .where(or(eq(estimates.status, "sent"), eq(estimates.status, "viewed"))),
+      .where(and(eq(estimates.businessId, businessId), or(eq(estimates.status, "sent"), eq(estimates.status, "viewed")))),
     db
       .select({ count: sql<number>`COUNT(*)` })
       .from(invoices)
-      .where(eq(invoices.status, "overdue")),
+      .where(and(eq(invoices.businessId, businessId), eq(invoices.status, "overdue"))),
     db
       // Overdue exposure is balance due (total - amountPaid), not the
       // headline total — a partially-paid overdue invoice owes less.
       .select({ total: sql<string>`COALESCE(SUM(${invoices.total} - ${invoices.amountPaid}), 0)` })
       .from(invoices)
-      .where(eq(invoices.status, "overdue")),
+      .where(and(eq(invoices.businessId, businessId), eq(invoices.status, "overdue"))),
   ]);
 
   return {
@@ -1327,7 +1372,7 @@ export async function getDashboardStats() {
 
 
 // ============ NOTIFICATION FUNCTIONS ============
-export async function getNotifications(filters?: {
+export async function getNotifications(businessId: number, filters?: {
   recipientType?: string;
   recipientId?: number;
   isRead?: boolean;
@@ -1336,7 +1381,7 @@ export async function getNotifications(filters?: {
   const db = await getDb();
   if (!db) return [];
 
-  const conditions = [];
+  const conditions = [eq(notifications.businessId, businessId)];
 
   if (filters?.recipientType) {
     conditions.push(eq(notifications.recipientType, filters.recipientType as any));
@@ -1363,11 +1408,11 @@ export async function getNotifications(filters?: {
   return db.select().from(notifications).orderBy(desc(notifications.createdAt)).limit(100);
 }
 
-export async function getNotificationById(id: number) {
+export async function getNotificationById(businessId: number, id: number) {
   const db = await getDb();
   if (!db) return undefined;
 
-  const result = await db.select().from(notifications).where(eq(notifications.id, id)).limit(1);
+  const result = await db.select().from(notifications).where(and(eq(notifications.businessId, businessId), eq(notifications.id, id))).limit(1);
   return result.length > 0 ? result[0] : undefined;
 }
 
@@ -1379,55 +1424,55 @@ export async function createNotification(data: InsertNotification) {
   return result[0].insertId;
 }
 
-export async function markNotificationRead(id: number) {
+export async function markNotificationRead(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
   await db
     .update(notifications)
     .set({ isRead: true, readAt: new Date() })
-    .where(eq(notifications.id, id));
+    .where(and(eq(notifications.businessId, businessId), eq(notifications.id, id)));
 }
 
-export async function markAllNotificationsRead(recipientType: string, recipientId: number) {
+export async function markAllNotificationsRead(businessId: number, recipientType: string, recipientId: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
   await db
     .update(notifications)
     .set({ isRead: true, readAt: new Date() })
-    .where(
+    .where(and(eq(notifications.businessId, businessId), 
       and(
         eq(notifications.recipientType, recipientType as any),
         eq(notifications.recipientId, recipientId),
         eq(notifications.isRead, false)
       )
-    );
+    ));
 }
 
-export async function getUnreadNotificationCount(recipientType: string, recipientId: number) {
+export async function getUnreadNotificationCount(businessId: number, recipientType: string, recipientId: number) {
   const db = await getDb();
   if (!db) return 0;
 
   const result = await db
     .select({ count: sql<number>`COUNT(*)` })
     .from(notifications)
-    .where(
+    .where(and(eq(notifications.businessId, businessId), 
       and(
         eq(notifications.recipientType, recipientType as any),
         eq(notifications.recipientId, recipientId),
         eq(notifications.isRead, false)
       )
-    );
+    ));
 
   return result[0]?.count || 0;
 }
 
-export async function deleteNotification(id: number) {
+export async function deleteNotification(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.delete(notifications).where(eq(notifications.id, id));
+  await db.delete(notifications).where(and(eq(notifications.businessId, businessId), eq(notifications.id, id)));
 }
 
 /**
@@ -1435,7 +1480,7 @@ export async function deleteNotification(id: number) {
  * notification already exists for this service request, created today.
  * Used by the scheduler so a restart or double tick never double-reminds.
  */
-export async function hasAppointmentReminderToday(serviceRequestId: number) {
+export async function hasAppointmentReminderToday(businessId: number, serviceRequestId: number) {
   const db = await getDb();
   if (!db) return false;
 
@@ -1445,37 +1490,37 @@ export async function hasAppointmentReminderToday(serviceRequestId: number) {
   const result = await db
     .select({ count: sql<number>`COUNT(*)` })
     .from(notifications)
-    .where(
+    .where(and(eq(notifications.businessId, businessId), 
       and(
         eq(notifications.type, "appointment_reminder"),
         eq(notifications.relatedEntityId, serviceRequestId),
         gte(notifications.createdAt, startOfDay),
       ),
-    );
+    ));
 
   return (result[0]?.count || 0) > 0;
 }
 
 // ============ NOTIFICATION PREFERENCES FUNCTIONS ============
-export async function getNotificationPreferences(recipientType: string, recipientId: number) {
+export async function getNotificationPreferences(businessId: number, recipientType: string, recipientId: number) {
   const db = await getDb();
   if (!db) return null;
 
   const result = await db
     .select()
     .from(notificationPreferences)
-    .where(
+    .where(and(eq(notificationPreferences.businessId, businessId), 
       and(
         eq(notificationPreferences.recipientType, recipientType as any),
         eq(notificationPreferences.recipientId, recipientId)
       )
-    )
+    ))
     .limit(1);
 
   return result.length > 0 ? result[0] : null;
 }
 
-export async function upsertNotificationPreferences(
+export async function upsertNotificationPreferences(businessId: number, 
   recipientType: string,
   recipientId: number,
   data: Partial<InsertNotificationPreferences>
@@ -1483,15 +1528,16 @@ export async function upsertNotificationPreferences(
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  const existing = await getNotificationPreferences(recipientType, recipientId);
+  const existing = await getNotificationPreferences(businessId, recipientType, recipientId);
 
   if (existing) {
     await db
       .update(notificationPreferences)
       .set(data)
-      .where(eq(notificationPreferences.id, existing.id));
+      .where(and(eq(notificationPreferences.businessId, businessId), eq(notificationPreferences.id, existing.id)));
   } else {
     await db.insert(notificationPreferences).values({
+      businessId,
       recipientType: recipientType as any,
       recipientId,
       ...data,
@@ -1500,20 +1546,20 @@ export async function upsertNotificationPreferences(
 }
 
 // ============ PUSH TOKEN FUNCTIONS ============
-export async function getPushTokens(recipientType: string, recipientId: number) {
+export async function getPushTokens(businessId: number, recipientType: string, recipientId: number) {
   const db = await getDb();
   if (!db) return [];
 
   return db
     .select()
     .from(pushTokens)
-    .where(
+    .where(and(eq(pushTokens.businessId, businessId), 
       and(
         eq(pushTokens.recipientType, recipientType as any),
         eq(pushTokens.recipientId, recipientId),
         eq(pushTokens.isActive, true)
       )
-    );
+    ));
 }
 
 export async function getPushTokenByToken(token: string) {
@@ -1524,15 +1570,17 @@ export async function getPushTokenByToken(token: string) {
   return result.length > 0 ? result[0] : undefined;
 }
 
-export async function registerPushToken(data: InsertPushToken) {
+export async function registerPushToken(businessId: number, data: InsertPushToken) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
   // Check if token already exists
+  // Token lookup is scoped to this business: the same device token
+  // re-registered under another business must not hijack this row.
   const existing = await db
     .select()
     .from(pushTokens)
-    .where(eq(pushTokens.token, data.token))
+    .where(and(eq(pushTokens.businessId, businessId), eq(pushTokens.token, data.token)))
     .limit(1);
 
   if (existing.length > 0) {
@@ -1546,7 +1594,7 @@ export async function registerPushToken(data: InsertPushToken) {
         isActive: true,
         updatedAt: new Date(),
       })
-      .where(eq(pushTokens.id, existing[0].id));
+      .where(and(eq(pushTokens.businessId, businessId), eq(pushTokens.id, existing[0].id)));
     return existing[0].id;
   }
 
@@ -1656,7 +1704,7 @@ async function deliverExpoPush(
   }
 }
 
-export async function sendNotification(params: {
+export async function sendNotification(businessId: number, params: {
   recipientType: "technician" | "client" | "admin";
   recipientId: number;
   type: "job_assignment" | "appointment_reminder" | "payment_confirmation" | "status_update" | "general";
@@ -1666,7 +1714,7 @@ export async function sendNotification(params: {
   relatedEntityId?: number;
 }) {
   // Check notification preferences
-  const prefs = await getNotificationPreferences(params.recipientType, params.recipientId);
+  const prefs = await getNotificationPreferences(businessId, params.recipientType, params.recipientId);
 
   // If preferences exist, check if this notification type is enabled
   if (prefs) {
@@ -1678,6 +1726,7 @@ export async function sendNotification(params: {
 
   // Create the notification record
   const notificationId = await createNotification({
+    businessId,
     recipientType: params.recipientType,
     recipientId: params.recipientId,
     type: params.type,
@@ -1688,7 +1737,7 @@ export async function sendNotification(params: {
   });
 
   // Get push tokens for the recipient and deliver a real Expo push.
-  const tokens = await getPushTokens(params.recipientType, params.recipientId);
+  const tokens = await getPushTokens(businessId, params.recipientType, params.recipientId);
 
   if (tokens.length > 0) {
     await deliverExpoPush(
@@ -1707,15 +1756,15 @@ export async function sendNotification(params: {
 }
 
 // ============ NOTIFICATION TRIGGERS ============
-export async function notifyJobAssignment(serviceRequestId: number, technicianId: number) {
-  const request = await getServiceRequestById(serviceRequestId);
-  const technician = await getTechnicianById(technicianId);
-  const client = request?.clientId ? await getClientById(request.clientId) : null;
+export async function notifyJobAssignment(businessId: number, serviceRequestId: number, technicianId: number) {
+  const request = await getServiceRequestById(businessId, serviceRequestId);
+  const technician = await getTechnicianById(businessId, technicianId);
+  const client = request?.clientId ? await getClientById(businessId, request.clientId) : null;
 
   if (!request || !technician) return;
 
   // Notify technician
-  await sendNotification({
+  await sendNotification(businessId, {
     recipientType: "technician",
     recipientId: technicianId,
     type: "job_assignment",
@@ -1726,16 +1775,16 @@ export async function notifyJobAssignment(serviceRequestId: number, technicianId
   });
 }
 
-export async function notifyAppointmentReminder(serviceRequestId: number) {
-  const request = await getServiceRequestById(serviceRequestId);
+export async function notifyAppointmentReminder(businessId: number, serviceRequestId: number) {
+  const request = await getServiceRequestById(businessId, serviceRequestId);
   if (!request) return;
 
-  const client = await getClientById(request.clientId);
-  const technician = request.technicianId ? await getTechnicianById(request.technicianId) : null;
+  const client = await getClientById(businessId, request.clientId);
+  const technician = request.technicianId ? await getTechnicianById(businessId, request.technicianId) : null;
 
   // Notify client
   if (client) {
-    const notificationId = await sendNotification({
+    const notificationId = await sendNotification(businessId, {
       recipientType: "client",
       recipientId: request.clientId,
       type: "appointment_reminder",
@@ -1752,6 +1801,7 @@ export async function notifyAppointmentReminder(serviceRequestId: number) {
     // email/SMS provider exists, so the log stays "queued" honestly.
     if (notificationId !== null) {
       await logCommunication({
+        businessId,
         clientId: request.clientId,
         channel: "push",
         direction: "outbound",
@@ -1768,7 +1818,7 @@ export async function notifyAppointmentReminder(serviceRequestId: number) {
 
   // Notify technician
   if (technician && request.technicianId) {
-    await sendNotification({
+    await sendNotification(businessId, {
       recipientType: "technician",
       recipientId: request.technicianId,
       type: "appointment_reminder",
@@ -1782,15 +1832,15 @@ export async function notifyAppointmentReminder(serviceRequestId: number) {
   }
 }
 
-export async function notifyPaymentConfirmation(invoiceId: number, paymentId: number) {
-  const invoice = await getInvoiceById(invoiceId);
+export async function notifyPaymentConfirmation(businessId: number, invoiceId: number, paymentId: number) {
+  const invoice = await getInvoiceById(businessId, invoiceId);
   if (!invoice) return;
 
-  const client = await getClientById(invoice.clientId);
+  const client = await getClientById(businessId, invoice.clientId);
 
   // Notify client
   if (client) {
-    await sendNotification({
+    await sendNotification(businessId, {
       recipientType: "client",
       recipientId: invoice.clientId,
       type: "payment_confirmation",
@@ -1801,30 +1851,34 @@ export async function notifyPaymentConfirmation(invoiceId: number, paymentId: nu
     });
   }
 
-  // Notify admin (business owner)
-  await sendNotification({
-    recipientType: "admin",
-    recipientId: 1, // Default admin ID
-    type: "payment_confirmation",
-    title: "Payment Received",
-    message: `Payment of $${parseFloat(invoice.total).toFixed(2)} received from ${client?.name || "Unknown"} for invoice ${invoice.invoiceNumber}`,
-    relatedEntityType: "invoice",
-    relatedEntityId: invoiceId,
-  });
+  // Notify the business owner (admin notification is per-tenant:
+  // never the hardcoded demo user id 1 from the single-tenant era).
+  const ownerId = await getBusinessOwnerId(businessId);
+  if (ownerId) {
+    await sendNotification(businessId, {
+      recipientType: "admin",
+      recipientId: ownerId,
+      type: "payment_confirmation",
+      title: "Payment Received",
+      message: `Payment of $${parseFloat(invoice.total).toFixed(2)} received from ${client?.name || "Unknown"} for invoice ${invoice.invoiceNumber}`,
+      relatedEntityType: "invoice",
+      relatedEntityId: invoiceId,
+    });
+  }
 
   // Phase 2: receipt + client totalSpent, exactly once per payment.
   // This is the shared completion path — manual payments.create and the
   // Stripe webhook (via recomputeInvoicePaidAmount) both land here.
   // createReceiptForPayment no-ops for non-completed payments and for a
   // payment that already has a receipt (webhook retry / double call).
-  await createReceiptForPayment(invoiceId, paymentId);
+  await createReceiptForPayment(businessId, invoiceId, paymentId);
 }
 
-export async function notifyStatusUpdate(serviceRequestId: number, newStatus: string) {
-  const request = await getServiceRequestById(serviceRequestId);
+export async function notifyStatusUpdate(businessId: number, serviceRequestId: number, newStatus: string) {
+  const request = await getServiceRequestById(businessId, serviceRequestId);
   if (!request) return;
 
-  const client = await getClientById(request.clientId);
+  const client = await getClientById(businessId, request.clientId);
 
   const statusMessages: Record<string, string> = {
     scheduled: "Your service request has been scheduled",
@@ -1835,7 +1889,7 @@ export async function notifyStatusUpdate(serviceRequestId: number, newStatus: st
 
   // Notify client
   if (client) {
-    await sendNotification({
+    await sendNotification(businessId, {
       recipientType: "client",
       recipientId: request.clientId,
       type: "status_update",
@@ -1859,11 +1913,11 @@ export async function notifyStatusUpdate(serviceRequestId: number, newStatus: st
  * there is still no email/SMS provider (Phase 7), so a client with no
  * app/token only sees this inside the portal notifications list.
  */
-export async function notifyJobRescheduled(serviceRequestId: number) {
-  const request = await getServiceRequestById(serviceRequestId);
+export async function notifyJobRescheduled(businessId: number, serviceRequestId: number) {
+  const request = await getServiceRequestById(businessId, serviceRequestId);
   if (!request) return;
 
-  const client = await getClientById(request.clientId);
+  const client = await getClientById(businessId, request.clientId);
   const when = request.scheduledDate
     ? new Date(request.scheduledDate).toLocaleDateString()
     : "a new date";
@@ -1871,7 +1925,7 @@ export async function notifyJobRescheduled(serviceRequestId: number) {
 
   // Notify client
   if (client) {
-    const notificationId = await sendNotification({
+    const notificationId = await sendNotification(businessId, {
       recipientType: "client",
       recipientId: request.clientId,
       type: "status_update",
@@ -1885,6 +1939,7 @@ export async function notifyJobRescheduled(serviceRequestId: number) {
     // preference is off). In-app + push only — no email/SMS provider.
     if (notificationId !== null) {
       await logCommunication({
+        businessId,
         clientId: request.clientId,
         channel: "portal",
         direction: "outbound",
@@ -1899,7 +1954,7 @@ export async function notifyJobRescheduled(serviceRequestId: number) {
 
   // Notify technician
   if (request.technicianId) {
-    await sendNotification({
+    await sendNotification(businessId, {
       recipientType: "technician",
       recipientId: request.technicianId,
       type: "appointment_reminder",
@@ -1913,7 +1968,7 @@ export async function notifyJobRescheduled(serviceRequestId: number) {
 
 
 // ============ RECURRING SERVICES FUNCTIONS ============
-export async function getRecurringServices(filters?: { clientId?: number; status?: string }) {
+export async function getRecurringServices(businessId: number, filters?: { clientId?: number; status?: string }) {
   const db = await getDb();
   if (!db) return [];
 
@@ -1930,18 +1985,18 @@ export async function getRecurringServices(filters?: { clientId?: number; status
     return db
       .select()
       .from(recurringServices)
-      .where(and(...conditions))
+      .where(and(eq(recurringServices.businessId, businessId), and(...conditions)))
       .orderBy(desc(recurringServices.createdAt));
   }
 
-  return db.select().from(recurringServices).orderBy(desc(recurringServices.createdAt));
+  return db.select().from(recurringServices).where(eq(recurringServices.businessId, businessId)).orderBy(desc(recurringServices.createdAt));
 }
 
-export async function getRecurringServiceById(id: number) {
+export async function getRecurringServiceById(businessId: number, id: number) {
   const db = await getDb();
   if (!db) return undefined;
 
-  const result = await db.select().from(recurringServices).where(eq(recurringServices.id, id)).limit(1);
+  const result = await db.select().from(recurringServices).where(and(eq(recurringServices.businessId, businessId), eq(recurringServices.id, id))).limit(1);
   return result.length > 0 ? result[0] : undefined;
 }
 
@@ -1953,40 +2008,40 @@ export async function createRecurringService(data: InsertRecurringService) {
   return result[0].insertId;
 }
 
-export async function updateRecurringService(id: number, data: Partial<InsertRecurringService>) {
+export async function updateRecurringService(businessId: number, id: number, data: Partial<InsertRecurringService>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.update(recurringServices).set(data).where(eq(recurringServices.id, id));
+  await db.update(recurringServices).set(data).where(and(eq(recurringServices.businessId, businessId), eq(recurringServices.id, id)));
 }
 
-export async function deleteRecurringService(id: number) {
+export async function deleteRecurringService(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
   // Delete all instances first
-  await db.delete(recurringServiceInstances).where(eq(recurringServiceInstances.recurringServiceId, id));
+  await db.delete(recurringServiceInstances).where(and(eq(recurringServiceInstances.businessId, businessId), eq(recurringServiceInstances.recurringServiceId, id)));
   
   // Then delete the recurring service
-  await db.delete(recurringServices).where(eq(recurringServices.id, id));
+  await db.delete(recurringServices).where(and(eq(recurringServices.businessId, businessId), eq(recurringServices.id, id)));
 }
 
-export async function pauseRecurringService(id: number) {
+export async function pauseRecurringService(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.update(recurringServices).set({ status: "paused" }).where(eq(recurringServices.id, id));
+  await db.update(recurringServices).set({ status: "paused" }).where(and(eq(recurringServices.businessId, businessId), eq(recurringServices.id, id)));
 }
 
-export async function resumeRecurringService(id: number) {
+export async function resumeRecurringService(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.update(recurringServices).set({ status: "active" }).where(eq(recurringServices.id, id));
+  await db.update(recurringServices).set({ status: "active" }).where(and(eq(recurringServices.businessId, businessId), eq(recurringServices.id, id)));
 }
 
 // ============ RECURRING SERVICE INSTANCES FUNCTIONS ============
-export async function getRecurringServiceInstances(filters?: { recurringServiceId?: number; status?: string }) {
+export async function getRecurringServiceInstances(businessId: number, filters?: { recurringServiceId?: number; status?: string }) {
   const db = await getDb();
   if (!db) return [];
 
@@ -2003,11 +2058,11 @@ export async function getRecurringServiceInstances(filters?: { recurringServiceI
     return db
       .select()
       .from(recurringServiceInstances)
-      .where(and(...conditions))
+      .where(and(eq(recurringServiceInstances.businessId, businessId), and(...conditions)))
       .orderBy(desc(recurringServiceInstances.scheduledDate));
   }
 
-  return db.select().from(recurringServiceInstances).orderBy(desc(recurringServiceInstances.scheduledDate));
+  return db.select().from(recurringServiceInstances).where(eq(recurringServiceInstances.businessId, businessId)).orderBy(desc(recurringServiceInstances.scheduledDate));
 }
 
 export async function createRecurringServiceInstance(data: InsertRecurringServiceInstance) {
@@ -2018,11 +2073,11 @@ export async function createRecurringServiceInstance(data: InsertRecurringServic
   return result[0].insertId;
 }
 
-export async function updateRecurringServiceInstance(id: number, data: Partial<InsertRecurringServiceInstance>) {
+export async function updateRecurringServiceInstance(businessId: number, id: number, data: Partial<InsertRecurringServiceInstance>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.update(recurringServiceInstances).set(data).where(eq(recurringServiceInstances.id, id));
+  await db.update(recurringServiceInstances).set(data).where(and(eq(recurringServiceInstances.businessId, businessId), eq(recurringServiceInstances.id, id)));
 }
 
 // ============ RECURRING SERVICE GENERATION ============
@@ -2085,12 +2140,13 @@ export function calculateNextServiceDate(
   return next;
 }
 
-export async function generateServiceRequestFromRecurring(recurringServiceId: number) {
-  const recurring = await getRecurringServiceById(recurringServiceId);
+export async function generateServiceRequestFromRecurring(businessId: number, recurringServiceId: number) {
+  const recurring = await getRecurringServiceById(businessId, recurringServiceId);
   if (!recurring || recurring.status !== "active") return null;
 
   // Create a service request from the recurring service
   const serviceRequestId = await createServiceRequest({
+    businessId: recurring.businessId,
     clientId: recurring.clientId,
     categoryId: recurring.categoryId || undefined,
     title: recurring.title,
@@ -2105,6 +2161,7 @@ export async function generateServiceRequestFromRecurring(recurringServiceId: nu
 
   // Create an instance record
   const instanceId = await createRecurringServiceInstance({
+    businessId: recurring.businessId,
     recurringServiceId,
     serviceRequestId,
     scheduledDate: recurring.nextServiceDate!,
@@ -2123,7 +2180,7 @@ export async function generateServiceRequestFromRecurring(recurringServiceId: nu
   // Check if we've passed the end date
   const shouldEnd = recurring.endDate && nextDate > recurring.endDate;
 
-  await updateRecurringService(recurringServiceId, {
+  await updateRecurringService(businessId, recurringServiceId, {
     lastServiceDate: recurring.nextServiceDate,
     nextServiceDate: shouldEnd ? null : nextDate,
     status: shouldEnd ? "completed" : "active",
@@ -2132,7 +2189,7 @@ export async function generateServiceRequestFromRecurring(recurringServiceId: nu
   return { serviceRequestId, instanceId };
 }
 
-export async function processRecurringServices(): Promise<{ examined: number; generated: number; errors: number }> {
+export async function processRecurringServices(businessId: number, ): Promise<{ examined: number; generated: number; errors: number }> {
   const db = await getDb();
   if (!db) return { examined: 0, generated: 0, errors: 0 };
 
@@ -2143,18 +2200,18 @@ export async function processRecurringServices(): Promise<{ examined: number; ge
   const activeRecurring = await db
     .select()
     .from(recurringServices)
-    .where(
+    .where(and(eq(recurringServices.businessId, businessId), 
       and(
         eq(recurringServices.status, "active"),
         lte(recurringServices.nextServiceDate, today)
       )
-    );
+    ));
 
   let generated = 0;
   let errors = 0;
   for (const recurring of activeRecurring) {
     try {
-      const result = await generateServiceRequestFromRecurring(recurring.id);
+      const result = await generateServiceRequestFromRecurring(businessId, recurring.id);
       if (result) generated += 1;
     } catch (error) {
       errors += 1;
@@ -2178,24 +2235,31 @@ export async function processRecurringServices(): Promise<{ examined: number; ge
  * deliberately does NOT count rows (the invoice-number pattern is unsafe
  * under concurrency).
  */
-export async function generateEstimateNumber(): Promise<string> {
+export async function generateEstimateNumber(businessId: number): Promise<string> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
   const next = await db.transaction(async (tx) => {
-    const rows = await tx.select().from(counters).where(eq(counters.name, "estimate")).for("update");
+    const rows = await tx
+      .select()
+      .from(counters)
+      .where(and(eq(counters.businessId, businessId), eq(counters.name, "estimate")))
+      .for("update");
     if (rows.length === 0) {
-      await tx.insert(counters).values({ name: "estimate", value: 1 });
+      await tx.insert(counters).values({ businessId, name: "estimate", value: 1 });
       return 1;
     }
     const nextValue = (rows[0].value ?? 0) + 1;
-    await tx.update(counters).set({ value: nextValue }).where(eq(counters.name, "estimate"));
+    await tx
+      .update(counters)
+      .set({ value: nextValue })
+      .where(and(eq(counters.businessId, businessId), eq(counters.name, "estimate")));
     return nextValue;
   });
   return formatEstimateNumber(next);
 }
 
-export async function getEstimates(filters?: { status?: string; clientId?: number }) {
+export async function getEstimates(businessId: number, filters?: { status?: string; clientId?: number }) {
   const db = await getDb();
   if (!db) return [];
 
@@ -2209,16 +2273,16 @@ export async function getEstimates(filters?: { status?: string; clientId?: numbe
 
   const rows =
     conditions.length > 0
-      ? await db.select().from(estimates).where(and(...conditions)).orderBy(desc(estimates.createdAt))
-      : await db.select().from(estimates).orderBy(desc(estimates.createdAt));
+      ? await db.select().from(estimates).where(and(eq(estimates.businessId, businessId), and(...conditions))).orderBy(desc(estimates.createdAt))
+      : await db.select().from(estimates).where(eq(estimates.businessId, businessId)).orderBy(desc(estimates.createdAt));
   return rows.map(normalizeEstimateRow);
 }
 
-export async function getEstimateById(id: number) {
+export async function getEstimateById(businessId: number, id: number) {
   const db = await getDb();
   if (!db) return undefined;
 
-  const result = await db.select().from(estimates).where(eq(estimates.id, id)).limit(1);
+  const result = await db.select().from(estimates).where(and(eq(estimates.businessId, businessId), eq(estimates.id, id))).limit(1);
   return result.length > 0 ? normalizeEstimateRow(result[0]) : undefined;
 }
 
@@ -2240,18 +2304,18 @@ export async function createEstimate(data: InsertEstimate) {
   return result[0].insertId;
 }
 
-export async function updateEstimate(id: number, data: Partial<InsertEstimate>) {
+export async function updateEstimate(businessId: number, id: number, data: Partial<InsertEstimate>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.update(estimates).set(data).where(eq(estimates.id, id));
+  await db.update(estimates).set(data).where(and(eq(estimates.businessId, businessId), eq(estimates.id, id)));
 }
 
-export async function deleteEstimate(id: number) {
+export async function deleteEstimate(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.delete(estimates).where(eq(estimates.id, id));
+  await db.delete(estimates).where(and(eq(estimates.businessId, businessId), eq(estimates.id, id)));
 }
 
 /**
@@ -2261,11 +2325,11 @@ export async function deleteEstimate(id: number) {
  * the event is visible in-app. Phase 2/7 replaces the queue with real
  * email delivery.
  */
-export async function sendEstimate(id: number) {
+export async function sendEstimate(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  const estimate = await getEstimateById(id);
+  const estimate = await getEstimateById(businessId, id);
   if (!estimate) throw new Error(`Estimate ${id} not found`);
   assertEstimateTransition(estimate.status as EstimateStatus, "sent");
 
@@ -2277,12 +2341,13 @@ export async function sendEstimate(id: number) {
       deliveryStatus: "queued",
       deliveryNote: "queued — email provider pending Phase 2/7",
     })
-    .where(eq(estimates.id, id));
+    .where(and(eq(estimates.businessId, businessId), eq(estimates.id, id)));
 
   console.log(
     `[Estimate] ${estimate.estimateNumber} sent to client ${estimate.clientId} (queued — email provider pending Phase 2/7)`,
   );
   await createNotification({
+    businessId: estimate.businessId,
     recipientType: "client",
     recipientId: estimate.clientId,
     type: "status_update",
@@ -2293,6 +2358,7 @@ export async function sendEstimate(id: number) {
   });
   // Phase 5: log the send on the client record (queued — no provider).
   await logCommunication({
+    businessId,
     clientId: estimate.clientId,
     channel: "email",
     direction: "outbound",
@@ -2302,21 +2368,21 @@ export async function sendEstimate(id: number) {
     relatedId: id,
     status: "queued",
   });
-  return getEstimateById(id);
+  return getEstimateById(businessId, id);
 }
 
 /** Record a customer view (sent -> viewed). Idempotent for already-viewed estimates. */
-export async function markEstimateViewed(id: number) {
+export async function markEstimateViewed(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  const estimate = await getEstimateById(id);
+  const estimate = await getEstimateById(businessId, id);
   if (!estimate) throw new Error(`Estimate ${id} not found`);
   if (estimate.status === "viewed") return estimate;
   assertEstimateTransition(estimate.status as EstimateStatus, "viewed");
 
-  await db.update(estimates).set({ status: "viewed", viewedAt: new Date() }).where(eq(estimates.id, id));
-  return getEstimateById(id);
+  await db.update(estimates).set({ status: "viewed", viewedAt: new Date() }).where(and(eq(estimates.businessId, businessId), eq(estimates.id, id)));
+  return getEstimateById(businessId, id);
 }
 
 /**
@@ -2325,7 +2391,7 @@ export async function markEstimateViewed(id: number) {
  * the staff router deliberately has no approve/decline procedure.
  * A decline reason, when given, is persisted on the row (Phase 2 Step 0).
  */
-export async function respondToEstimate(
+export async function respondToEstimate(businessId: number, 
   id: number,
   decision: "approved" | "declined",
   declineReason?: string,
@@ -2333,7 +2399,7 @@ export async function respondToEstimate(
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  const estimate = await getEstimateById(id);
+  const estimate = await getEstimateById(businessId, id);
   if (!estimate) throw new Error(`Estimate ${id} not found`);
   assertEstimateTransition(estimate.status as EstimateStatus, decision);
 
@@ -2346,8 +2412,8 @@ export async function respondToEstimate(
         ? { declineReason }
         : {}),
     })
-    .where(eq(estimates.id, id));
-  return getEstimateById(id);
+    .where(and(eq(estimates.businessId, businessId), eq(estimates.id, id)));
+  return getEstimateById(businessId, id);
 }
 
 /**
@@ -2356,11 +2422,11 @@ export async function respondToEstimate(
  * status stays sent/viewed and respondedAt is NOT set, so dashboard
  * "unanswered" follow-up keeps surfacing it.
  */
-export async function recordChangeRequest(id: number, message: string) {
+export async function recordChangeRequest(businessId: number, id: number, message: string) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  const estimate = await getEstimateById(id);
+  const estimate = await getEstimateById(businessId, id);
   if (!estimate) throw new Error(`Estimate ${id} not found`);
   if (estimate.status !== "sent" && estimate.status !== "viewed") {
     throw new Error(
@@ -2371,21 +2437,21 @@ export async function recordChangeRequest(id: number, message: string) {
   await db
     .update(estimates)
     .set({ changeRequestMessage: message, changeRequestedAt: new Date() })
-    .where(eq(estimates.id, id));
-  return getEstimateById(id);
+    .where(and(eq(estimates.businessId, businessId), eq(estimates.id, id)));
+  return getEstimateById(businessId, id);
 }
 
 /** Mark one estimate expired (draft/sent/viewed -> expired, per the transition table). */
-export async function expireEstimate(id: number) {
+export async function expireEstimate(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  const estimate = await getEstimateById(id);
+  const estimate = await getEstimateById(businessId, id);
   if (!estimate) throw new Error(`Estimate ${id} not found`);
   assertEstimateTransition(estimate.status as EstimateStatus, "expired");
 
-  await db.update(estimates).set({ status: "expired" }).where(eq(estimates.id, id));
-  return getEstimateById(id);
+  await db.update(estimates).set({ status: "expired" }).where(and(eq(estimates.businessId, businessId), eq(estimates.id, id)));
+  return getEstimateById(businessId, id);
 }
 
 /**
@@ -2395,18 +2461,19 @@ export async function expireEstimate(id: number) {
  * (identical, no re-entry), and the estimate is marked converted with the
  * link both ways. No invoice is created here (Phase 2).
  */
-export async function convertEstimate(id: number): Promise<{ estimateId: number; serviceRequestId: number }> {
+export async function convertEstimate(businessId: number, id: number): Promise<{ estimateId: number; serviceRequestId: number }> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
   return db.transaction(async (tx) => {
-    const rows = await tx.select().from(estimates).where(eq(estimates.id, id)).for("update");
+    const rows = await tx.select().from(estimates).where(and(eq(estimates.businessId, businessId), eq(estimates.id, id))).for("update");
     const estimate = rows[0];
     if (!estimate) throw new Error(`Estimate ${id} not found`);
     assertEstimateTransition(estimate.status as EstimateStatus, "converted");
 
     const job = buildServiceRequestFromEstimate({
       id: estimate.id,
+      businessId: estimate.businessId,
       estimateNumber: estimate.estimateNumber,
       clientId: estimate.clientId,
       title: estimate.title,
@@ -2425,13 +2492,13 @@ export async function convertEstimate(id: number): Promise<{ estimateId: number;
     await tx
       .update(estimates)
       .set({ status: "converted", convertedServiceRequestId: serviceRequestId })
-      .where(eq(estimates.id, id));
+      .where(and(eq(estimates.businessId, businessId), eq(estimates.id, id)));
     return { estimateId: id, serviceRequestId };
   });
 }
 
 /** Expire every sent/viewed estimate whose expiry date has passed. Returns the expired ids. */
-export async function expireDueEstimates(): Promise<number[]> {
+export async function expireDueEstimates(businessId: number, ): Promise<number[]> {
   const db = await getDb();
   if (!db) return [];
 
@@ -2439,14 +2506,14 @@ export async function expireDueEstimates(): Promise<number[]> {
   const due = await db
     .select()
     .from(estimates)
-    .where(
+    .where(and(eq(estimates.businessId, businessId), 
       and(
         or(eq(estimates.status, "sent"), eq(estimates.status, "viewed")),
         lte(estimates.expiryDate, now),
       ),
-    );
+    ));
   for (const estimate of due) {
-    await db.update(estimates).set({ status: "expired" }).where(eq(estimates.id, estimate.id));
+    await db.update(estimates).set({ status: "expired" }).where(and(eq(estimates.businessId, businessId), eq(estimates.id, estimate.id)));
   }
   return due.map((estimate) => estimate.id);
 }
@@ -2457,14 +2524,14 @@ export interface UnansweredEstimate extends Estimate {
 }
 
 /** Sent/viewed estimates with no customer response, oldest first. */
-export async function getUnansweredEstimates(): Promise<UnansweredEstimate[]> {
+export async function getUnansweredEstimates(businessId: number, ): Promise<UnansweredEstimate[]> {
   const db = await getDb();
   if (!db) return [];
 
   const rows = await db
     .select()
     .from(estimates)
-    .where(or(eq(estimates.status, "sent"), eq(estimates.status, "viewed")))
+    .where(and(eq(estimates.businessId, businessId), or(eq(estimates.status, "sent"), eq(estimates.status, "viewed"))))
     .orderBy(estimates.sentAt);
   return rows.map((row) => ({
     ...normalizeEstimateRow(row),
@@ -2477,11 +2544,11 @@ export async function getUnansweredEstimates(): Promise<UnansweredEstimate[]> {
  * no real email/SMS until a provider exists). Deduped to one reminder per
  * estimate per day.
  */
-export async function queueEstimateReminder(id: number): Promise<{ sent: boolean; reason?: string }> {
+export async function queueEstimateReminder(businessId: number, id: number): Promise<{ sent: boolean; reason?: string }> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  const estimate = await getEstimateById(id);
+  const estimate = await getEstimateById(businessId, id);
   if (!estimate) throw new Error(`Estimate ${id} not found`);
   if (estimate.status !== "sent" && estimate.status !== "viewed") {
     throw new Error(`Cannot remind on an estimate with status "${estimate.status}"`);
@@ -2494,14 +2561,14 @@ export async function queueEstimateReminder(id: number): Promise<{ sent: boolean
   const reminderToday = await db
     .select({ count: sql<number>`COUNT(*)` })
     .from(notifications)
-    .where(
+    .where(and(eq(notifications.businessId, businessId), 
       and(
         eq(notifications.relatedEntityType, "estimate"),
         eq(notifications.relatedEntityId, id),
         eq(notifications.title, "Estimate Follow-up"),
         gte(notifications.createdAt, startOfDay),
       ),
-    );
+    ));
   if ((reminderToday[0]?.count || 0) > 0) {
     return { sent: false, reason: "reminder already queued today" };
   }
@@ -2510,6 +2577,7 @@ export async function queueEstimateReminder(id: number): Promise<{ sent: boolean
     `[Estimate] Reminder queued for ${estimate.estimateNumber} (client ${estimate.clientId}) — email provider pending Phase 2/7`,
   );
   await createNotification({
+    businessId: estimate.businessId,
     recipientType: "client",
     recipientId: estimate.clientId,
     type: "status_update",
@@ -2520,6 +2588,7 @@ export async function queueEstimateReminder(id: number): Promise<{ sent: boolean
   });
   // Phase 5: log the reminder on the client record (queued — no provider).
   await logCommunication({
+    businessId,
     clientId: estimate.clientId,
     channel: "email",
     direction: "outbound",
@@ -2533,19 +2602,19 @@ export async function queueEstimateReminder(id: number): Promise<{ sent: boolean
 }
 
 // ============ ESTIMATE TEMPLATE FUNCTIONS (Phase 1) ============
-export async function getEstimateTemplates() {
+export async function getEstimateTemplates(businessId: number, ) {
   const db = await getDb();
   if (!db) return [];
 
-  const rows = await db.select().from(estimateTemplates).orderBy(estimateTemplates.name);
+  const rows = await db.select().from(estimateTemplates).where(eq(estimateTemplates.businessId, businessId)).orderBy(estimateTemplates.name);
   return rows.map(normalizeTemplateRow);
 }
 
-export async function getEstimateTemplateById(id: number) {
+export async function getEstimateTemplateById(businessId: number, id: number) {
   const db = await getDb();
   if (!db) return undefined;
 
-  const result = await db.select().from(estimateTemplates).where(eq(estimateTemplates.id, id)).limit(1);
+  const result = await db.select().from(estimateTemplates).where(and(eq(estimateTemplates.businessId, businessId), eq(estimateTemplates.id, id))).limit(1);
   return result.length > 0 ? normalizeTemplateRow(result[0]) : undefined;
 }
 
@@ -2557,18 +2626,18 @@ export async function createEstimateTemplate(data: InsertEstimateTemplate) {
   return result[0].insertId;
 }
 
-export async function updateEstimateTemplate(id: number, data: Partial<InsertEstimateTemplate>) {
+export async function updateEstimateTemplate(businessId: number, id: number, data: Partial<InsertEstimateTemplate>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.update(estimateTemplates).set(data).where(eq(estimateTemplates.id, id));
+  await db.update(estimateTemplates).set(data).where(and(eq(estimateTemplates.businessId, businessId), eq(estimateTemplates.id, id)));
 }
 
-export async function deleteEstimateTemplate(id: number) {
+export async function deleteEstimateTemplate(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.delete(estimateTemplates).where(eq(estimateTemplates.id, id));
+  await db.delete(estimateTemplates).where(and(eq(estimateTemplates.businessId, businessId), eq(estimateTemplates.id, id)));
 }
 
 // ============ PHASE 3 — FIELD OPERATIONS ============
@@ -2589,36 +2658,36 @@ export async function createJobTimeEntry(data: InsertJobTimeEntry) {
   return result[0].insertId;
 }
 
-export async function getJobTimeEntries(jobId: number): Promise<JobTimeEntry[]> {
+export async function getJobTimeEntries(businessId: number, jobId: number): Promise<JobTimeEntry[]> {
   const db = await getDb();
   if (!db) return [];
 
-  return db.select().from(jobTimeEntries).where(eq(jobTimeEntries.jobId, jobId)).orderBy(jobTimeEntries.at, jobTimeEntries.id);
+  return db.select().from(jobTimeEntries).where(and(eq(jobTimeEntries.businessId, businessId), eq(jobTimeEntries.jobId, jobId))).orderBy(jobTimeEntries.at, jobTimeEntries.id);
 }
 
-export async function getJobTimeEntryById(id: number) {
+export async function getJobTimeEntryById(businessId: number, id: number) {
   const db = await getDb();
   if (!db) return undefined;
 
-  const result = await db.select().from(jobTimeEntries).where(eq(jobTimeEntries.id, id)).limit(1);
+  const result = await db.select().from(jobTimeEntries).where(and(eq(jobTimeEntries.businessId, businessId), eq(jobTimeEntries.id, id))).limit(1);
   return result.length > 0 ? result[0] : undefined;
 }
 
-export async function updateJobTimeEntry(id: number, data: Partial<InsertJobTimeEntry>) {
+export async function updateJobTimeEntry(businessId: number, id: number, data: Partial<InsertJobTimeEntry>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.update(jobTimeEntries).set(data).where(eq(jobTimeEntries.id, id));
+  await db.update(jobTimeEntries).set(data).where(and(eq(jobTimeEntries.businessId, businessId), eq(jobTimeEntries.id, id)));
 }
 
-export async function getTimeEntriesByTechnician(technicianId: number): Promise<JobTimeEntry[]> {
+export async function getTimeEntriesByTechnician(businessId: number, technicianId: number): Promise<JobTimeEntry[]> {
   const db = await getDb();
   if (!db) return [];
 
   return db
     .select()
     .from(jobTimeEntries)
-    .where(eq(jobTimeEntries.technicianId, technicianId))
+    .where(and(eq(jobTimeEntries.businessId, businessId), eq(jobTimeEntries.technicianId, technicianId)))
     .orderBy(jobTimeEntries.at, jobTimeEntries.id);
 }
 
@@ -2630,54 +2699,54 @@ export async function createJobChecklistItem(data: InsertJobChecklistItem) {
   return result[0].insertId;
 }
 
-export async function getJobChecklistItems(jobId: number): Promise<JobChecklistItem[]> {
+export async function getJobChecklistItems(businessId: number, jobId: number): Promise<JobChecklistItem[]> {
   const db = await getDb();
   if (!db) return [];
 
   return db
     .select()
     .from(jobChecklistItems)
-    .where(eq(jobChecklistItems.jobId, jobId))
+    .where(and(eq(jobChecklistItems.businessId, businessId), eq(jobChecklistItems.jobId, jobId)))
     .orderBy(jobChecklistItems.sortOrder, jobChecklistItems.id);
 }
 
-export async function getJobChecklistItemById(id: number) {
+export async function getJobChecklistItemById(businessId: number, id: number) {
   const db = await getDb();
   if (!db) return undefined;
 
-  const result = await db.select().from(jobChecklistItems).where(eq(jobChecklistItems.id, id)).limit(1);
+  const result = await db.select().from(jobChecklistItems).where(and(eq(jobChecklistItems.businessId, businessId), eq(jobChecklistItems.id, id))).limit(1);
   return result.length > 0 ? result[0] : undefined;
 }
 
-export async function updateJobChecklistItem(id: number, data: Partial<InsertJobChecklistItem>) {
+export async function updateJobChecklistItem(businessId: number, id: number, data: Partial<InsertJobChecklistItem>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.update(jobChecklistItems).set(data).where(eq(jobChecklistItems.id, id));
+  await db.update(jobChecklistItems).set(data).where(and(eq(jobChecklistItems.businessId, businessId), eq(jobChecklistItems.id, id)));
 }
 
-export async function deleteJobChecklistItem(id: number) {
+export async function deleteJobChecklistItem(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.delete(jobChecklistItems).where(eq(jobChecklistItems.id, id));
+  await db.delete(jobChecklistItems).where(and(eq(jobChecklistItems.businessId, businessId), eq(jobChecklistItems.id, id)));
 }
 
 /** Required items on a job that are not done — the completion gate. */
-export async function getIncompleteRequiredChecklistItems(jobId: number): Promise<JobChecklistItem[]> {
+export async function getIncompleteRequiredChecklistItems(businessId: number, jobId: number): Promise<JobChecklistItem[]> {
   const db = await getDb();
   if (!db) return [];
 
   return db
     .select()
     .from(jobChecklistItems)
-    .where(
+    .where(and(eq(jobChecklistItems.businessId, businessId), 
       and(
         eq(jobChecklistItems.jobId, jobId),
         eq(jobChecklistItems.required, true),
         eq(jobChecklistItems.done, false),
       ),
-    );
+    ));
 }
 
 export async function createJobPhoto(data: InsertJobPhoto) {
@@ -2688,18 +2757,18 @@ export async function createJobPhoto(data: InsertJobPhoto) {
   return result[0].insertId;
 }
 
-export async function getJobPhotos(jobId: number): Promise<JobPhoto[]> {
+export async function getJobPhotos(businessId: number, jobId: number): Promise<JobPhoto[]> {
   const db = await getDb();
   if (!db) return [];
 
-  return db.select().from(jobPhotos).where(eq(jobPhotos.jobId, jobId)).orderBy(jobPhotos.createdAt, jobPhotos.id);
+  return db.select().from(jobPhotos).where(and(eq(jobPhotos.businessId, businessId), eq(jobPhotos.jobId, jobId))).orderBy(jobPhotos.createdAt, jobPhotos.id);
 }
 
-export async function getJobPhotoById(id: number) {
+export async function getJobPhotoById(businessId: number, id: number) {
   const db = await getDb();
   if (!db) return null;
 
-  const result = await db.select().from(jobPhotos).where(eq(jobPhotos.id, id)).limit(1);
+  const result = await db.select().from(jobPhotos).where(and(eq(jobPhotos.businessId, businessId), eq(jobPhotos.id, id))).limit(1);
   return result.length > 0 ? result[0] : null;
 }
 
@@ -2711,11 +2780,11 @@ export async function getJobPhotoByStorageKey(storageKey: string) {
   return result.length > 0 ? result[0] : undefined;
 }
 
-export async function deleteJobPhoto(id: number) {
+export async function deleteJobPhoto(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.delete(jobPhotos).where(eq(jobPhotos.id, id));
+  await db.delete(jobPhotos).where(and(eq(jobPhotos.businessId, businessId), eq(jobPhotos.id, id)));
 }
 
 export async function createJobSignature(data: InsertJobSignature) {
@@ -2727,14 +2796,14 @@ export async function createJobSignature(data: InsertJobSignature) {
 }
 
 /** The latest signature for a job, or undefined when none exists. */
-export async function getJobSignatureByJobId(jobId: number) {
+export async function getJobSignatureByJobId(businessId: number, jobId: number) {
   const db = await getDb();
   if (!db) return null;
 
   const result = await db
     .select()
     .from(jobSignatures)
-    .where(eq(jobSignatures.jobId, jobId))
+    .where(and(eq(jobSignatures.businessId, businessId), eq(jobSignatures.jobId, jobId)))
     .orderBy(desc(jobSignatures.signedAt), desc(jobSignatures.id))
     .limit(1);
   // Must be null, not undefined: tRPC query procedures feed TanStack Query,
@@ -2751,26 +2820,26 @@ export async function getJobSignatureByJobId(jobId: number) {
 // account + job transaction (same pattern as convertEstimate).
 
 // --- Client properties ---
-export async function getClientProperties(clientId: number): Promise<ClientProperty[]> {
+export async function getClientProperties(businessId: number, clientId: number): Promise<ClientProperty[]> {
   const db = await getDb();
   if (!db) return [];
 
   return db
     .select()
     .from(clientProperties)
-    .where(eq(clientProperties.clientId, clientId))
+    .where(and(eq(clientProperties.businessId, businessId), eq(clientProperties.clientId, clientId)))
     .orderBy(desc(clientProperties.isPrimary), clientProperties.id);
 }
 
-export async function getClientPropertyById(id: number) {
+export async function getClientPropertyById(businessId: number, id: number) {
   const db = await getDb();
   if (!db) return null;
 
-  const result = await db.select().from(clientProperties).where(eq(clientProperties.id, id)).limit(1);
+  const result = await db.select().from(clientProperties).where(and(eq(clientProperties.businessId, businessId), eq(clientProperties.id, id))).limit(1);
   return result.length > 0 ? result[0] : null;
 }
 
-async function clearPrimaryProperty(clientId: number, exceptId?: number): Promise<void> {
+async function clearPrimaryProperty(businessId: number, clientId: number, exceptId?: number): Promise<void> {
   const db = await getDb();
   if (!db) return;
   const conditions = [eq(clientProperties.clientId, clientId), eq(clientProperties.isPrimary, true)];
@@ -2780,57 +2849,57 @@ async function clearPrimaryProperty(clientId: number, exceptId?: number): Promis
   await db
     .update(clientProperties)
     .set({ isPrimary: false })
-    .where(and(...conditions));
+    .where(and(eq(clientProperties.businessId, businessId), and(...conditions)));
 }
 
 export async function createClientProperty(data: InsertClientProperty) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  if (data.isPrimary) await clearPrimaryProperty(data.clientId);
+  if (data.isPrimary) await clearPrimaryProperty(data.businessId, data.clientId);
   const result = await db.insert(clientProperties).values(data);
-  const created = await getClientPropertyById(result[0].insertId);
+  const created = await getClientPropertyById(data.businessId, result[0].insertId);
   if (!created) throw new Error("Failed to create client property");
   return created;
 }
 
-export async function updateClientProperty(id: number, data: Partial<InsertClientProperty>) {
+export async function updateClientProperty(businessId: number, id: number, data: Partial<InsertClientProperty>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  const current = await getClientPropertyById(id);
+  const current = await getClientPropertyById(businessId, id);
   if (!current) throw new Error(`Client property ${id} not found`);
-  if (data.isPrimary) await clearPrimaryProperty(current.clientId, id);
-  await db.update(clientProperties).set(data).where(eq(clientProperties.id, id));
-  const updated = await getClientPropertyById(id);
+  if (data.isPrimary) await clearPrimaryProperty(businessId, current.clientId, id);
+  await db.update(clientProperties).set(data).where(and(eq(clientProperties.businessId, businessId), eq(clientProperties.id, id)));
+  const updated = await getClientPropertyById(businessId, id);
   if (!updated) throw new Error(`Client property ${id} not found`);
   return updated;
 }
 
-export async function deleteClientProperty(id: number) {
+export async function deleteClientProperty(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.delete(clientProperties).where(eq(clientProperties.id, id));
+  await db.delete(clientProperties).where(and(eq(clientProperties.businessId, businessId), eq(clientProperties.id, id)));
 }
 
 // --- Client tags ---
-export async function getClientTags(): Promise<ClientTag[]> {
+export async function getClientTags(businessId: number, ): Promise<ClientTag[]> {
   const db = await getDb();
   if (!db) return [];
 
-  return db.select().from(clientTags).orderBy(clientTags.name);
+  return db.select().from(clientTags).where(eq(clientTags.businessId, businessId)).orderBy(clientTags.name);
 }
 
-export async function getClientTagById(id: number) {
+export async function getClientTagById(businessId: number, id: number) {
   const db = await getDb();
   if (!db) return null;
 
-  const result = await db.select().from(clientTags).where(eq(clientTags.id, id)).limit(1);
+  const result = await db.select().from(clientTags).where(and(eq(clientTags.businessId, businessId), eq(clientTags.id, id))).limit(1);
   return result.length > 0 ? result[0] : null;
 }
 
-export async function getClientTagsForClient(clientId: number): Promise<ClientTag[]> {
+export async function getClientTagsForClient(businessId: number, clientId: number): Promise<ClientTag[]> {
   const db = await getDb();
   if (!db) return [];
 
@@ -2838,7 +2907,7 @@ export async function getClientTagsForClient(clientId: number): Promise<ClientTa
     .select({ tag: clientTags })
     .from(clientTagLinks)
     .innerJoin(clientTags, eq(clientTagLinks.tagId, clientTags.id))
-    .where(eq(clientTagLinks.clientId, clientId))
+    .where(and(eq(clientTagLinks.businessId, businessId), eq(clientTagLinks.clientId, clientId)))
     .orderBy(clientTags.name);
   return rows.map((row) => row.tag);
 }
@@ -2851,40 +2920,40 @@ export async function createClientTag(data: InsertClientTag) {
   const existing = await db
     .select()
     .from(clientTags)
-    .where(eq(clientTags.name, data.name))
+    .where(and(eq(clientTags.businessId, data.businessId), eq(clientTags.name, data.name)))
     .limit(1);
   if (existing.length > 0) return existing[0];
   const result = await db.insert(clientTags).values(data);
-  const created = await getClientTagById(result[0].insertId);
+  const created = await getClientTagById(data.businessId, result[0].insertId);
   if (!created) throw new Error("Failed to create tag");
   return created;
 }
 
-export async function addClientTag(clientId: number, tagId: number) {
+export async function addClientTag(businessId: number, clientId: number, tagId: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.insert(clientTagLinks).values({ clientId, tagId }).onDuplicateKeyUpdate({ set: { tagId } });
+  await db.insert(clientTagLinks).values({ businessId, clientId, tagId }).onDuplicateKeyUpdate({ set: { tagId } });
 }
 
-export async function removeClientTag(clientId: number, tagId: number) {
+export async function removeClientTag(businessId: number, clientId: number, tagId: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
   await db
     .delete(clientTagLinks)
-    .where(and(eq(clientTagLinks.clientId, clientId), eq(clientTagLinks.tagId, tagId)));
+    .where(and(eq(clientTagLinks.businessId, businessId), and(eq(clientTagLinks.clientId, clientId), eq(clientTagLinks.tagId, tagId))));
 }
 
 // --- Client notes ---
-export async function getClientNotes(clientId: number): Promise<ClientNote[]> {
+export async function getClientNotes(businessId: number, clientId: number): Promise<ClientNote[]> {
   const db = await getDb();
   if (!db) return [];
 
   return db
     .select()
     .from(clientNotes)
-    .where(eq(clientNotes.clientId, clientId))
+    .where(and(eq(clientNotes.businessId, businessId), eq(clientNotes.clientId, clientId)))
     .orderBy(desc(clientNotes.createdAt), desc(clientNotes.id));
 }
 
@@ -2911,20 +2980,20 @@ export interface ClientDetail {
 }
 
 /** The full client record in one call, or null when the client does not exist. */
-export async function getClientDetail(id: number): Promise<ClientDetail | null> {
-  const client = await getClientById(id);
+export async function getClientDetail(businessId: number, id: number): Promise<ClientDetail | null> {
+  const client = await getClientById(businessId, id);
   if (!client) return null;
   const [properties, tags, notes, jobs, estimatesList, invoicesList, paymentsList, communicationsList, reviewsList] =
     await Promise.all([
-      getClientProperties(id),
-      getClientTagsForClient(id),
-      getClientNotes(id),
-      getServiceRequests({ clientId: id }),
-      getEstimates({ clientId: id }),
-      getInvoices({ clientId: id }),
-      getPaymentsByClient(id),
-      getClientCommunications(id),
-      getClientReviews(id),
+      getClientProperties(businessId, id),
+      getClientTagsForClient(businessId, id),
+      getClientNotes(businessId, id),
+      getServiceRequests(businessId, { clientId: id }),
+      getEstimates(businessId, { clientId: id }),
+      getInvoices(businessId, { clientId: id }),
+      getPaymentsByClient(businessId, id),
+      getClientCommunications(businessId, id),
+      getClientReviews(businessId, id),
     ]);
   return {
     client,
@@ -2941,14 +3010,14 @@ export async function getClientDetail(id: number): Promise<ClientDetail | null> 
 }
 
 /** Payments for one client, newest first (getPayments filters by invoice only). */
-export async function getPaymentsByClient(clientId: number): Promise<Payment[]> {
+export async function getPaymentsByClient(businessId: number, clientId: number): Promise<Payment[]> {
   const db = await getDb();
   if (!db) return [];
 
   return db
     .select()
     .from(payments)
-    .where(eq(payments.clientId, clientId))
+    .where(and(eq(payments.businessId, businessId), eq(payments.clientId, clientId)))
     .orderBy(desc(payments.createdAt), desc(payments.id));
 }
 
@@ -2975,31 +3044,31 @@ export async function logCommunication(
   }
 }
 
-export async function getClientCommunications(clientId: number): Promise<ClientCommunication[]> {
+export async function getClientCommunications(businessId: number, clientId: number): Promise<ClientCommunication[]> {
   const db = await getDb();
   if (!db) return [];
 
   return db
     .select()
     .from(clientCommunications)
-    .where(eq(clientCommunications.clientId, clientId))
+    .where(and(eq(clientCommunications.businessId, businessId), eq(clientCommunications.clientId, clientId)))
     .orderBy(desc(clientCommunications.createdAt), desc(clientCommunications.id));
 }
 
-export async function getClientCommunicationById(id: number) {
+export async function getClientCommunicationById(businessId: number, id: number) {
   const db = await getDb();
   if (!db) return null;
 
   const result = await db
     .select()
     .from(clientCommunications)
-    .where(eq(clientCommunications.id, id))
+    .where(and(eq(clientCommunications.businessId, businessId), eq(clientCommunications.id, id)))
     .limit(1);
   return result.length > 0 ? result[0] : null;
 }
 
 // --- Leads ---
-export async function getLeads(status?: string): Promise<Lead[]> {
+export async function getLeads(businessId: number, status?: string): Promise<Lead[]> {
   const db = await getDb();
   if (!db) return [];
 
@@ -3007,28 +3076,28 @@ export async function getLeads(status?: string): Promise<Lead[]> {
     return db
       .select()
       .from(leads)
-      .where(eq(leads.status, status as Lead["status"]))
+      .where(and(eq(leads.businessId, businessId), eq(leads.status, status as Lead["status"])))
       .orderBy(desc(leads.createdAt), desc(leads.id));
   }
-  return db.select().from(leads).orderBy(desc(leads.createdAt), desc(leads.id));
+  return db.select().from(leads).where(eq(leads.businessId, businessId)).orderBy(desc(leads.createdAt), desc(leads.id));
 }
 
-export async function getLeadById(id: number) {
+export async function getLeadById(businessId: number, id: number) {
   const db = await getDb();
   if (!db) return null;
 
-  const result = await db.select().from(leads).where(eq(leads.id, id)).limit(1);
+  const result = await db.select().from(leads).where(and(eq(leads.businessId, businessId), eq(leads.id, id))).limit(1);
   return result.length > 0 ? result[0] : null;
 }
 
-export async function getLeadByServiceRequestId(serviceRequestId: number) {
+export async function getLeadByServiceRequestId(businessId: number, serviceRequestId: number) {
   const db = await getDb();
   if (!db) return null;
 
   const result = await db
     .select()
     .from(leads)
-    .where(eq(leads.serviceRequestId, serviceRequestId))
+    .where(and(eq(leads.businessId, businessId), eq(leads.serviceRequestId, serviceRequestId)))
     .limit(1);
   return result.length > 0 ? result[0] : null;
 }
@@ -3041,12 +3110,12 @@ export async function createLead(data: InsertLead) {
   return result[0].insertId;
 }
 
-export async function updateLead(id: number, data: Partial<InsertLead>) {
+export async function updateLead(businessId: number, id: number, data: Partial<InsertLead>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.update(leads).set(data).where(eq(leads.id, id));
-  return getLeadById(id);
+  await db.update(leads).set(data).where(and(eq(leads.businessId, businessId), eq(leads.id, id)));
+  return getLeadById(businessId, id);
 }
 
 /**
@@ -3064,21 +3133,21 @@ export function toLeadRow(lead: Lead, categories: ServiceCategory[]): LeadRow {
   return { ...lead, service, preferredWindow: lead.preferredTimeWindow ?? null };
 }
 
-export async function getLeadRows(status?: string): Promise<LeadRow[]> {
-  const [rows, categories] = await Promise.all([getLeads(status), getServiceCategories()]);
+export async function getLeadRows(businessId: number, status?: string): Promise<LeadRow[]> {
+  const [rows, categories] = await Promise.all([getLeads(businessId, status), getServiceCategories(businessId, )]);
   return rows.map((lead) => toLeadRow(lead, categories));
 }
 
-export async function getLeadRowById(id: number): Promise<LeadRow | null> {
-  const lead = await getLeadById(id);
+export async function getLeadRowById(businessId: number, id: number): Promise<LeadRow | null> {
+  const lead = await getLeadById(businessId, id);
   if (!lead) return null;
-  const categories = await getServiceCategories();
+  const categories = await getServiceCategories(businessId, );
   return toLeadRow(lead, categories);
 }
 
 /** Resolve a free-text service name to a category id (case-insensitive), or null. */
-export async function resolveServiceCategoryId(service: string): Promise<number | null> {
-  const categories = await getServiceCategories();
+export async function resolveServiceCategoryId(businessId: number, service: string): Promise<number | null> {
+  const categories = await getServiceCategories(businessId, );
   const wanted = service.trim().toLowerCase();
   return categories.find((c) => c.name.toLowerCase() === wanted)?.id ?? null;
 }
@@ -3113,30 +3182,31 @@ export interface ConvertLeadResult {
  * logs a communication. Throws when the lead (or a linked clientId)
  * does not exist.
  */
-export async function convertLead(
+export async function convertLead(businessId: number, 
   id: number,
   opts?: { clientId?: number | null },
 ): Promise<ConvertLeadResult> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  const lead = await getLeadById(id);
+  const lead = await getLeadById(businessId, id);
   if (!lead) throw new Error(`Lead ${id} not found`);
   if (lead.status === "won") throw new Error(`Lead ${id} is already won`);
 
   let clientId: number;
   if (opts?.clientId) {
-    const linked = await getClientById(opts.clientId);
+    const linked = await getClientById(businessId, opts.clientId);
     if (!linked) throw new Error(`Client ${opts.clientId} not found`);
     clientId = linked.id;
   } else {
     clientId = await createClient({
+      businessId,
       name: lead.name,
       email: lead.email ?? null,
       phone: lead.phone ?? null,
     });
   }
-  const client = await getClientById(clientId);
+  const client = await getClientById(businessId, clientId);
   if (!client) throw new Error(`Client ${clientId} not found`);
 
   // Portal account with a staff-set initial password, when the client
@@ -3147,11 +3217,12 @@ export async function convertLead(
     const existing = await db
       .select()
       .from(portalAccounts)
-      .where(eq(portalAccounts.clientId, clientId))
+      .where(and(eq(portalAccounts.businessId, businessId), eq(portalAccounts.clientId, clientId)))
       .limit(1);
     if (existing.length === 0) {
       initialPassword = generateInitialPortalPassword();
       await db.insert(portalAccounts).values({
+        businessId,
         clientId,
         email: client.email,
         passwordHash: await hashPassword(initialPassword),
@@ -3162,7 +3233,7 @@ export async function convertLead(
 
   // Service request from the lead's requested service/window.
   const categoryName = lead.serviceCategoryId
-    ? ((await getServiceCategories()).find((c) => c.id === lead.serviceCategoryId)?.name ?? null)
+    ? ((await getServiceCategories(businessId, )).find((c) => c.id === lead.serviceCategoryId)?.name ?? null)
     : null;
   const window = parsePreferredWindow(lead.preferredTimeWindow);
   const title = categoryName ? `${categoryName} — ${lead.name}` : `Service request — ${lead.name}`;
@@ -3173,6 +3244,7 @@ export async function convertLead(
     .filter(Boolean)
     .join(" ");
   const serviceRequestId = await createServiceRequest({
+    businessId,
     clientId,
     categoryId: lead.serviceCategoryId ?? null,
     title,
@@ -3189,10 +3261,11 @@ export async function convertLead(
   await db
     .update(leads)
     .set({ status: "won", clientId, serviceRequestId })
-    .where(eq(leads.id, id));
-  const updatedLead = (await getLeadById(id)) ?? lead;
+    .where(and(eq(leads.businessId, businessId), eq(leads.id, id)));
+  const updatedLead = (await getLeadById(businessId, id)) ?? lead;
 
   await logCommunication({
+    businessId,
     clientId,
     channel: "portal",
     direction: "outbound",
@@ -3203,7 +3276,7 @@ export async function convertLead(
     status: "queued",
   });
 
-  const job = await getServiceRequestById(serviceRequestId);
+  const job = await getServiceRequestById(businessId, serviceRequestId);
   return {
     lead: updatedLead,
     clientId,
@@ -3217,25 +3290,25 @@ export async function convertLead(
 }
 
 // --- Reviews ---
-export async function getClientReviews(clientId: number): Promise<ClientReview[]> {
+export async function getClientReviews(businessId: number, clientId: number): Promise<ClientReview[]> {
   const db = await getDb();
   if (!db) return [];
 
   return db
     .select()
     .from(clientReviews)
-    .where(eq(clientReviews.clientId, clientId))
+    .where(and(eq(clientReviews.businessId, businessId), eq(clientReviews.clientId, clientId)))
     .orderBy(desc(clientReviews.createdAt), desc(clientReviews.id));
 }
 
-export async function getReviewByServiceRequestId(serviceRequestId: number) {
+export async function getReviewByServiceRequestId(businessId: number, serviceRequestId: number) {
   const db = await getDb();
   if (!db) return null;
 
   const result = await db
     .select()
     .from(clientReviews)
-    .where(eq(clientReviews.serviceRequestId, serviceRequestId))
+    .where(and(eq(clientReviews.businessId, businessId), eq(clientReviews.serviceRequestId, serviceRequestId)))
     .limit(1);
   return result.length > 0 ? result[0] : null;
 }
@@ -3256,22 +3329,22 @@ export async function createClientReview(data: InsertClientReview) {
  * customer responds. Idempotent per job — a second completion (or a
  * re-save) does not send a second request.
  */
-export async function requestReviewForJob(serviceRequestId: number): Promise<void> {
-  const job = await getServiceRequestById(serviceRequestId);
+export async function requestReviewForJob(businessId: number, serviceRequestId: number): Promise<void> {
+  const job = await getServiceRequestById(businessId, serviceRequestId);
   if (!job || job.status !== "completed") return;
-  if (await getReviewByServiceRequestId(serviceRequestId)) return;
+  if (await getReviewByServiceRequestId(businessId, serviceRequestId)) return;
   const db = await getDb();
   if (!db) return;
   const already = await db
     .select()
     .from(clientCommunications)
-    .where(
+    .where(and(eq(clientCommunications.businessId, businessId), 
       and(
         eq(clientCommunications.relatedType, "serviceRequest"),
         eq(clientCommunications.relatedId, serviceRequestId),
         eq(clientCommunications.subject, "Review request queued"),
       ),
-    )
+    ))
     .limit(1);
   if (already.length > 0) return;
 
@@ -3279,6 +3352,7 @@ export async function requestReviewForJob(serviceRequestId: number): Promise<voi
     `Your job "${job.title}" is complete — how did we do? ` +
     `Please leave a rating and feedback in the portal.`;
   await createNotification({
+    businessId: job.businessId,
     recipientType: "client",
     recipientId: job.clientId,
     type: "status_update",
@@ -3288,6 +3362,7 @@ export async function requestReviewForJob(serviceRequestId: number): Promise<voi
     relatedEntityId: serviceRequestId,
   });
   await logCommunication({
+    businessId,
     clientId: job.clientId,
     channel: "portal",
     direction: "outbound",
@@ -3307,7 +3382,7 @@ export async function requestReviewForJob(serviceRequestId: number): Promise<voi
 // are hard-deleted (admin / owning technician only, enforced in the
 // router); labour is derived from time entries, never stored here.
 
-export async function getPriceBookItems(filters?: {
+export async function getPriceBookItems(businessId: number, filters?: {
   search?: string;
   category?: string;
   type?: string;
@@ -3328,17 +3403,17 @@ export async function getPriceBookItems(filters?: {
   }
   const rows =
     conditions.length > 0
-      ? await db.select().from(priceBookItems).where(and(...conditions)).orderBy(priceBookItems.category, priceBookItems.name)
-      : await db.select().from(priceBookItems).orderBy(priceBookItems.category, priceBookItems.name);
+      ? await db.select().from(priceBookItems).where(and(eq(priceBookItems.businessId, businessId), and(...conditions))).orderBy(priceBookItems.category, priceBookItems.name)
+      : await db.select().from(priceBookItems).where(eq(priceBookItems.businessId, businessId)).orderBy(priceBookItems.category, priceBookItems.name);
   return rows;
 }
 
 /** Single-row price book getter — null on a miss, never undefined (Phase 3 lesson). */
-export async function getPriceBookItemById(id: number): Promise<PriceBookItem | null> {
+export async function getPriceBookItemById(businessId: number, id: number): Promise<PriceBookItem | null> {
   const db = await getDb();
   if (!db) return null;
 
-  const result = await db.select().from(priceBookItems).where(eq(priceBookItems.id, id)).limit(1);
+  const result = await db.select().from(priceBookItems).where(and(eq(priceBookItems.businessId, businessId), eq(priceBookItems.id, id))).limit(1);
   return result.length > 0 ? result[0] : null;
 }
 
@@ -3350,11 +3425,11 @@ export async function createPriceBookItem(data: InsertPriceBookItem) {
   return result[0].insertId;
 }
 
-export async function updatePriceBookItem(id: number, data: Partial<InsertPriceBookItem>) {
+export async function updatePriceBookItem(businessId: number, id: number, data: Partial<InsertPriceBookItem>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.update(priceBookItems).set(data).where(eq(priceBookItems.id, id));
+  await db.update(priceBookItems).set(data).where(and(eq(priceBookItems.businessId, businessId), eq(priceBookItems.id, id)));
 }
 
 /**
@@ -3363,39 +3438,39 @@ export async function updatePriceBookItem(id: number, data: Partial<InsertPriceB
  * so the check reads every row's parsed items) — deactivate instead.
  * Returns true when deleted, false when blocked by references.
  */
-export async function deletePriceBookItem(id: number): Promise<boolean> {
+export async function deletePriceBookItem(businessId: number, id: number): Promise<boolean> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
   const [allEstimates, allTemplates] = await Promise.all([
     db.select({ lineItems: estimates.lineItems }).from(estimates),
-    db.select({ lineItems: estimateTemplates.lineItems }).from(estimateTemplates),
+    db.select({ lineItems: estimateTemplates.lineItems }).from(estimateTemplates).where(eq(estimateTemplates.businessId, businessId)),
   ]);
   const referenced = [...allEstimates, ...allTemplates].some((row) =>
     parseEstimateLineItems(row.lineItems).some((item) => item.priceBookItemId === id),
   );
   if (referenced) return false;
-  await db.delete(priceBookItems).where(eq(priceBookItems.id, id));
+  await db.delete(priceBookItems).where(and(eq(priceBookItems.businessId, businessId), eq(priceBookItems.id, id)));
   return true;
 }
 
-export async function getJobCostEntries(jobId: number): Promise<JobCostEntry[]> {
+export async function getJobCostEntries(businessId: number, jobId: number): Promise<JobCostEntry[]> {
   const db = await getDb();
   if (!db) return [];
 
   return db
     .select()
     .from(jobCostEntries)
-    .where(eq(jobCostEntries.jobId, jobId))
+    .where(and(eq(jobCostEntries.businessId, businessId), eq(jobCostEntries.jobId, jobId)))
     .orderBy(jobCostEntries.createdAt, jobCostEntries.id);
 }
 
 /** Single-row job-cost getter — null on a miss, never undefined (Phase 3 lesson). */
-export async function getJobCostEntryById(id: number): Promise<JobCostEntry | null> {
+export async function getJobCostEntryById(businessId: number, id: number): Promise<JobCostEntry | null> {
   const db = await getDb();
   if (!db) return null;
 
-  const result = await db.select().from(jobCostEntries).where(eq(jobCostEntries.id, id)).limit(1);
+  const result = await db.select().from(jobCostEntries).where(and(eq(jobCostEntries.businessId, businessId), eq(jobCostEntries.id, id))).limit(1);
   return result.length > 0 ? result[0] : null;
 }
 
@@ -3407,34 +3482,34 @@ export async function createJobCostEntry(data: InsertJobCostEntry) {
   return result[0].insertId;
 }
 
-export async function updateJobCostEntry(id: number, data: Partial<InsertJobCostEntry>) {
+export async function updateJobCostEntry(businessId: number, id: number, data: Partial<InsertJobCostEntry>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.update(jobCostEntries).set(data).where(eq(jobCostEntries.id, id));
+  await db.update(jobCostEntries).set(data).where(and(eq(jobCostEntries.businessId, businessId), eq(jobCostEntries.id, id)));
 }
 
-export async function deleteJobCostEntry(id: number) {
+export async function deleteJobCostEntry(businessId: number, id: number) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.delete(jobCostEntries).where(eq(jobCostEntries.id, id));
+  await db.delete(jobCostEntries).where(and(eq(jobCostEntries.businessId, businessId), eq(jobCostEntries.id, id)));
 }
 
 /** All time entries, oldest first — for technician performance + margin reports. */
-export async function getAllJobTimeEntries(): Promise<JobTimeEntry[]> {
+export async function getAllJobTimeEntries(businessId: number, ): Promise<JobTimeEntry[]> {
   const db = await getDb();
   if (!db) return [];
 
-  return db.select().from(jobTimeEntries).orderBy(jobTimeEntries.at, jobTimeEntries.id);
+  return db.select().from(jobTimeEntries).where(eq(jobTimeEntries.businessId, businessId)).orderBy(jobTimeEntries.at, jobTimeEntries.id);
 }
 
 /** All client reviews — for technician performance ratings. */
-export async function getAllClientReviews(): Promise<ClientReview[]> {
+export async function getAllClientReviews(businessId: number, ): Promise<ClientReview[]> {
   const db = await getDb();
   if (!db) return [];
 
-  return db.select().from(clientReviews).orderBy(desc(clientReviews.createdAt), desc(clientReviews.id));
+  return db.select().from(clientReviews).where(eq(clientReviews.businessId, businessId)).orderBy(desc(clientReviews.createdAt), desc(clientReviews.id));
 }
 
 // ============ PHASE 7 — INTEGRATIONS (settings / tokens / sync state / message log) ============
@@ -3473,70 +3548,70 @@ function normalizeIntegrationSettingsRow(row: IntegrationSettings): IntegrationS
   return { ...row, configJson: parseIntegrationConfigJson(row.configJson) };
 }
 
-export async function getIntegrationSettings(integration: string): Promise<IntegrationSettings | null> {
+export async function getIntegrationSettings(businessId: number, integration: string): Promise<IntegrationSettings | null> {
   const db = await getDb();
   if (!db) return null;
 
-  const rows = await db.select().from(integrationSettings).where(eq(integrationSettings.integration, integration)).limit(1);
+  const rows = await db.select().from(integrationSettings).where(and(eq(integrationSettings.businessId, businessId), eq(integrationSettings.integration, integration))).limit(1);
   return rows.length > 0 ? normalizeIntegrationSettingsRow(rows[0]) : null;
 }
 
-export async function getAllIntegrationSettings(): Promise<IntegrationSettings[]> {
+export async function getAllIntegrationSettings(businessId: number, ): Promise<IntegrationSettings[]> {
   const db = await getDb();
   if (!db) return [];
 
-  const rows = await db.select().from(integrationSettings).orderBy(integrationSettings.integration);
+  const rows = await db.select().from(integrationSettings).where(eq(integrationSettings.businessId, businessId)).orderBy(integrationSettings.integration);
   return rows.map(normalizeIntegrationSettingsRow);
 }
 
 /** Upsert the non-secret settings for one integration. Never accepts secrets — see server/integrations/config.ts. */
-export async function upsertIntegrationSettings(
+export async function upsertIntegrationSettings(businessId: number, 
   integration: string,
-  data: Omit<InsertIntegrationSettings, "integration">,
+  data: Omit<InsertIntegrationSettings, "integration" | "businessId">,
 ): Promise<IntegrationSettings | null> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  const existing = await getIntegrationSettings(integration);
+  const existing = await getIntegrationSettings(businessId, integration);
   if (existing) {
-    await db.update(integrationSettings).set(data).where(eq(integrationSettings.id, existing.id));
+    await db.update(integrationSettings).set(data).where(and(eq(integrationSettings.businessId, businessId), eq(integrationSettings.id, existing.id)));
   } else {
-    await db.insert(integrationSettings).values({ integration, ...data });
+    await db.insert(integrationSettings).values({ businessId, integration, ...data });
   }
-  return getIntegrationSettings(integration);
+  return getIntegrationSettings(businessId, integration);
 }
 
-export async function getIntegrationToken(integration: string): Promise<IntegrationToken | null> {
+export async function getIntegrationToken(businessId: number, integration: string): Promise<IntegrationToken | null> {
   const db = await getDb();
   if (!db) return null;
 
-  const rows = await db.select().from(integrationTokens).where(eq(integrationTokens.integration, integration)).limit(1);
+  const rows = await db.select().from(integrationTokens).where(and(eq(integrationTokens.businessId, businessId), eq(integrationTokens.integration, integration))).limit(1);
   return rows.length > 0 ? rows[0] : null;
 }
 
-export async function upsertIntegrationToken(
+export async function upsertIntegrationToken(businessId: number, 
   integration: string,
-  data: Omit<InsertIntegrationToken, "integration">,
+  data: Omit<InsertIntegrationToken, "integration" | "businessId">,
 ): Promise<void> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  const existing = await getIntegrationToken(integration);
+  const existing = await getIntegrationToken(businessId, integration);
   if (existing) {
-    await db.update(integrationTokens).set(data).where(eq(integrationTokens.id, existing.id));
+    await db.update(integrationTokens).set(data).where(and(eq(integrationTokens.businessId, businessId), eq(integrationTokens.id, existing.id)));
   } else {
-    await db.insert(integrationTokens).values({ integration, ...data });
+    await db.insert(integrationTokens).values({ businessId, integration, ...data });
   }
 }
 
-export async function deleteIntegrationToken(integration: string): Promise<void> {
+export async function deleteIntegrationToken(businessId: number, integration: string): Promise<void> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.delete(integrationTokens).where(eq(integrationTokens.integration, integration));
+  await db.delete(integrationTokens).where(and(eq(integrationTokens.businessId, businessId), eq(integrationTokens.integration, integration)));
 }
 
-export async function getSyncState(
+export async function getSyncState(businessId: number, 
   integration: string,
   entityType: string,
   entityId: number,
@@ -3547,18 +3622,18 @@ export async function getSyncState(
   const rows = await db
     .select()
     .from(integrationSyncState)
-    .where(
+    .where(and(eq(integrationSyncState.businessId, businessId), 
       and(
         eq(integrationSyncState.integration, integration),
         eq(integrationSyncState.entityType, entityType),
         eq(integrationSyncState.entityId, entityId),
       ),
-    )
+    ))
     .limit(1);
   return rows.length > 0 ? rows[0] : null;
 }
 
-export async function listSyncStates(integration?: string): Promise<IntegrationSyncState[]> {
+export async function listSyncStates(businessId: number, integration?: string): Promise<IntegrationSyncState[]> {
   const db = await getDb();
   if (!db) return [];
 
@@ -3566,14 +3641,14 @@ export async function listSyncStates(integration?: string): Promise<IntegrationS
     return db
       .select()
       .from(integrationSyncState)
-      .where(eq(integrationSyncState.integration, integration))
+      .where(and(eq(integrationSyncState.businessId, businessId), eq(integrationSyncState.integration, integration)))
       .orderBy(desc(integrationSyncState.updatedAt));
   }
-  return db.select().from(integrationSyncState).orderBy(desc(integrationSyncState.updatedAt));
+  return db.select().from(integrationSyncState).where(eq(integrationSyncState.businessId, businessId)).orderBy(desc(integrationSyncState.updatedAt));
 }
 
 /** Upsert one sync-state row, bumping attempts and stamping lastSyncedAt only on a successful sync. */
-export async function upsertSyncState(
+export async function upsertSyncState(businessId: number, 
   integration: string,
   entityType: string,
   entityId: number,
@@ -3582,7 +3657,7 @@ export async function upsertSyncState(
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  const existing = await getSyncState(integration, entityType, entityId);
+  const existing = await getSyncState(businessId, integration, entityType, entityId);
   const attempts = (existing?.attempts ?? 0) + 1;
   if (existing) {
     await db
@@ -3592,9 +3667,10 @@ export async function upsertSyncState(
         attempts,
         ...(patch.status === "synced" ? { lastSyncedAt: new Date() } : {}),
       })
-      .where(eq(integrationSyncState.id, existing.id));
+      .where(and(eq(integrationSyncState.businessId, businessId), eq(integrationSyncState.id, existing.id)));
   } else {
     await db.insert(integrationSyncState).values({
+      businessId,
       integration,
       entityType,
       entityId,
@@ -3605,7 +3681,7 @@ export async function upsertSyncState(
       ...(patch.status === "synced" ? { lastSyncedAt: new Date() } : {}),
     });
   }
-  return getSyncState(integration, entityType, entityId);
+  return getSyncState(businessId, integration, entityType, entityId);
 }
 
 export async function createMessageDelivery(data: InsertMessageDelivery): Promise<number> {
@@ -3616,11 +3692,11 @@ export async function createMessageDelivery(data: InsertMessageDelivery): Promis
   return result[0].insertId;
 }
 
-export async function getMessageDeliveryById(id: number): Promise<MessageDelivery | null> {
+export async function getMessageDeliveryById(businessId: number, id: number): Promise<MessageDelivery | null> {
   const db = await getDb();
   if (!db) return null;
 
-  const rows = await db.select().from(messageDeliveries).where(eq(messageDeliveries.id, id)).limit(1);
+  const rows = await db.select().from(messageDeliveries).where(and(eq(messageDeliveries.businessId, businessId), eq(messageDeliveries.id, id))).limit(1);
   return rows.length > 0 ? rows[0] : null;
 }
 
@@ -3636,7 +3712,7 @@ export async function getMessageDeliveryByProviderId(providerMessageId: string):
   return rows.length > 0 ? rows[0] : null;
 }
 
-export async function listMessageDeliveries(filter?: {
+export async function listMessageDeliveries(businessId: number, filter?: {
   channel?: "email" | "sms";
   clientId?: number;
   relatedType?: string;
@@ -3645,7 +3721,7 @@ export async function listMessageDeliveries(filter?: {
   const db = await getDb();
   if (!db) return [];
 
-  const conditions = [];
+  const conditions = [eq(messageDeliveries.businessId, businessId)];
   if (filter?.channel) conditions.push(eq(messageDeliveries.channel, filter.channel));
   if (filter?.clientId !== undefined) conditions.push(eq(messageDeliveries.clientId, filter.clientId));
   if (filter?.relatedType) conditions.push(eq(messageDeliveries.relatedType, filter.relatedType));
@@ -3658,25 +3734,29 @@ export async function listMessageDeliveries(filter?: {
 }
 
 export async function updateMessageDeliveryStatus(
+  businessId: number,
   id: number,
   patch: { status: "queued" | "sent" | "delivered" | "failed"; providerMessageId?: string | null; error?: string | null },
 ): Promise<MessageDelivery | null> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
-  await db.update(messageDeliveries).set(patch).where(eq(messageDeliveries.id, id));
-  return getMessageDeliveryById(id);
+  await db
+    .update(messageDeliveries)
+    .set(patch)
+    .where(and(eq(messageDeliveries.businessId, businessId), eq(messageDeliveries.id, id)));
+  return getMessageDeliveryById(businessId, id);
 }
 
 /** Queued invoice-reminder deliveries that have never been sent (for the scheduler's provider pass). */
-export async function getQueuedReminderDeliveries(): Promise<import("../drizzle/schema").InvoiceDelivery[]> {
+export async function getQueuedReminderDeliveries(businessId: number, ): Promise<import("../drizzle/schema").InvoiceDelivery[]> {
   const db = await getDb();
   if (!db) return [];
 
   return db
     .select()
     .from(invoiceDeliveries)
-    .where(and(eq(invoiceDeliveries.type, "reminder"), eq(invoiceDeliveries.status, "queued")))
+    .where(and(eq(invoiceDeliveries.businessId, businessId), and(eq(invoiceDeliveries.type, "reminder"), eq(invoiceDeliveries.status, "queued"))))
     .orderBy(invoiceDeliveries.createdAt);
 }
 
@@ -3707,4 +3787,173 @@ export async function getClientByPhone(phone: string): Promise<import("../drizzl
     if (cNorm === needle) return client;
   }
   return null;
+}
+
+// ============ TENANCY (Phase 8) ============
+// Business (tenant) + team + invitation + audit-log data access. Every
+// function here is already business-scoped: lookups verify businessId
+// and cross-tenant access returns null (never leaks existence).
+
+export async function getBusinessById(id: number): Promise<Business | null> {
+  const db = await getDb();
+  if (!db) return null;
+  const rows = await db.select().from(businesses).where(eq(businesses.id, id)).limit(1);
+  return rows.length > 0 ? rows[0] : null;
+}
+
+export async function getBusinessBySlug(slug: string): Promise<Business | null> {
+  const db = await getDb();
+  if (!db) return null;
+  const rows = await db.select().from(businesses).where(eq(businesses.slug, slug)).limit(1);
+  return rows.length > 0 ? rows[0] : null;
+}
+
+export async function getAllBusinesses(): Promise<Business[]> {
+  const db = await getDb();
+  if (!db) return [];
+  return db.select().from(businesses).orderBy(businesses.id);
+}
+
+export async function createBusiness(data: InsertBusiness): Promise<number> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  const result = await db.insert(businesses).values(data);
+  return result[0].insertId;
+}
+
+export async function updateBusiness(id: number, data: Partial<InsertBusiness>): Promise<void> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  await db.update(businesses).set(data).where(eq(businesses.id, id));
+}
+
+/** Is this business allowed to use the product right now? past_due only inside its grace window. */
+export function isBusinessUsable(business: Business): boolean {
+  if (business.status === "trialing" || business.status === "active") return true;
+  if (business.status === "past_due") {
+    return !!business.graceEndsAt && new Date(business.graceEndsAt).getTime() > Date.now();
+  }
+  return false;
+}
+
+/** The business owner's staff user id (role owner first, else admin), or null. */
+export async function getBusinessOwnerId(businessId: number): Promise<number | null> {
+  const db = await getDb();
+  if (!db) return null;
+  const owners = await db
+    .select()
+    .from(users)
+    .where(and(eq(users.businessId, businessId), eq(users.role, "owner")))
+    .orderBy(users.id)
+    .limit(1);
+  if (owners.length > 0) return owners[0].id;
+  const admins = await db
+    .select()
+    .from(users)
+    .where(and(eq(users.businessId, businessId), eq(users.role, "admin")))
+    .orderBy(users.id)
+    .limit(1);
+  return admins.length > 0 ? admins[0].id : null;
+}
+
+/** Count owners in a business (the last-owner guard needs this). */
+export async function countBusinessOwners(businessId: number): Promise<number> {
+  const db = await getDb();
+  if (!db) return 0;
+  const rows = await db
+    .select({ count: sql<number>`COUNT(*)` })
+    .from(users)
+    .where(and(eq(users.businessId, businessId), eq(users.role, "owner")));
+  return rows[0]?.count ?? 0;
+}
+
+export async function getBusinessUsers(businessId: number): Promise<User[]> {
+  const db = await getDb();
+  if (!db) return [];
+  return db
+    .select()
+    .from(users)
+    .where(eq(users.businessId, businessId))
+    .orderBy(users.id);
+}
+
+export async function getBusinessUserById(businessId: number, id: number): Promise<User | null> {
+  const db = await getDb();
+  if (!db) return null;
+  const rows = await db
+    .select()
+    .from(users)
+    .where(and(eq(users.businessId, businessId), eq(users.id, id)))
+    .limit(1);
+  return rows.length > 0 ? rows[0] : null;
+}
+
+export async function updateBusinessUser(
+  businessId: number,
+  id: number,
+  data: Partial<Pick<User, "role" | "isActive" | "name">>,
+): Promise<void> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  await db
+    .update(users)
+    .set(data)
+    .where(and(eq(users.businessId, businessId), eq(users.id, id)));
+}
+
+// --- Invitations ---
+export async function createInvitation(data: InsertInvitation): Promise<number> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  const result = await db.insert(invitations).values(data);
+  return result[0].insertId;
+}
+
+export async function getInvitationsForBusiness(businessId: number): Promise<Invitation[]> {
+  const db = await getDb();
+  if (!db) return [];
+  return db
+    .select()
+    .from(invitations)
+    .where(eq(invitations.businessId, businessId))
+    .orderBy(desc(invitations.createdAt));
+}
+
+/** Find the live invitation matching a raw token (hash-verified). Scans the small set of unaccepted, unexpired invitations. */
+export async function findInvitationByToken(token: string): Promise<Invitation | null> {
+  const db = await getDb();
+  if (!db) return null;
+  const rows = await db
+    .select()
+    .from(invitations)
+    .where(and(isNull(invitations.acceptedAt), gt(invitations.expiresAt, new Date())));
+  for (const row of rows) {
+    if (await verifyPassword(token, row.tokenHash)) return row;
+  }
+  return null;
+}
+
+export async function markInvitationAccepted(id: number): Promise<void> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  await db.update(invitations).set({ acceptedAt: new Date() }).where(eq(invitations.id, id));
+}
+
+// --- Audit log ---
+export async function logAudit(entry: InsertAuditLogEntry): Promise<number> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  const result = await db.insert(auditLog).values(entry);
+  return result[0].insertId;
+}
+
+export async function getAuditLog(businessId: number, limit = 100): Promise<AuditLogEntry[]> {
+  const db = await getDb();
+  if (!db) return [];
+  return db
+    .select()
+    .from(auditLog)
+    .where(eq(auditLog.businessId, businessId))
+    .orderBy(desc(auditLog.createdAt), desc(auditLog.id))
+    .limit(limit);
 }

@@ -273,6 +273,13 @@ class SDKServer {
       throw ForbiddenError("User not found");
     }
 
+    // Phase 8: deactivated users are rejected immediately — existing
+    // sessions die on the next request. (The tRPC middleware repeats
+    // this check for callers that build ctx without the SDK.)
+    if (user.isActive === false) {
+      throw ForbiddenError("Account deactivated");
+    }
+
     await db.upsertUser({
       openId: user.openId,
       lastSignedIn: signedInAt,

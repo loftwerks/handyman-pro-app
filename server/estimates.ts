@@ -186,6 +186,7 @@ export function formatEstimateNumber(n: number): string {
 export interface ConvertibleEstimate {
   id: number;
   estimateNumber: string;
+  businessId: number;
   clientId: number;
   title: string;
   lineItems: EstimateLineItemInput[] | null;
@@ -227,6 +228,7 @@ export function buildServiceRequestFromEstimate(estimate: ConvertibleEstimate) {
   const notesParts = [`[From estimate ${estimate.estimateNumber}]`, `Line items: ${JSON.stringify(items)}`];
   if (estimate.internalNotes) notesParts.push(estimate.internalNotes);
   return {
+    businessId: estimate.businessId,
     clientId: estimate.clientId,
     title: estimate.title,
     description: descriptionParts.join("\n"),
