@@ -1,4 +1,6 @@
 import * as db from "./db";
+import { sendAppointmentReminderChannels, sendQueuedOverdueReminders } from "./integrations/delivery";
+import { getDefaultReminderLeadHours } from "./integrations/service";
 
 /**
  * Recurring Service Scheduler
@@ -20,6 +22,11 @@ export interface SchedulerStatus {
   estimatesExpired: number;
   invoicesOverdue: number;
   overdueRemindersQueued: number;
+  /** Phase 7: appointment reminders actually sent by SMS / email (providers configured). */
+  remindersSmsSent: number;
+  remindersEmailSent: number;
+  /** Phase 7: queued overdue reminders actually sent by email in this tick. */
+  overdueRemindersSent: number;
   lastError: string | null;
   lastRunDurationMs: number | null;
   totalRuns: number;
@@ -34,6 +41,9 @@ const status: SchedulerStatus = {
   estimatesExpired: 0,
   invoicesOverdue: 0,
   overdueRemindersQueued: 0,
+  remindersSmsSent: 0,
+  remindersEmailSent: 0,
+  overdueRemindersSent: 0,
   lastError: null,
   lastRunDurationMs: null,
   totalRuns: 0,
@@ -47,6 +57,8 @@ interface ReminderTickResult {
   examined: number;
   sent: number;
   skipped: number;
+  smsSent: number;
+  emailSent: number;
 }
 
 /**
@@ -67,6 +79,12 @@ export async function sendAppointmentReminders(now: Date = new Date()): Promise<
   let examined = 0;
   let sent = 0;
   let skipped = 0;
+  let smsSent = 0;
+  let emailSent = 0;
+
+  // Phase 7: the default reminder lead time can be set in integration
+  // settings (SendGrid/Twilio); a per-recipient preference still wins.
+  const defaultLeadHours = (await getDefaultReminderLeadHours()) ?? 24;
 
   for (const request of requests) {
     if (!request.scheduledDate) continue;
@@ -93,7 +111,7 @@ export async function sendAppointmentReminders(now: Date = new Date()): Promise<
     for (const recipient of recipients) {
       const prefs = await db.getNotificationPreferences(recipient.recipientType, recipient.recipientId);
       if (prefs && !prefs.appointmentReminders) continue;
-      const hoursBefore = prefs?.reminderHoursBefore ?? 24;
+      const hoursBefore = prefs?.reminderHoursBefore ?? defaultLeadHours;
       if (hoursUntil <= hoursBefore && hoursUntil > hoursBefore - 24) {
         due = true;
         break;
@@ -119,9 +137,22 @@ export async function sendAppointmentReminders(now: Date = new Date()): Promise<
       console.error(`[Scheduler] Reminder failed for job ${request.id}:`, error);
       throw error;
     }
+
+    // Phase 7: SMS + email legs, when the providers are configured.
+    // Best-effort and never fatal to the tick: a provider failure is
+    // logged on the client record and counted, not thrown. When no
+    // provider is configured this is a no-op (the in-app + push
+    // reminder above is the whole reminder, as before).
+    try {
+      const channels = await sendAppointmentReminderChannels(request.id);
+      if (channels.sms?.sent) smsSent += 1;
+      if (channels.email?.sent) emailSent += 1;
+    } catch (error) {
+      console.error(`[Scheduler] Reminder SMS/email failed for job ${request.id}:`, error);
+    }
   }
 
-  return { examined, sent, skipped };
+  return { examined, sent, skipped, smsSent, emailSent };
 }
 
 /**
@@ -153,12 +184,16 @@ export async function runSchedulerTick(): Promise<SchedulerStatus> {
     console.error(`[Scheduler] Tick ${runStarted}: recurring processing failed:`, error);
   }
 
+  let remindersSmsSent = 0;
+  let remindersEmailSent = 0;
   try {
     const reminders = await sendAppointmentReminders();
     remindersSent = reminders.sent;
     remindersSkipped = reminders.skipped;
+    remindersSmsSent = reminders.smsSent;
+    remindersEmailSent = reminders.emailSent;
     console.log(
-      `[Scheduler] Tick ${runStarted}: reminders examined ${reminders.examined}, sent ${reminders.sent}, skipped ${reminders.skipped}`,
+      `[Scheduler] Tick ${runStarted}: reminders examined ${reminders.examined}, sent ${reminders.sent}, skipped ${reminders.skipped}, sms ${reminders.smsSent}, email ${reminders.emailSent}`,
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -186,6 +221,7 @@ export async function runSchedulerTick(): Promise<SchedulerStatus> {
   // Own try/catch so an overdue failure never blocks the other tick work.
   let invoicesOverdue = 0;
   let overdueRemindersQueued = 0;
+  let overdueRemindersSent = 0;
   try {
     const overdue = await db.processOverdueInvoices();
     invoicesOverdue = overdue.overdueIds.length;
@@ -194,6 +230,20 @@ export async function runSchedulerTick(): Promise<SchedulerStatus> {
       console.log(
         `[Scheduler] Tick ${runStarted}: ${invoicesOverdue} invoice(s) newly overdue, ${overdueRemindersQueued} overdue reminder(s) queued`,
       );
+    }
+    // Phase 7: send the queued overdue reminders by email when
+    // SendGrid is configured. Best-effort: failures stay queued/failed
+    // in the delivery log and never fail the tick.
+    try {
+      const sent = await sendQueuedOverdueReminders();
+      overdueRemindersSent = sent.sent;
+      if (sent.examined > 0) {
+        console.log(
+          `[Scheduler] Tick ${runStarted}: overdue reminders examined ${sent.examined}, sent ${sent.sent}, failed ${sent.failed}${sent.skippedNotConfigured ? " (no email provider configured)" : ""}`,
+        );
+      }
+    } catch (error) {
+      console.error(`[Scheduler] Tick ${runStarted}: overdue reminder send failed:`, error);
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -206,9 +256,12 @@ export async function runSchedulerTick(): Promise<SchedulerStatus> {
   status.jobsGenerated = jobsGenerated;
   status.remindersSent = remindersSent;
   status.remindersSkipped = remindersSkipped;
+  status.remindersSmsSent = remindersSmsSent;
+  status.remindersEmailSent = remindersEmailSent;
   status.estimatesExpired = estimatesExpired;
   status.invoicesOverdue = invoicesOverdue;
   status.overdueRemindersQueued = overdueRemindersQueued;
+  status.overdueRemindersSent = overdueRemindersSent;
   status.lastError = lastError;
   status.lastRunDurationMs = Date.now() - startedAt;
   status.totalRuns += 1;
@@ -216,7 +269,8 @@ export async function runSchedulerTick(): Promise<SchedulerStatus> {
   console.log(
     `[Scheduler] Tick ${runStarted} finished in ${status.lastRunDurationMs}ms: ` +
       `jobsGenerated=${jobsGenerated}, remindersSent=${remindersSent}, remindersSkipped=${remindersSkipped}, ` +
-      `estimatesExpired=${estimatesExpired}, invoicesOverdue=${invoicesOverdue}, overdueRemindersQueued=${overdueRemindersQueued}, lastError=${lastError ?? "none"}`,
+      `remindersSmsSent=${status.remindersSmsSent}, remindersEmailSent=${status.remindersEmailSent}, ` +
+      `estimatesExpired=${estimatesExpired}, invoicesOverdue=${invoicesOverdue}, overdueRemindersQueued=${overdueRemindersQueued}, overdueRemindersSent=${overdueRemindersSent}, lastError=${lastError ?? "none"}`,
   );
 
   return getSchedulerStatus();

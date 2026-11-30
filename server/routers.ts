@@ -52,6 +52,9 @@ import {
   rowsToCsv,
   technicianPerformance,
 } from "./reports";
+import { integrationsRouter } from "./integrations/router";
+import { sendEstimateEmail, sendInvoiceEmail } from "./integrations/delivery";
+import { getGoogleCalendarWarnings } from "./integrations/service";
 
 // ---------- Phase 5 — public booking rate limit ----------
 // In-memory per-IP rate limit for the public booking form: max 5
@@ -587,6 +590,9 @@ async function resolveOwnRecipient(user: User): Promise<NotificationRecipient> {
 export const appRouter = router({
   system: systemRouter,
   portal: portalRouter,
+  // Phase 7 — integrations (QuickBooks, Google Calendar, Twilio SMS,
+  // SendGrid email, Google Maps). Admin-only for settings/status.
+  integrations: integrationsRouter,
   auth: router({
     me: publicProcedure.query((opts) => opts.ctx.user),
     login: publicProcedure
@@ -1539,9 +1545,22 @@ export const appRouter = router({
     // "Send" — honestly. Generates the PDF, records a QUEUED delivery
     // (no email provider exists; the row says so), flips draft -> sent.
     // Re-send adds another queued row; paid/cancelled invoices reject.
+    // Phase 7: when SendGrid is configured the email is sent for real
+    // (PDF attached) and the delivery row flips to sent; when not, the
+    // honest queued behaviour above is unchanged.
     deliver: adminProcedure
       .input(z.object({ id: z.number() }))
-      .mutation(({ input }) => db.deliverInvoice(input.id)),
+      .mutation(async ({ input }) => {
+        const result = await db.deliverInvoice(input.id);
+        // Defensive: a mocked db may return undefined; never dereference
+        // result.deliveryId blindly (same class as the estimates.remind
+        // queued?.sent fix — single-row getters return null, mocked fns
+        // may return undefined).
+        const emailDelivery = result
+          ? await sendInvoiceEmail(result.deliveryId, input.id)
+          : { sent: false, channel: "email", reason: "error", error: `Invoice ${input.id} delivery returned no result` } as const;
+        return { ...result, emailDelivery };
+      }),
 
     // Delivery history for one invoice (invoice sends, reminders, receipts).
     deliveries: protectedProcedure
@@ -1778,7 +1797,18 @@ export const appRouter = router({
           workingHoursEnd,
           excludeJobId: input.excludeJobId,
         });
-        return { timezone, workingHoursStart, workingHoursEnd, warnings };
+        // Phase 7: when Google Calendar is connected, a busy block on
+        // the business calendar is an additional double-booking warning.
+        // When it is not connected (the normal case until OAuth is done)
+        // this adds nothing and the local check is unchanged; a Calendar
+        // outage never blocks the check.
+        const googleWarnings = await getGoogleCalendarWarnings({
+          date: input.date,
+          startTime: input.startTime,
+          endTime: input.endTime,
+          timeZone: timezone,
+        });
+        return { timezone, workingHoursStart, workingHoursEnd, warnings: [...warnings, ...googleWarnings] };
       }),
 
     // Unassigned queue: jobs with no technician (status new/scheduled),
@@ -2299,7 +2329,12 @@ export const appRouter = router({
     send: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
       const current = await getEstimateOrThrow(input.id);
       assertEstimateTransition(current.status as EstimateStatus, "sent");
-      return db.sendEstimate(input.id);
+      const estimate = await db.sendEstimate(input.id);
+      // Phase 7: when SendGrid is configured the quote email is sent
+      // for real; when not, the queued/logged behaviour in db.sendEstimate
+      // stands and emailDelivery says so honestly.
+      const emailDelivery = await sendEstimateEmail(input.id);
+      return { ...estimate, emailDelivery };
     }),
 
     markViewed: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
@@ -2336,7 +2371,12 @@ export const appRouter = router({
           message: `Cannot remind on an estimate with status "${current.status}"`,
         });
       }
-      return db.queueEstimateReminder(input.id);
+      const queued = await db.queueEstimateReminder(input.id);
+      // Phase 7: a queued reminder is also re-sent by email when
+      // SendGrid is configured (the quote email, sent again). When not
+      // configured the queued/logged behaviour stands.
+      const emailDelivery = queued?.sent ? await sendEstimateEmail(input.id) : null;
+      return { ...queued, emailDelivery };
     }),
 
     createFromTemplate: adminProcedure

@@ -28,6 +28,8 @@ export interface ScheduleWarning {
   conflictingJobId?: number;
   /** Id of the slot (break / meeting / time_off) this placement overlaps, when set. */
   conflictingSlotId?: number;
+  /** Where the warning came from (Phase 7): "local" is the HandyPro calendar; "google_calendar" is a busy block from Google Calendar free/busy. */
+  source?: "local" | "google_calendar";
 }
 
 /** A job-shaped row the conflict check needs (only the scheduling fields). */
