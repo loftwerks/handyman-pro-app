@@ -322,8 +322,8 @@ describe("billing + platform (mocked db)", () => {
       const stripe = makeFakeStripe();
       businessRow.plan = "trial";
       stripe.prices.list = vi.fn(
-        async () => ({ data: [{ id: "price_existing" }] }) as never,
-      );
+        async () => ({ data: [{ id: "price_existing" }] }),
+      ) as never;
       const session = await createSubscriptionCheckoutSession(
         stripe,
         businessRow,
