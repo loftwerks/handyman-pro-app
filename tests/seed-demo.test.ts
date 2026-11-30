@@ -85,11 +85,54 @@ describe("buildSeedData invariants", () => {
     expect(data.nonJobSlots.map((s) => s.type).sort()).toEqual(["break", "time_off"]);
     // Phase 5 (CRM): 2 properties (Marcus home + rental), 1 note,
     // 2 leads (1 new booking, 1 quoted), 1 review, 3 communications.
+    // Phase 9 adds 2 instant-quote leads (source instant_quote).
     expect(data.clientProperties.length).toBe(EXPECTED_COUNTS.clientProperties);
     expect(data.clientNotes.length).toBe(EXPECTED_COUNTS.clientNotes);
-    expect(data.leads.length).toBe(EXPECTED_COUNTS.leads);
+    expect(data.leads.length + data.instantQuoteLeads.length).toBe(EXPECTED_COUNTS.leads);
     expect(data.reviews.length).toBe(EXPECTED_COUNTS.clientReviews);
     expect(data.communications.length).toBe(EXPECTED_COUNTS.clientCommunications);
+    // Phase 9 (differentiation): 4 flows, 2 pending quotes, 5 rules
+    // (all enabled, winback 180d), 1 draft campaign, 1 measurement.
+    expect(data.instantQuoteFlows.length).toBe(EXPECTED_COUNTS.instantQuoteFlows);
+    expect(data.instantQuotes.length).toBe(EXPECTED_COUNTS.instantQuotes);
+    expect(data.automationRules.length).toBe(EXPECTED_COUNTS.automationRules);
+    expect(data.automationRules.map((r) => r.type).sort()).toEqual([
+      "overdue",
+      "recurring_reminder",
+      "review_request",
+      "unanswered_quote",
+      "winback",
+    ]);
+    expect(data.automationRules.every((r) => r.enabled)).toBe(true);
+    expect(data.automationRules.find((r) => r.type === "winback")?.config.windowDays).toBe(180);
+    expect(data.campaigns.length).toBe(EXPECTED_COUNTS.campaigns);
+    expect(data.campaigns[0].status).toBe("draft");
+    expect(data.measurements.length).toBe(EXPECTED_COUNTS.measurements);
+    expect(data.measurements[0].kind).toBe("fence");
+    // Flow questions: unique keys, choice questions have options, and
+    // every referenced price book key exists.
+    for (const flow of data.instantQuoteFlows) {
+      expect(flow.questions.length).toBeGreaterThanOrEqual(3);
+      const keys = new Set(flow.questions.map((q) => q.key));
+      expect(keys.size).toBe(flow.questions.length);
+      for (const q of flow.questions) {
+        if (q.type === "choice") expect(q.options?.length).toBeGreaterThan(0);
+        for (const opt of q.options ?? []) {
+          if (opt.priceBookKey) {
+            expect(data.priceBookItems.some((i) => i.key === opt.priceBookKey)).toBe(true);
+          }
+        }
+      }
+    }
+    // Seeded instant quotes answer every required question of their
+    // flow, and their leads are source instant_quote.
+    for (const quote of data.instantQuotes) {
+      const flow = data.instantQuoteFlows[quote.flowIndex];
+      for (const q of flow.questions) {
+        if (q.required) expect(quote.answers[q.key]).toBeDefined();
+      }
+      expect(data.instantQuoteLeads[quote.leadIndex].email).toBe(quote.customerEmail);
+    }
     // Phase 6 (price book + job costing).
     expect(data.priceBookItems.length).toBe(EXPECTED_COUNTS.priceBookItems);
     expect(data.jobCostEntries.length).toBe(EXPECTED_COUNTS.jobCostEntries);

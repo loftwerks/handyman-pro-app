@@ -24,16 +24,24 @@ import "dotenv/config";
 import { eq, sql } from "drizzle-orm";
 import {
   auditLog,
+  automationRules,
+  automationRuns,
+  businessFeatureFlags,
   businesses,
   businessSettings,
+  campaignDeliveries,
+  campaigns,
   clientCommunications,
   clientNotes,
   clientProperties,
   clientReviews,
   clients,
   counters,
+  estimateDraftSuggestions,
   estimates,
   estimateTemplates,
+  instantQuoteFlows,
+  instantQuotes,
   invoiceDeliveries,
   invoiceReceipts,
   invoices,
@@ -43,6 +51,7 @@ import {
   jobSignatures,
   jobTimeEntries,
   leads,
+  measurements,
   notificationPreferences,
   notifications,
   payments,
@@ -61,6 +70,10 @@ import {
 } from "../drizzle/schema";
 import { getDb } from "../server/db";
 import { computeEstimateTotals } from "../server/estimates";
+import { computeIndicativeRange } from "../server/instantQuotes";
+import { generateDeterministicSuggestions } from "../server/aiAssist";
+import { computeMeasurement } from "../server/measurements";
+import { FEATURE_FLAG_NAMES } from "../drizzle/schema";
 import { hashPassword } from "../server/_core/passwords";
 import {
   atDay,
@@ -80,7 +93,16 @@ import {
 
 // Tables cleared on every run, children first (portalAccounts has an FK to
 // clients; the rest are cleared in dependency order for safety).
+// Phase 9 children (instantQuotes -> leads/estimates/flows,
+// estimateDraftSuggestions + measurements -> estimates/jobs,
+// campaignDeliveries -> campaigns/clients, automationRuns -> rules)
+// are cleared before their parents.
 const TABLES_TO_CLEAR: { table: any; sqlName: string }[] = [
+  { table: campaignDeliveries, sqlName: "campaignDeliveries" },
+  { table: automationRuns, sqlName: "automationRuns" },
+  { table: instantQuotes, sqlName: "instantQuotes" },
+  { table: estimateDraftSuggestions, sqlName: "estimateDraftSuggestions" },
+  { table: measurements, sqlName: "measurements" },
   { table: invoiceReceipts, sqlName: "invoiceReceipts" },
   { table: invoiceDeliveries, sqlName: "invoiceDeliveries" },
   { table: stripeWebhookEvents, sqlName: "stripeWebhookEvents" },
@@ -115,6 +137,10 @@ const TABLES_TO_CLEAR: { table: any; sqlName: string }[] = [
   { table: businessSettings, sqlName: "businessSettings" },
   { table: invitations, sqlName: "invitations" },
   { table: auditLog, sqlName: "auditLog" },
+  { table: campaigns, sqlName: "campaigns" },
+  { table: automationRules, sqlName: "automationRules" },
+  { table: instantQuoteFlows, sqlName: "instantQuoteFlows" },
+  { table: businessFeatureFlags, sqlName: "businessFeatureFlags" },
   { table: businesses, sqlName: "businesses" },
 ] as const;
 
@@ -213,6 +239,32 @@ async function main(): Promise<void> {
       active: true,
     });
     priceBookIdByKey.set(item.key, result[0].insertId);
+  }
+
+  // --- 2c. Phase 9 instant-quote flows (before estimates: the seeded
+  // quotes reference flows by id). priceBookKey -> id resolved here,
+  // like template line items above.
+  const instantQuoteFlowIds: number[] = [];
+  for (const flow of data.instantQuoteFlows) {
+    const result = await conn.insert(instantQuoteFlows).values({
+      businessId: 1,
+      serviceCategoryId: categoryIds[flow.categoryIndex],
+      name: flow.name,
+      active: flow.active,
+      questions: flow.questions.map((q) => ({
+        ...q,
+        options: q.options?.map((opt) => {
+          const { priceBookKey, ...rest } = opt as typeof opt & { priceBookKey?: string };
+          // Every seeded key exists in the price book; undefined only
+          // if a key is misspelled (the runner would then price from
+          // priceDelta/0 with a note — never silently wrong).
+          return priceBookKey
+            ? { ...rest, priceBookItemId: priceBookIdByKey.get(priceBookKey) }
+            : rest;
+        }),
+      })),
+    });
+    instantQuoteFlowIds.push(result[0].insertId);
   }
 
   // --- 3. Staff users: owner admin + 4 technicians (scrypt passwords). ---
@@ -383,6 +435,23 @@ async function main(): Promise<void> {
     });
   }
 
+  // --- 6e. Phase 9 measurements. Computed values come from the same
+  // pure math the live endpoint uses (server/measurements.ts).
+  for (const m of data.measurements) {
+    const computed = computeMeasurement(m.kind, m.inputs);
+    await conn.insert(measurements).values({
+      businessId: 1,
+      serviceRequestId: requestIds[m.requestIndex],
+      kind: m.kind,
+      label: m.label,
+      inputs: m.inputs,
+      computedAreaSqFt: computed.computedAreaSqFt === null ? null : computed.computedAreaSqFt.toFixed(2),
+      computedQuantity: computed.computedQuantity.toFixed(2),
+      unit: computed.unit,
+      source: m.source,
+    });
+  }
+
   // --- 6d. Phase 5 (CRM): properties, notes, leads, reviews, communications.
   for (const prop of data.clientProperties) {
     await conn.insert(clientProperties).values({
@@ -417,6 +486,54 @@ async function main(): Promise<void> {
       preferredDate: lead.preferredDayOffset === null ? null : atDay(now, lead.preferredDayOffset, 14, 0),
       preferredTimeWindow: lead.preferredTimeWindow,
       status: lead.status,
+    });
+  }
+  // --- 6d2. Phase 9 instant-quote leads + quotes. The indicative
+  // range is COMPUTED here from the flow's price rules (same pure
+  // function the live submit uses) — never hand-written.
+  const instantQuoteLeadIds: number[] = [];
+  for (const lead of data.instantQuoteLeads) {
+    const result = await conn.insert(leads).values({
+      businessId: 1,
+      source: "instant_quote",
+      name: lead.name,
+      email: lead.email,
+      phone: lead.phone,
+      serviceCategoryId: categoryIds[lead.categoryIndex],
+      message: lead.message,
+      status: "new",
+    });
+    instantQuoteLeadIds.push(result[0].insertId);
+  }
+  // Sync price-book lookup for the range math: id -> current price.
+  const seedPriceLookup = new Map<number, { unitPrice: number; active: boolean }>();
+  for (const item of data.priceBookItems) {
+    const id = priceBookIdByKey.get(item.key);
+    if (id !== undefined) seedPriceLookup.set(id, { unitPrice: item.unitPrice, active: true });
+  }
+  for (const quote of data.instantQuotes) {
+    const flowDef = data.instantQuoteFlows[quote.flowIndex];
+    const questions = flowDef.questions.map((q) => ({
+      ...q,
+      options: q.options?.map((opt) => {
+        const { priceBookKey, ...rest } = opt as typeof opt & { priceBookKey?: string };
+        return priceBookKey
+          ? { ...rest, priceBookItemId: priceBookIdByKey.get(priceBookKey) }
+          : rest;
+      }),
+    }));
+    const range = computeIndicativeRange(questions, quote.answers, (id) => seedPriceLookup.get(id) ?? null);
+    await conn.insert(instantQuotes).values({
+      businessId: 1,
+      flowId: instantQuoteFlowIds[quote.flowIndex],
+      leadId: instantQuoteLeadIds[quote.leadIndex],
+      customerName: quote.customerName,
+      customerEmail: quote.customerEmail,
+      customerPhone: quote.customerPhone,
+      answers: quote.answers,
+      indicativeLow: range.low.toFixed(2),
+      indicativeHigh: range.high.toFixed(2),
+      status: "pending_review",
     });
   }
   for (const review of data.reviews) {
@@ -589,6 +706,46 @@ async function main(): Promise<void> {
   await conn.insert(counters).values({
       businessId: 1, name: "invoice", value: 0 });
 
+  // --- 8c. Phase 9 deterministic suggestion on the draft faucet
+  // estimate (EST-DEMO-0001, estimateIds[0]). GENERATED by the
+  // deterministic generator from the estimate's own text — never
+  // hand-written "AI" output. provider 'deterministic', status pending.
+  {
+    const est = data.estimates[0];
+    const text = [
+      est.title,
+      est.customerNotes,
+      est.internalNotes,
+      ...est.items.map((i) => i.description),
+    ]
+      .filter(Boolean)
+      .join("\n");
+    const catalogue = data.priceBookItems.map((item) => ({
+      id: priceBookIdByKey.get(item.key) as number,
+      businessId: 1,
+      type: item.type,
+      name: item.name,
+      description: item.description,
+      unit: item.unit,
+      unitPrice: item.unitPrice.toFixed(2),
+      labourRate: item.labourRate === null ? null : item.labourRate.toFixed(2),
+      markupPercent: item.markupPercent === null ? null : item.markupPercent.toFixed(2),
+      category: item.category,
+      active: true,
+      createdAt: now,
+      updatedAt: now,
+    }));
+    const suggestedItems = generateDeterministicSuggestions(text, catalogue, "Plumbing");
+    await conn.insert(estimateDraftSuggestions).values({
+      businessId: 1,
+      estimateId: estimateIds[0],
+      source: "notes",
+      provider: "deterministic",
+      suggestedItems,
+      status: "pending",
+    });
+  }
+
   // --- 9. Notifications + notification preferences. ---
   const todayJob = requestIds[6]; // "Install new water heater", scheduled today
   const tomorrowJob = requestIds[7]; // "Install ceiling fan", scheduled tomorrow
@@ -628,6 +785,33 @@ async function main(): Promise<void> {
       reminderHoursBefore: 24,
     })),
   ]);
+
+  // --- 9c. Phase 9: automation rules + draft campaign (b1), feature
+  // flags all enabled for both businesses (a missing row also means
+  // enabled — the rows make the default explicit and visible).
+  for (const rule of data.automationRules) {
+    await conn.insert(automationRules).values({
+      businessId: 1,
+      type: rule.type,
+      enabled: rule.enabled,
+      config: rule.config,
+    });
+  }
+  for (const campaign of data.campaigns) {
+    await conn.insert(campaigns).values({
+      businessId: 1,
+      name: campaign.name,
+      tagId: null,
+      subject: campaign.subject,
+      body: campaign.body,
+      status: campaign.status,
+    });
+  }
+  for (const businessId of [1, 2]) {
+    for (const feature of FEATURE_FLAG_NAMES) {
+      await conn.insert(businessFeatureFlags).values({ businessId, feature, enabled: true });
+    }
+  }
 
   // --- 10. Client rollups: totalJobs / totalSpent (paid invoices only). ---
   for (let i = 0; i < clientIds.length; i++) {
@@ -878,6 +1062,16 @@ async function main(): Promise<void> {
     { label: "notifications", table: notifications, sqlName: "notifications" },
     { label: "notificationPreferences", table: notificationPreferences, sqlName: "notificationPreferences" },
     { label: "pushTokens", table: pushTokens, sqlName: "pushTokens" },
+    // Phase 9 — differentiation tables.
+    { label: "businessFeatureFlags", table: businessFeatureFlags, sqlName: "businessFeatureFlags" },
+    { label: "instantQuoteFlows", table: instantQuoteFlows, sqlName: "instantQuoteFlows" },
+    { label: "instantQuotes", table: instantQuotes, sqlName: "instantQuotes" },
+    { label: "estimateDraftSuggestions", table: estimateDraftSuggestions, sqlName: "estimateDraftSuggestions" },
+    { label: "measurements", table: measurements, sqlName: "measurements" },
+    { label: "automationRules", table: automationRules, sqlName: "automationRules" },
+    { label: "automationRuns", table: automationRuns, sqlName: "automationRuns" },
+    { label: "campaigns", table: campaigns, sqlName: "campaigns" },
+    { label: "campaignDeliveries", table: campaignDeliveries, sqlName: "campaignDeliveries" },
   ];
   console.log("[seed] Demo data seeded. Row counts:");
   let mismatch = false;
@@ -912,6 +1106,7 @@ async function main(): Promise<void> {
   console.log(`[seed]   Recurring service ids: ${recurringIds.join(", ")} (weekly lawn care = ${recurringIds[0]})`);
   console.log(`[seed]   Estimate ids: ${estimateIds.join(", ")} (draft/sent/viewed/approved/declined/expired/converted; next number EST-000008)`);
   console.log(`[seed]   Field ops: ${data.timeEntries.length} time entries, ${data.checklistItems.length} checklist items, ${data.signatures.length} signature(s), 0 photos (upload verified live)`);
+  console.log(`[seed]   Phase 9: ${data.instantQuoteFlows.length} instant-quote flows, ${data.instantQuotes.length} pending instant quotes, 1 deterministic suggestion on EST-DEMO-0001, ${data.measurements.length} measurement, ${data.automationRules.length} automation rules (all enabled), ${data.campaigns.length} draft campaign, feature flags all enabled for both businesses`);
 }
 
 // Run only when invoked directly (`pnpm seed` / `tsx scripts/seed-demo.ts`),

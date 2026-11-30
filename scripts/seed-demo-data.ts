@@ -59,13 +59,28 @@ export const EXPECTED_COUNTS = {
   // 2 leads (1 new booking, 1 quoted), 1 review, 3 communications.
   clientProperties: 2,
   clientNotes: 1,
-  leads: 2,
+  leads: 4, // 2 Phase 5 leads + 2 Phase 9 instant-quote leads (source instant_quote)
   clientReviews: 1,
   clientCommunications: 3,
   // Phase 6 (price book + job costing): 19 price book items across
   // the six categories, 5 material cost entries on completed jobs.
   priceBookItems: 19,
   jobCostEntries: 5,
+  // Phase 9 (differentiation): 4 instant-quote flows + 2 pending
+  // instant quotes (b1), 1 deterministic suggestion on a b1 estimate,
+  // 1 fence measurement on a b1 job, 5 automation rules (b1, all
+  // enabled incl. winback 180d), 1 draft campaign (b1), feature flags
+  // all enabled for both businesses (6 x 2). automationRuns and
+  // campaignDeliveries start at 0 — runs/deliveries are created live.
+  businessFeatureFlags: 12,
+  instantQuoteFlows: 4,
+  instantQuotes: 2,
+  estimateDraftSuggestions: 1,
+  measurements: 1,
+  automationRules: 5,
+  automationRuns: 0,
+  campaigns: 1,
+  campaignDeliveries: 0,
 } as const;
 
 export const ESTIMATE_STATUSES = ["draft", "sent", "viewed", "approved", "declined", "expired", "converted"] as const;
@@ -400,6 +415,62 @@ export interface SeedData {
     relatedType: string | null;
     status: "queued" | "sent" | "delivered" | "failed";
   }[];
+  /** Phase 9 (differentiation). Flow questions reference price book
+   * items by `priceBookKey` (resolved to ids by the runner, like
+   * template line items). `instantQuoteLeads` are the leads created by
+   * the two seeded instant quotes (source instant_quote); `instantQuotes`
+   * reference them by index, and their indicative ranges are computed
+   * by the runner from the flow's price rules (never hand-written).
+   * The draft suggestion is GENERATED at seed time by the deterministic
+   * generator (server/aiAssist.ts) from the faucet estimate's text —
+   * never hand-written "AI" output. The measurement's computed values
+   * come from server/measurements.ts. Automation rules are the five
+   * defaults (all enabled, winback 180-day window). */
+  instantQuoteFlows: {
+    name: string;
+    categoryIndex: number;
+    active: boolean;
+    questions: {
+      key: string;
+      label: string;
+      type: "choice" | "number" | "text";
+      options?: { value: string; label: string; priceDelta?: number; priceBookKey?: string }[];
+      required: boolean;
+    }[];
+  }[];
+  instantQuoteLeads: {
+    name: string;
+    email: string;
+    phone: string;
+    categoryIndex: number;
+    message: string;
+  }[];
+  instantQuotes: {
+    flowIndex: number;
+    leadIndex: number;
+    customerName: string;
+    customerEmail: string;
+    customerPhone: string;
+    answers: Record<string, string | number>;
+  }[];
+  automationRules: {
+    type: "unanswered_quote" | "review_request" | "recurring_reminder" | "overdue" | "winback";
+    enabled: boolean;
+    config: { delayDays?: number; windowDays?: number };
+  }[];
+  campaigns: {
+    name: string;
+    subject: string;
+    body: string;
+    status: "draft" | "scheduled" | "sent";
+  }[];
+  measurements: {
+    requestIndex: number;
+    kind: "fence" | "roof" | "lawn" | "driveway" | "other";
+    label: string;
+    inputs: { lengthFt?: number; widthFt?: number; heightFt?: number; perimeterFt?: number; slopeFactor?: number };
+    source: "manual" | "photo" | "satellite";
+  }[];
 }
 
 export function buildSeedData(now: Date): SeedData {
@@ -729,6 +800,105 @@ export function buildSeedData(now: Date): SeedData {
       { clientIndex: 0, channel: "email", direction: "outbound", subject: "Estimate EST-DEMO-0006 sent", body: "Estimate EST-DEMO-0006 (Fix leaking kitchen faucet) sent — queued, email provider pending Phase 2/7.", relatedType: "estimate", status: "queued" },
       { clientIndex: 0, channel: "email", direction: "outbound", subject: "Invoice INV-DEMO-0001 delivered", body: "No email provider configured — delivery queued only, not emailed. Awaiting provider decision (Phase 7).", relatedType: "invoice", status: "queued" },
       { clientIndex: 1, channel: "portal", direction: "inbound", subject: null, body: "Hi, can we move the ceiling fan install to the afternoon?", relatedType: "serviceRequest", status: "sent" },
+    ],
+
+    // Phase 9 (differentiation) — business 1 only.
+    instantQuoteFlows: [
+      {
+        name: "Faucet replacement",
+        categoryIndex: 0,
+        active: true,
+        questions: [
+          { key: "faucet_type", label: "What kind of faucet?", type: "choice", required: true, options: [
+            { value: "standard", label: "Standard faucet", priceDelta: 0 },
+            { value: "premium", label: "Premium brushed-nickel faucet", priceDelta: 120 },
+          ] },
+          { key: "supply_lines", label: "Replace the supply lines too?", type: "choice", required: true, options: [
+            { value: "yes", label: "Yes — replace supply lines", priceBookKey: "faucet-cartridge-kit" },
+            { value: "no", label: "No — keep existing supply lines", priceDelta: 0 },
+          ] },
+          { key: "faucet_count", label: "How many faucets?", type: "number", required: true },
+          { key: "notes", label: "Anything else we should know?", type: "text", required: false },
+        ],
+      },
+      {
+        name: "Ceiling fan install",
+        categoryIndex: 1,
+        active: true,
+        questions: [
+          { key: "fan_supplied", label: "Do you already have the fan?", type: "choice", required: true, options: [
+            { value: "customer", label: "Yes — I already have the fan", priceDelta: 0 },
+            { value: "supply", label: "No — please supply the fan", priceBookKey: "ceiling-fan-52in" },
+          ] },
+          { key: "fan_rated_box", label: "Install a fan-rated ceiling box?", type: "choice", required: false, options: [
+            { value: "yes", label: "Yes — install a fan-rated box", priceDelta: 45 },
+            { value: "no", label: "No — box is already fan-rated", priceDelta: 0 },
+          ] },
+          { key: "rooms", label: "How many fans?", type: "number", required: true },
+        ],
+      },
+      {
+        name: "Room painting",
+        categoryIndex: 3,
+        active: true,
+        questions: [
+          { key: "rooms", label: "How many rooms?", type: "number", required: true },
+          { key: "ceiling", label: "Include the ceilings?", type: "choice", required: true, options: [
+            { value: "yes", label: "Yes — paint ceilings too", priceDelta: 100 },
+            { value: "no", label: "No — walls only", priceDelta: 0 },
+          ] },
+          { key: "paint_supplied", label: "Who supplies the paint?", type: "choice", required: true, options: [
+            { value: "customer", label: "I supply the paint", priceDelta: 0 },
+            { value: "supply", label: "Please supply paint + primer", priceBookKey: "paint-primer" },
+          ] },
+          { key: "notes", label: "Anything else we should know?", type: "text", required: false },
+        ],
+      },
+      {
+        name: "Yard cleanup",
+        categoryIndex: 5,
+        active: true,
+        questions: [
+          { key: "service", label: "What do you need?", type: "choice", required: true, options: [
+            { value: "lawn", label: "Weekly lawn care visit", priceBookKey: "lawn-care-visit" },
+            { value: "cleanup", label: "Full yard cleanup", priceBookKey: "yard-cleanup-labour" },
+          ] },
+          { key: "urgency", label: "How soon?", type: "choice", required: false, options: [
+            { value: "standard", label: "Next available slot", priceDelta: 0 },
+            { value: "urgent", label: "This week (priority scheduling)", priceDelta: 50 },
+          ] },
+          { key: "notes", label: "Anything else we should know?", type: "text", required: false },
+        ],
+      },
+    ],
+    instantQuoteLeads: [
+      { name: "Nia Thompson", email: "nia.thompson@example.com", phone: "(313) 555-0133", categoryIndex: 0, message: "Instant quote via \"Faucet replacement\"." },
+      { name: "Chris Delgado", email: "chris.delgado@example.com", phone: "(248) 555-0166", categoryIndex: 3, message: "Instant quote via \"Room painting\"." },
+    ],
+    instantQuotes: [
+      // Premium faucet ($120) + supply lines from the price book ($75)
+      // = indicative $195–$195 (every question answered).
+      { flowIndex: 0, leadIndex: 0, customerName: "Nia Thompson", customerEmail: "nia.thompson@example.com", customerPhone: "(313) 555-0133",
+        answers: { faucet_type: "premium", supply_lines: "yes", faucet_count: 2, notes: "Master bath faucet also drips." } },
+      // Ceilings ($100) + paint + primer from the price book ($185)
+      // = indicative $285–$285 (every question answered).
+      { flowIndex: 2, leadIndex: 1, customerName: "Chris Delgado", customerEmail: "chris.delgado@example.com", customerPhone: "(248) 555-0166",
+        answers: { rooms: 2, ceiling: "yes", paint_supplied: "supply" } },
+    ],
+    automationRules: [
+      { type: "unanswered_quote", enabled: true, config: { delayDays: 3 } },
+      { type: "review_request", enabled: true, config: { delayDays: 3 } },
+      { type: "recurring_reminder", enabled: true, config: { delayDays: 1 } },
+      { type: "overdue", enabled: true, config: { delayDays: 0 } },
+      { type: "winback", enabled: true, config: { delayDays: 0, windowDays: 180 } },
+    ],
+    campaigns: [
+      { name: "Spring maintenance check-in", subject: "Time for your spring home check-up?", body: "Hi there — spring is a good time to check gutters, outdoor faucets and deck boards before the summer rush. Reply to this message and we'll get you booked in.", status: "draft" },
+    ],
+    measurements: [
+      // Back fence run around Brian Kowalski's deck job (request #2):
+      // 24 ft x 16 ft yard -> 80 linear ft of fence.
+      { requestIndex: 2, kind: "fence", label: "Back fence run", inputs: { lengthFt: 24, widthFt: 16 }, source: "manual" },
     ],
   };
 }

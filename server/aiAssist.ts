@@ -35,6 +35,11 @@ const STOPWORDS = new Set([
   "want", "please", "our", "your", "have", "has", "will", "would",
   "into", "about", "after", "before", "when", "week", "also", "per",
   "fix", "repair", // too generic to match on alone
+  // Generic trade words that appear in half the price book and match
+  // on wording alone (e.g. "replacement" matching a breaker panel on
+  // a faucet job): they only count when paired with a real noun.
+  "replacement", "install", "installation", "labor", "labour",
+  "billable", "service", "standard", "each", "year", "warranty",
 ]);
 
 /** Small synonym map so everyday words match price-book terms. */
@@ -92,13 +97,17 @@ export function matchPriceBookItems(
     if (!item.active) continue;
     const itemTokens = new Set(tokenise(`${item.name} ${item.description ?? ""}`));
     const matched = [...tokens].filter((t) => itemTokens.has(t));
+    // No token match, no suggestion: a bare category overlap (e.g. a
+    // faucet job suggesting a water heater because both are Plumbing)
+    // is noise, not a suggestion. The category only boosts an item
+    // that already matched on wording.
+    if (matched.length === 0) continue;
     let score = matched.length;
     if (item.category && categoryTokens.size > 0) {
       const itemCategoryTokens = new Set(tokenise(item.category));
       const categoryOverlap = [...categoryTokens].filter((t) => itemCategoryTokens.has(t)).length;
       score += categoryOverlap;
     }
-    if (score <= 0) continue;
     if (item.type === "service") score -= 0.5;
     scored.push({ item, score, matchedTokens: matched });
   }
