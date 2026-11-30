@@ -36,6 +36,7 @@ vi.mock("../server/portalDb", () => {
     setResetToken: fn(),
     verifyResetToken: fn(),
     updatePortalPassword: fn(),
+    updatePortalAccountEmail: fn(),
     listPendingResetAccounts: fn(),
   };
 });
@@ -50,6 +51,15 @@ vi.mock("../server/db", () => {
     getInvoices: fn(),
     getInvoiceById: fn(),
     createServiceRequest: fn(),
+    getLeadByServiceRequestId: fn(),
+    createLead: fn(),
+    getJobPhotos: fn(),
+    getClientCommunications: fn(),
+    logCommunication: fn(),
+    getClientCommunicationById: fn(),
+    getReviewByServiceRequestId: fn(),
+    createClientReview: fn(),
+    updateClient: fn(),
   };
 });
 

@@ -92,6 +92,7 @@ vi.mock("../server/db", () => {
     updateServiceRequest: fn(),
     notifyJobAssignment: fn(),
     notifyStatusUpdate: fn(),
+    requestReviewForJob: fn(),
     createJobTimeEntry: fn(),
     getJobTimeEntries: fn(),
     getJobTimeEntryById: fn(),

@@ -175,6 +175,21 @@ describe("invoice PDF generation", () => {
 // Delivery queue / send
 // ---------------------------------------------------------------------------
 
+describe("invoice numbering (Phase 5 fix)", () => {
+  it("parallel generateInvoiceNumber calls return distinct numbers", async () => {
+    // The old count-based generator raced: two simultaneous callers got
+    // the same COUNT(*)+1 and the second insert threw on the unique
+    // invoiceNumber constraint (intermittent invoice-pdf-delivery
+    // failures in parallel full-suite runs). The counters-table
+    // generator must never repeat a number under concurrency.
+    const numbers = await Promise.all(
+      Array.from({ length: 8 }, () => db.generateInvoiceNumber())
+    );
+    expect(new Set(numbers).size).toBe(numbers.length);
+    for (const n of numbers) expect(n).toMatch(/^INV-\d{6}$/);
+  });
+});
+
 describe("invoice delivery queue", () => {
   it("deliverInvoice flips draft -> sent and records a queued (not emailed) delivery", async () => {
     const invoiceId = await makeInvoice({ status: "draft" });
@@ -225,7 +240,11 @@ describe("overdue handling", () => {
     const pastDuePaid = await makeInvoice({ status: "paid", dueDate: daysAgo(1) });
 
     const flipped = await db.markOverdueInvoices();
-    expect(flipped).toContain(pastDueSent);
+    // NOTE: do NOT assert flipped contains pastDueSent. A parallel test
+    // file (scheduler-push-dashboard) runs the scheduler tick, which also
+    // flips overdue invoices — if that tick runs between makeInvoice and
+    // this call, pastDueSent is already overdue and not in this call's
+    // return. The status assertion below verifies the flip either way.
     expect(flipped).not.toContain(futureSent);
     expect(flipped).not.toContain(pastDueDraft);
     expect(flipped).not.toContain(pastDuePaid);
@@ -294,8 +313,16 @@ describe("overdue handling", () => {
 
   it("scheduler tick flips overdue invoices and reports them", async () => {
     const pastDueSent = await makeInvoice({ status: "sent", dueDate: daysAgo(1) });
+    // A parallel test file (scheduler-push-dashboard) also runs the
+    // scheduler tick; if it already flipped this invoice, this tick has
+    // nothing new to report. Only assert the report count when this tick
+    // is the one doing the flip — the status check below verifies the
+    // outcome either way.
+    const wasAlreadyOverdue = (await db.getInvoiceById(pastDueSent))?.status === "overdue";
     const status = await runSchedulerTick();
-    expect(status.invoicesOverdue).toBeGreaterThanOrEqual(1);
+    if (!wasAlreadyOverdue) {
+      expect(status.invoicesOverdue).toBeGreaterThanOrEqual(1);
+    }
     expect((await db.getInvoiceById(pastDueSent))?.status).toBe("overdue");
     const deliveries = await db.getInvoiceDeliveries(pastDueSent);
     expect(deliveries.some((d) => d.type === "reminder")).toBe(true);

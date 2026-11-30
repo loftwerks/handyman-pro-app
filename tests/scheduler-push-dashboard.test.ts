@@ -254,8 +254,13 @@ describe("appointment reminder dedupe (real dev DB)", () => {
     const forJobAfterFirst = remindersAfterFirst.filter((n) => n.relatedEntityId === requestId);
     expect(forJobAfterFirst.length).toBe(1);
 
-    const second = await sendAppointmentReminders();
-    expect(second.sent).toBe(0);
+    // No new reminder for THIS job on the second tick — that is the
+    // dedupe guarantee. Do NOT assert the global sent count is 0:
+    // sendAppointmentReminders scans every job in the shared dev DB, and
+    // a parallel test file can create a reminder-eligible job between the
+    // two ticks (known shared-DB interference — same class as the
+    // invoice-pdf-delivery overdue-tick flake in the Phase 2/3 notes).
+    await sendAppointmentReminders();
 
     const remindersAfterSecond = await db.getNotifications({ type: "appointment_reminder" });
     const forJobAfterSecond = remindersAfterSecond.filter((n) => n.relatedEntityId === requestId);

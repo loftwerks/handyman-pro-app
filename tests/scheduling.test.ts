@@ -134,6 +134,7 @@ vi.mock("../server/db", () => {
     notifyJobAssignment: fn(),
     notifyJobRescheduled: fn(),
     notifyStatusUpdate: fn(),
+    requestReviewForJob: fn(),
   };
 });
 
@@ -853,13 +854,32 @@ describe("schedule.unassigned", () => {
 
 describe("schedule.dispatchBoard", () => {
   it("returns per-technician jobs with lateness, live location, and the queue", async () => {
-    // Mike's 09:00 job is late by board time (now is well past 09:00 ET
-    // for any run after mid-morning; use a 00:01 start to be certain).
-    jobs.get(10)!.scheduledStartTime = "00:01";
-    jobs.get(10)!.scheduledEndTime = "02:00";
+    // Lateness is computed against wall-clock now, so the start must be
+    // safely in the past at ANY time of day. A fixed "00:01" start failed
+    // for runs between 00:00 and 00:01 ET (pre-existing midnight flake —
+    // jobLateness returns not-late when minutesLate <= 0). Use a start
+    // 2h ago and board the date that start falls on, so the job is ~120
+    // min late no matter when the suite runs.
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    const boardDate = new Intl.DateTimeFormat("en-CA", {
+      timeZone: TZ,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(twoHoursAgo);
+    const hhmm = new Intl.DateTimeFormat("en-GB", {
+      timeZone: TZ,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+    jobs.get(10)!.scheduledDate = zonedTimeToUtc(boardDate, "00:00", TZ);
+    jobs.get(11)!.scheduledDate = zonedTimeToUtc(boardDate, "00:00", TZ);
+    jobs.get(10)!.scheduledStartTime = hhmm.format(twoHoursAgo);
+    jobs.get(10)!.scheduledEndTime = hhmm.format(new Date(Date.now() - 60 * 60 * 1000));
     const caller = appRouter.createCaller(ctxFor(adminUser));
-    const board = await caller.schedule.dispatchBoard({ date: todayKey });
-    expect(board.date).toBe(todayKey);
+    const board = await caller.schedule.dispatchBoard({ date: boardDate });
+    expect(board.date).toBe(boardDate);
     expect(board.timezone).toBe(TZ);
     const mike = board.technicians.find((t) => t.technicianId === 7);
     expect(mike?.currentLatitude).toBe("42.33140000");
