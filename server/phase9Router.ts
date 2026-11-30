@@ -598,12 +598,14 @@ export const aiAssistRouter = router({
     }),
 
   /**
-   * HUMAN ACTION: appends the suggested items to the estimate and
-   * recomputes totals server-side. Only from pending, only the owning
-   * business's estimate, and only suggestions linked to an estimate
-   * (service-request suggestions cannot apply to an estimate).
+   * HUMAN ACTION (`applySuggestion` — the name `apply` is reserved by
+   * tRPC and cannot be a procedure name): appends the suggested items
+   * to the estimate and recomputes totals server-side. Only from
+   * pending, only the owning business's estimate, and only suggestions
+   * linked to an estimate (service-request suggestions cannot apply to
+   * an estimate).
    */
-  apply: adminProcedure
+  applySuggestion: adminProcedure
     .input(z.object({ id: z.number() }))
     .mutation(async ({ ctx, input }) => {
       const businessId = ctxBusinessId(ctx);
