@@ -203,6 +203,7 @@ type UserRow = NonNullable<TrpcContext["user"]>;
 
 function makeUser(overrides: Partial<UserRow>): UserRow {
   return {
+    businessId: 1,
     id: 1,
     openId: "admin-openid",
     name: "Owner",
@@ -358,7 +359,7 @@ beforeEach(() => {
   }
   // Defaults: no integration configured, no settings rows, no tokens.
   (db.getBusinessSettings as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(businessSettings);
-  (db.getClientById as unknown as ReturnType<typeof vi.fn>).mockImplementation(async (id: number) =>
+  (db.getClientById as unknown as ReturnType<typeof vi.fn>).mockImplementation(async (_businessId: number, id: number) =>
     id === 1 ? client : null,
   );
   (db.getIntegrationSettings as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(null);
@@ -850,7 +851,7 @@ describe("integration config + status", () => {
   });
 
   it("status is not_configured for every integration with no env and no settings", async () => {
-    const status = await getIntegrationStatus("sendgrid");
+    const status = await getIntegrationStatus(1, "sendgrid");
     expect(status.status).toBe("not_configured");
     expect(status.configured).toBe(false);
     expect(status.liveVerified).toBe(false);
@@ -868,7 +869,7 @@ describe("integration config + status", () => {
       liveVerifiedAt: null,
       lastTestAt: new Date(),
     });
-    const failed = await getIntegrationStatus("sendgrid");
+    const failed = await getIntegrationStatus(1, "sendgrid");
     expect(failed.status).toBe("error");
     expect(failed.lastTestError).toBe("401 Unauthorized");
 
@@ -880,7 +881,7 @@ describe("integration config + status", () => {
       liveVerifiedAt: new Date(),
       lastTestAt: new Date(),
     });
-    const ok = await getIntegrationStatus("sendgrid");
+    const ok = await getIntegrationStatus(1, "sendgrid");
     expect(ok.status).toBe("configured");
     expect(ok.liveVerified).toBe(true);
   });
@@ -907,11 +908,12 @@ describe("testConnection", () => {
       lastTestAt: new Date(),
     });
     const upsert = db.upsertIntegrationSettings as unknown as ReturnType<typeof vi.fn>;
-    const result = await testConnection("sendgrid");
+    const result = await testConnection(1, "sendgrid");
     expect(result.ok).toBe(true);
     expect(result.detail).toContain("SendGrid API key valid");
     expect(result.liveVerifiedAt).not.toBeNull();
     expect(upsert).toHaveBeenCalledWith(
+      1,
       "sendgrid",
       expect.objectContaining({ lastTestStatus: "ok", lastTestError: null }),
     );
@@ -922,11 +924,11 @@ describe("testConnection", () => {
     process.env.SENDGRID_FROM_EMAIL = "office@demo.handyman";
     const { stub } = makeFetchStub(() => jsonResponse(401, { errors: [{ message: "Unauthorized" }] }));
     vi.stubGlobal("fetch", stub);
-    const result = await testConnection("sendgrid");
+    const result = await testConnection(1, "sendgrid");
     expect(result.ok).toBe(false);
     expect(result.status).toBe("error");
     expect(result.liveVerifiedAt).toBeNull();
-    expect((db.upsertIntegrationSettings as unknown as ReturnType<typeof vi.fn>).mock.calls[0][1]).toMatchObject({
+    expect((db.upsertIntegrationSettings as unknown as ReturnType<typeof vi.fn>).mock.calls[0][2]).toMatchObject({
       lastTestStatus: "failed",
     });
   });
@@ -934,7 +936,7 @@ describe("testConnection", () => {
   it("missing env returns not_configured without calling the network", async () => {
     const { stub, calls } = makeFetchStub(() => jsonResponse(200, {}));
     vi.stubGlobal("fetch", stub);
-    const result = await testConnection("twilio");
+    const result = await testConnection(1, "twilio");
     expect(result.ok).toBe(false);
     expect(result.status).toBe("not_configured");
     expect(result.detail).toContain("TWILIO_ACCOUNT_SID");
@@ -946,7 +948,7 @@ describe("testConnection", () => {
     process.env.QUICKBOOKS_CLIENT_SECRET = "csecret";
     const { stub, calls } = makeFetchStub(() => jsonResponse(200, {}));
     vi.stubGlobal("fetch", stub);
-    const result = await testConnection("quickbooks");
+    const result = await testConnection(1, "quickbooks");
     expect(result.ok).toBe(false);
     expect(result.status).toBe("configured");
     expect(result.detail).toContain("OAuth has not been completed");
@@ -961,7 +963,7 @@ describe("testConnection", () => {
     process.env.TWILIO_FROM_NUMBER = "+13135550100";
     const { stub, calls } = makeFetchStub(() => jsonResponse(200, { friendly_name: "Demo Account" }));
     vi.stubGlobal("fetch", stub);
-    const result = await testConnection("twilio");
+    const result = await testConnection(1, "twilio");
     expect(result.ok).toBe(true);
     expect(result.detail).toContain("Demo Account");
     expect(calls[0].url).toBe("https://api.twilio.com/2010-04-01/Accounts/AC123.json");
@@ -973,7 +975,7 @@ describe("testConnection", () => {
       jsonResponse(200, { status: "OK", results: [{ formatted_address: "1600 Amphitheatre Pkwy, Mountain View, CA", geometry: { location: { lat: 37.42, lng: -122.08 } } }] }),
     );
     vi.stubGlobal("fetch", stub);
-    const result = await testConnection("google_maps");
+    const result = await testConnection(1, "google_maps");
     expect(result.ok).toBe(true);
     expect(result.detail).toContain("geocoding works");
   });
@@ -1001,14 +1003,14 @@ describe("QuickBooks sync", () => {
   }
 
   it("returns not_configured when the env is missing (no network, no sync row)", async () => {
-    const result = await syncInvoiceToQuickBooks(11);
+    const result = await syncInvoiceToQuickBooks(1, 11);
     expect(result).toEqual({ synced: false, reason: "not_configured" });
     expect(db.upsertSyncState).not.toHaveBeenCalled();
   });
 
   it("returns oauth_not_completed when env exists but no token is stored", async () => {
     qbEnv();
-    const result = await syncInvoiceToQuickBooks(11);
+    const result = await syncInvoiceToQuickBooks(1, 11);
     expect(result).toEqual({ synced: false, reason: "oauth_not_completed" });
   });
 
@@ -1018,7 +1020,7 @@ describe("QuickBooks sync", () => {
     (db.getInvoiceById as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(invoice);
     const syncRows: { entityType: string; entityId: number; patch: unknown }[] = [];
     (db.upsertSyncState as unknown as ReturnType<typeof vi.fn>).mockImplementation(
-      async (_integration: string, entityType: string, entityId: number, patch: unknown) => {
+      async (_businessId: number, _integration: string, entityType: string, entityId: number, patch: unknown) => {
         syncRows.push({ entityType, entityId, patch });
         return { id: syncRows.length, integration: "quickbooks", entityType, entityId, ...(patch as object) };
       },
@@ -1030,7 +1032,7 @@ describe("QuickBooks sync", () => {
     });
     vi.stubGlobal("fetch", stub);
 
-    const result = await syncInvoiceToQuickBooks(11);
+    const result = await syncInvoiceToQuickBooks(1, 11);
     expect(result).toEqual({ synced: true, providerId: "34" });
     expect(calls.map((c) => c.url)).toEqual([
       "https://sandbox-quickbooks.api.intuit.com/v3/company/9341454758971433/customer?minorversion=75",
@@ -1046,14 +1048,14 @@ describe("QuickBooks sync", () => {
     qbEnv();
     (db.getIntegrationToken as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(tokenRow());
     (db.getSyncState as unknown as ReturnType<typeof vi.fn>).mockImplementation(
-      async (_integration: string, entityType: string, entityId: number) =>
+      async (_businessId: number, _integration: string, entityType: string, entityId: number) =>
         entityType === "invoice" && entityId === 11
           ? { status: "synced", providerId: "34", attempts: 1 }
           : null,
     );
     const { stub, calls } = makeFetchStub(() => jsonResponse(200, {}));
     vi.stubGlobal("fetch", stub);
-    const result = await syncInvoiceToQuickBooks(11);
+    const result = await syncInvoiceToQuickBooks(1, 11);
     expect(result).toEqual({ synced: true, providerId: "34" });
     expect(calls).toHaveLength(0);
   });
@@ -1064,7 +1066,7 @@ describe("QuickBooks sync", () => {
     (db.getInvoiceById as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(invoice);
     const syncRows: { entityType: string; patch: unknown }[] = [];
     (db.upsertSyncState as unknown as ReturnType<typeof vi.fn>).mockImplementation(
-      async (_integration: string, entityType: string, entityId: number, patch: unknown) => {
+      async (_businessId: number, _integration: string, entityType: string, entityId: number, patch: unknown) => {
         syncRows.push({ entityType, patch });
         return { id: 1 };
       },
@@ -1074,7 +1076,7 @@ describe("QuickBooks sync", () => {
       return jsonResponse(400, { Fault: { Error: [{ Message: "Invalid customer" }] } });
     });
     vi.stubGlobal("fetch", stub);
-    const result = await syncInvoiceToQuickBooks(11);
+    const result = await syncInvoiceToQuickBooks(1, 11);
     expect(result.synced).toBe(false);
     expect(result.reason).toBe("error");
     expect(result.error).toContain("400");
@@ -1089,7 +1091,7 @@ describe("QuickBooks sync", () => {
     (db.getPayments as unknown as ReturnType<typeof vi.fn>).mockResolvedValue([
       { id: 5, invoiceId: 11, clientId: 1, amount: "50.00", createdAt: new Date("2026-11-21T00:00:00Z") },
     ]);
-    const result = await syncPaymentToQuickBooks(5);
+    const result = await syncPaymentToQuickBooks(1, 5);
     expect(result.synced).toBe(false);
     expect(result.error).toContain("not synced to QuickBooks yet");
   });
@@ -1101,7 +1103,7 @@ describe("QuickBooks sync", () => {
       { id: 5, invoiceId: 11, clientId: 1, amount: "50.00", createdAt: new Date("2026-11-21T00:00:00Z") },
     ]);
     (db.getSyncState as unknown as ReturnType<typeof vi.fn>).mockImplementation(
-      async (_integration: string, entityType: string) =>
+      async (_businessId: number, _integration: string, entityType: string) =>
         entityType === "invoice"
           ? { status: "synced", providerId: "34" }
           : entityType === "customer"
@@ -1110,7 +1112,7 @@ describe("QuickBooks sync", () => {
     );
     const { stub, calls } = makeFetchStub(() => jsonResponse(200, { Payment: { Id: "56" } }));
     vi.stubGlobal("fetch", stub);
-    const result = await syncPaymentToQuickBooks(5);
+    const result = await syncPaymentToQuickBooks(1, 5);
     expect(result).toEqual({ synced: true, providerId: "56" });
     const body = JSON.parse(calls[0].body ?? "{}");
     expect(body.Line[0].LinkedTxn).toEqual([{ TxnId: "34", TxnType: "Invoice" }]);
@@ -1137,7 +1139,7 @@ describe("delivery paths", () => {
     (db.getEstimateById as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(estimate);
     const { stub, calls } = makeFetchStub(() => jsonResponse(202, {}));
     vi.stubGlobal("fetch", stub);
-    const result = await sendEstimateEmail(3);
+    const result = await sendEstimateEmail(1, 3);
     expect(result).toMatchObject({ sent: false, channel: "email", reason: "not_configured" });
     expect(calls).toHaveLength(0);
     expect(db.updateEstimate).not.toHaveBeenCalled();
@@ -1148,12 +1150,12 @@ describe("delivery paths", () => {
     (db.getEstimateById as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(estimate);
     const { stub, calls } = makeFetchStub(() => jsonResponse(202, {}, { "x-message-id": "msg-9" }));
     vi.stubGlobal("fetch", stub);
-    const result = await sendEstimateEmail(3);
+    const result = await sendEstimateEmail(1, 3);
     expect(result).toMatchObject({ sent: true, channel: "email", providerMessageId: "msg-9" });
     expect(calls[0].url).toBe("https://api.sendgrid.com/v3/mail/send");
-    expect(db.updateEstimate).toHaveBeenCalledWith(3, expect.objectContaining({ deliveryStatus: "sent" }));
+    expect(db.updateEstimate).toHaveBeenCalledWith(1, 3, expect.objectContaining({ deliveryStatus: "sent" }));
     expect(db.createMessageDelivery).toHaveBeenCalledWith(expect.objectContaining({ channel: "email", provider: "sendgrid", status: "queued" }));
-    expect(db.updateMessageDeliveryStatus).toHaveBeenCalledWith(100, expect.objectContaining({ status: "sent", providerMessageId: "msg-9" }));
+    expect(db.updateMessageDeliveryStatus).toHaveBeenCalledWith(1, 100, expect.objectContaining({ status: "sent", providerMessageId: "msg-9" }));
   });
 
   it("sendEstimateEmail records failed + keeps the estimate honest when SendGrid rejects", async () => {
@@ -1161,17 +1163,17 @@ describe("delivery paths", () => {
     (db.getEstimateById as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(estimate);
     const { stub } = makeFetchStub(() => jsonResponse(401, { errors: [{ message: "Unauthorized" }] }));
     vi.stubGlobal("fetch", stub);
-    const result = await sendEstimateEmail(3);
+    const result = await sendEstimateEmail(1, 3);
     expect(result).toMatchObject({ sent: false, channel: "email", reason: "error" });
-    expect(db.updateEstimate).toHaveBeenCalledWith(3, expect.objectContaining({ deliveryStatus: "failed" }));
-    expect(db.updateMessageDeliveryStatus).toHaveBeenCalledWith(100, expect.objectContaining({ status: "failed" }));
+    expect(db.updateEstimate).toHaveBeenCalledWith(1, 3, expect.objectContaining({ deliveryStatus: "failed" }));
+    expect(db.updateMessageDeliveryStatus).toHaveBeenCalledWith(1, 100, expect.objectContaining({ status: "failed" }));
   });
 
   it("sendEstimateEmail reports no_recipient when the client has no email", async () => {
     sendgridEnv();
     (db.getEstimateById as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(estimate);
     (db.getClientById as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({ ...client, email: null });
-    const result = await sendEstimateEmail(3);
+    const result = await sendEstimateEmail(1, 3);
     expect(result).toMatchObject({ sent: false, reason: "no_recipient" });
   });
 
@@ -1185,7 +1187,7 @@ describe("delivery paths", () => {
     });
     const { stub, calls } = makeFetchStub(() => jsonResponse(202, {}, { "x-message-id": "msg-10" }));
     vi.stubGlobal("fetch", stub);
-    const result = await sendInvoiceEmail(7, 11);
+    const result = await sendInvoiceEmail(1, 7, 11);
     expect(result).toMatchObject({ sent: true, channel: "email" });
     const body = JSON.parse(calls[0].body ?? "{}");
     expect(body.attachments[0].filename).toBe("INV-000011.pdf");
@@ -1194,7 +1196,7 @@ describe("delivery paths", () => {
 
   it("sendInvoiceEmail is honestly not_configured with no SendGrid key", async () => {
     (db.getInvoiceById as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(invoice);
-    const result = await sendInvoiceEmail(7, 11);
+    const result = await sendInvoiceEmail(1, 7, 11);
     expect(result).toMatchObject({ sent: false, reason: "not_configured" });
     expect(db.updateInvoiceDeliveryStatus).not.toHaveBeenCalled();
   });
@@ -1220,7 +1222,7 @@ describe("delivery paths", () => {
       return jsonResponse(404, {});
     });
     vi.stubGlobal("fetch", stub);
-    const result = await sendAppointmentReminderChannels(9);
+    const result = await sendAppointmentReminderChannels(1, 9);
     expect(result.sms).toMatchObject({ sent: true, providerMessageId: "SM999" });
     expect(result.email).toMatchObject({ sent: true, providerMessageId: "msg-11" });
     expect(calls.map((c) => c.url)).toEqual([
@@ -1234,7 +1236,7 @@ describe("delivery paths", () => {
   it("appointment reminder is a no-op (null channels) with no providers", async () => {
     const job = { id: 9, clientId: 1, technicianId: null, title: "Job", status: "scheduled", scheduledDate: new Date(), scheduledStartTime: "10:00" };
     (db.getServiceRequestById as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(job);
-    const result = await sendAppointmentReminderChannels(9);
+    const result = await sendAppointmentReminderChannels(1, 9);
     expect(result).toEqual({ sms: null, email: null });
     expect(db.createMessageDelivery).not.toHaveBeenCalled();
   });
@@ -1246,17 +1248,17 @@ describe("delivery paths", () => {
     const job = { id: 9, clientId: 1, technicianId: null, title: "Job", status: "scheduled", scheduledDate: new Date(), scheduledStartTime: "10:00" };
     (db.getServiceRequestById as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(job);
     (db.getNotificationPreferences as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({ appointmentReminders: false });
-    const result = await sendAppointmentReminderChannels(9);
+    const result = await sendAppointmentReminderChannels(1, 9);
     expect(result).toEqual({ sms: null, email: null });
   });
 
   it("Twilio status webhook updates the logged attempt (delivered / failed)", async () => {
     (db.getMessageDeliveryByProviderId as unknown as ReturnType<typeof vi.fn>).mockImplementation(
-      async (sid: string) => (sid === "SM999" ? { id: 100, status: "sent" } : null),
+      async (sid: string) => (sid === "SM999" ? { id: 100, businessId: 1, status: "sent" } : null),
     );
     const updated = await handleTwilioStatusWebhook({ MessageSid: "SM999", MessageStatus: "delivered" });
     expect(updated).toBe(true);
-    expect(db.updateMessageDeliveryStatus).toHaveBeenCalledWith(100, { status: "delivered" });
+    expect(db.updateMessageDeliveryStatus).toHaveBeenCalledWith(1, 100, { status: "delivered" });
     const unknown = await handleTwilioStatusWebhook({ MessageSid: "SM000", MessageStatus: "delivered" });
     expect(unknown).toBe(false);
   });
@@ -1273,11 +1275,11 @@ describe("delivery paths", () => {
     );
   });
 
-  it("Twilio inbound SMS from an unknown number is still logged (clientId null)", async () => {
+  it("Twilio inbound SMS from an unknown number is NOT logged (no business can be determined)", async () => {
     (db.getClientByPhone as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(null);
     const clientId = await handleTwilioInboundSms({ From: "+19995550199", Body: "Hello?", MessageSid: "SM-in-2" });
     expect(clientId).toBeNull();
-    expect(db.createMessageDelivery).toHaveBeenCalledWith(expect.objectContaining({ clientId: null }));
+    expect(db.createMessageDelivery).not.toHaveBeenCalled();
     expect(db.logCommunication).not.toHaveBeenCalled();
   });
 });
@@ -1310,14 +1312,14 @@ describe("integrations router", () => {
   it("updateSettings/getSettings round-trip non-secret settings only", async () => {
     const store = new Map<string, Record<string, unknown>>();
     (db.upsertIntegrationSettings as unknown as ReturnType<typeof vi.fn>).mockImplementation(
-      async (integration: string, data: Record<string, unknown>) => {
+      async (_businessId: number, integration: string, data: Record<string, unknown>) => {
         const row = { integration, enabled: true, ...(store.get(integration) ?? {}), ...data };
         store.set(integration, row);
         return row;
       },
     );
     (db.getIntegrationSettings as unknown as ReturnType<typeof vi.fn>).mockImplementation(
-      async (integration: string) => store.get(integration) ?? null,
+      async (_businessId: number, integration: string) => store.get(integration) ?? null,
     );
     const caller = appRouter.createCaller(makeCtx(adminUser));
     const updated = await caller.integrations.updateSettings({
@@ -1374,7 +1376,7 @@ describe("integrations router", () => {
     const caller = appRouter.createCaller(makeCtx(adminUser));
     const result = await caller.integrations.authUrl({ integration: "quickbooks", state: "s1" });
     expect(result.authUrl).toContain("appcenter.intuit.com");
-    expect(result.authUrl).toContain("state=s1");
+    expect(result.authUrl).toContain("state=1%3As1");
   });
 
   it("syncInvoice via the router returns the honest not_configured result", async () => {
@@ -1390,7 +1392,7 @@ describe("integrations router", () => {
     const caller = appRouter.createCaller(makeCtx(adminUser));
     const rows = await caller.integrations.deliveries({});
     expect(rows).toHaveLength(1);
-    expect((db.listMessageDeliveries as unknown as ReturnType<typeof vi.fn>).mock.calls[0][0]).toEqual({});
+    expect((db.listMessageDeliveries as unknown as ReturnType<typeof vi.fn>).mock.calls[0]).toEqual([1, {}]);
   });
 });
 
@@ -1406,7 +1408,7 @@ describe("existing delivery paths wired to Phase 7", () => {
     const result = await caller.estimates.send({ id: 3 });
     expect(result.status).toBe("sent");
     expect(result.emailDelivery).toMatchObject({ sent: false, reason: "not_configured" });
-    expect(db.sendEstimate).toHaveBeenCalledWith(3);
+    expect(db.sendEstimate).toHaveBeenCalledWith(1, 3);
   });
 
   it("invoices.deliver queues honestly and reports not_configured when SendGrid is absent", async () => {
@@ -1456,10 +1458,10 @@ describe("scheduler reminder tick with Phase 7 legs", () => {
     (db.hasAppointmentReminderToday as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(false);
     (db.notifyAppointmentReminder as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
     (db.getServiceRequestById as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(job);
-    const result = await sendAppointmentReminders();
+    const result = await sendAppointmentReminders(1);
     expect(result.sent).toBe(1);
     expect(result.smsSent).toBe(0);
     expect(result.emailSent).toBe(0);
-    expect(db.notifyAppointmentReminder).toHaveBeenCalledWith(9);
+    expect(db.notifyAppointmentReminder).toHaveBeenCalledWith(1, 9);
   });
 });

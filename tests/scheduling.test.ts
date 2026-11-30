@@ -141,22 +141,22 @@ vi.mock("../server/db", () => {
 const mockedDb = vi.mocked(db);
 
 function installStoreMocks() {
-  mockedDb.getTechnicianByUserId.mockImplementation(async (userId: number) => {
+  mockedDb.getTechnicianByUserId.mockImplementation(async (_businessId: number, userId: number) => {
     if (userId === 5) return { id: 7, userId: 5, name: "Mike Tech" } as never;
     if (userId === 6) return { id: 8, userId: 6, name: "Sara Tech" } as never;
     return undefined;
   });
   mockedDb.getTechnicians.mockImplementation(async () => [...technicians.values()]);
-  mockedDb.getTechnicianById.mockImplementation(async (id: number) => technicians.get(id));
-  mockedDb.getClientById.mockImplementation(async (id: number) => clients.get(id));
+  mockedDb.getTechnicianById.mockImplementation(async (_businessId: number, id: number) => technicians.get(id));
+  mockedDb.getClientById.mockImplementation(async (_businessId: number, id: number) => clients.get(id));
   mockedDb.getBusinessSettings.mockImplementation(async () => ({
     timezone: TZ,
     workingHoursStart: "08:00",
     workingHoursEnd: "18:00",
   }) as never);
 
-  mockedDb.getServiceRequestById.mockImplementation(async (id: number) => jobs.get(id));
-  mockedDb.getServiceRequestsInRange.mockImplementation(async (start: Date, end: Date, technicianId?: number) =>
+  mockedDb.getServiceRequestById.mockImplementation(async (_businessId: number, id: number) => jobs.get(id));
+  mockedDb.getServiceRequestsInRange.mockImplementation(async (_businessId: number, start: Date, end: Date, technicianId?: number) =>
     [...jobs.values()].filter(
       (j) =>
         j.scheduledDate !== null &&
@@ -180,12 +180,12 @@ function installStoreMocks() {
     jobs.set(id, job);
     return id;
   });
-  mockedDb.updateServiceRequest.mockImplementation(async (id: number, data) => {
+  mockedDb.updateServiceRequest.mockImplementation(async (_businessId: number, id: number, data) => {
     const row = jobs.get(id);
     if (row) jobs.set(id, { ...row, ...data });
   });
 
-  mockedDb.getScheduleSlots.mockImplementation(async (filters?: {
+  mockedDb.getScheduleSlots.mockImplementation(async (_businessId: number, filters?: {
     technicianId?: number;
     date?: Date;
     startDate?: Date;
@@ -206,33 +206,34 @@ function installStoreMocks() {
       (a, b) => a.date.getTime() - b.date.getTime() || a.startTime.localeCompare(b.startTime),
     );
   });
-  mockedDb.getScheduleSlotById.mockImplementation(async (id: number) => slots.get(id) ?? null);
+  mockedDb.getScheduleSlotById.mockImplementation(async (_businessId: number, id: number) => slots.get(id) ?? null);
   mockedDb.createScheduleSlot.mockImplementation(async (data) => {
     const id = nextId++;
     slots.set(id, makeSlot({ id, ...data }));
     return id;
   });
-  mockedDb.updateScheduleSlot.mockImplementation(async (id: number, data) => {
+  mockedDb.updateScheduleSlot.mockImplementation(async (_businessId: number, id: number, data) => {
     const row = slots.get(id);
     if (row) slots.set(id, { ...row, ...data });
   });
-  mockedDb.deleteScheduleSlot.mockImplementation(async (id: number) => {
+  mockedDb.deleteScheduleSlot.mockImplementation(async (_businessId: number, id: number) => {
     slots.delete(id);
   });
 
-  mockedDb.notifyJobAssignment.mockImplementation(async (jobId: number, technicianId: number) => {
+  mockedDb.notifyJobAssignment.mockImplementation(async (_businessId: number, jobId: number, technicianId: number) => {
     assignmentNotices.push({ jobId, technicianId });
   });
-  mockedDb.notifyJobRescheduled.mockImplementation(async (jobId: number) => {
+  mockedDb.notifyJobRescheduled.mockImplementation(async (_businessId: number, jobId: number) => {
     rescheduleNotices.push(jobId);
   });
-  mockedDb.notifyStatusUpdate.mockImplementation(async (jobId: number, status: string) => {
+  mockedDb.notifyStatusUpdate.mockImplementation(async (_businessId: number, jobId: number, status: string) => {
     statusNotices.push({ jobId, status });
   });
 }
 
 function makeUser(overrides: Partial<NonNullable<TrpcContext["user"]>>) {
   return {
+    businessId: 1,
     id: 1,
     openId: "admin-openid",
     name: "Owner",

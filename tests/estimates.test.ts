@@ -130,6 +130,7 @@ type UserRow = NonNullable<TrpcContext["user"]>;
 
 function makeUser(overrides: Partial<UserRow>): UserRow {
   return {
+    businessId: 1,
     id: 1,
     openId: "user-openid",
     name: "Test User",
@@ -169,6 +170,7 @@ async function expectCode(promise: Promise<unknown>, code: "UNAUTHORIZED" | "FOR
 
 const draftEstimate = {
   id: 1,
+  businessId: 1,
   estimateNumber: "EST-000001",
   clientId: 1,
   title: "Fix leaking faucet",
@@ -233,6 +235,7 @@ const createInput = {
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(db.getEstimateById).mockResolvedValue(draftEstimate as never);
+  vi.mocked(db.getClientById).mockResolvedValue({ id: 1, businessId: 1, name: "Test Client" } as never);
   vi.mocked(db.getEstimateTemplateById).mockResolvedValue(templateFixture as never);
   vi.mocked(db.generateEstimateNumber).mockResolvedValue("EST-000123");
   vi.mocked(db.createEstimate).mockResolvedValue(7);
@@ -425,6 +428,7 @@ describe("estimates.update / delete — draft only", () => {
     });
     expect(db.updateEstimate).toHaveBeenCalledWith(
       1,
+      1,
       expect.objectContaining({ subtotal: "200.00", total: "212.00" }),
     );
   });
@@ -448,7 +452,7 @@ describe("estimates.update / delete — draft only", () => {
     const { ctx } = makeCtx(adminUser);
     const caller = appRouter.createCaller(ctx);
     await expect(caller.estimates.delete({ id: 1 })).resolves.toBeUndefined();
-    expect(db.deleteEstimate).toHaveBeenCalledWith(1);
+    expect(db.deleteEstimate).toHaveBeenCalledWith(1, 1);
     vi.mocked(db.getEstimateById).mockResolvedValue({ ...draftEstimate, status: "sent" } as never);
     await expectCode(caller.estimates.delete({ id: 1 }), "BAD_REQUEST");
     expect(db.deleteEstimate).toHaveBeenCalledTimes(1);
@@ -460,7 +464,7 @@ describe("estimates.send / markViewed — status guards", () => {
     const { ctx } = makeCtx(adminUser);
     const caller = appRouter.createCaller(ctx);
     await caller.estimates.send({ id: 1 });
-    expect(db.sendEstimate).toHaveBeenCalledWith(1);
+    expect(db.sendEstimate).toHaveBeenCalledWith(1, 1);
   });
 
   it("refuses to send an approved estimate", async () => {
@@ -476,7 +480,7 @@ describe("estimates.send / markViewed — status guards", () => {
     const { ctx } = makeCtx(adminUser);
     const caller = appRouter.createCaller(ctx);
     await caller.estimates.markViewed({ id: 1 });
-    expect(db.markEstimateViewed).toHaveBeenCalledWith(1);
+    expect(db.markEstimateViewed).toHaveBeenCalledWith(1, 1);
   });
 
   it("is idempotent for an already-viewed estimate and refuses a draft", async () => {
@@ -496,7 +500,7 @@ describe("estimates.convert — approved only", () => {
     const { ctx } = makeCtx(adminUser);
     const caller = appRouter.createCaller(ctx);
     await expect(caller.estimates.convert({ id: 1 })).resolves.toEqual({ estimateId: 1, serviceRequestId: 99 });
-    expect(db.convertEstimate).toHaveBeenCalledWith(1);
+    expect(db.convertEstimate).toHaveBeenCalledWith(1, 1);
   });
 
   it("refuses to convert a draft, sent, viewed or declined estimate", async () => {
@@ -516,7 +520,7 @@ describe("estimates.expire / unanswered / remind", () => {
     const { ctx } = makeCtx(adminUser);
     const caller = appRouter.createCaller(ctx);
     await caller.estimates.expire({ id: 1 });
-    expect(db.updateEstimate).toHaveBeenCalledWith(1, expect.objectContaining({ status: "expired" }));
+    expect(db.updateEstimate).toHaveBeenCalledWith(1, 1, expect.objectContaining({ status: "expired" }));
   });
 
   it("refuses to expire a converted estimate", async () => {
@@ -542,7 +546,7 @@ describe("estimates.expire / unanswered / remind", () => {
     const { ctx } = makeCtx(adminUser);
     const caller = appRouter.createCaller(ctx);
     const reminded = await caller.estimates.remind({ id: 1 });
-    expect(db.queueEstimateReminder).toHaveBeenCalledWith(1);
+    expect(db.queueEstimateReminder).toHaveBeenCalledWith(1, 1);
     // No email provider in this test env: the reminder is queued, and
     // the email leg reports that honestly instead of claiming a send.
     expect(reminded).toMatchObject({ sent: true, emailDelivery: { sent: false, reason: "not_configured" } });
@@ -649,8 +653,8 @@ describe("estimates.templates CRUD (admin)", () => {
       expect.objectContaining({ name: "Deck Repair", category: "Carpentry" }),
     );
     await caller.estimates.templates.update({ id: 3, name: "Renamed" });
-    expect(db.updateEstimateTemplate).toHaveBeenCalledWith(3, { name: "Renamed" });
+    expect(db.updateEstimateTemplate).toHaveBeenCalledWith(1, 3, { name: "Renamed" });
     await caller.estimates.templates.delete({ id: 3 });
-    expect(db.deleteEstimateTemplate).toHaveBeenCalledWith(3);
+    expect(db.deleteEstimateTemplate).toHaveBeenCalledWith(1, 3);
   });
 });

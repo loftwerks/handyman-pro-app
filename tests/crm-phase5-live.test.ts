@@ -45,6 +45,7 @@ let otherCompletedJobId = 0;
 function makeStaffCtx(role: "admin" | "technician" = "admin") {
   const user = {
     id: 1,
+    businessId: 1,
     openId: "admin-openid",
     name: "Owner",
     email: "owner@example.com",
@@ -107,6 +108,7 @@ describe.skipIf(!hasDb)("crm — live (real db)", () => {
     expect(conn, "dev DB must be available (DATABASE_URL from .env)").toBeTruthy();
 
     clientId = await db.createClient({
+      businessId: 1,
       name: "Phase5 Test Client",
       email: TEST_EMAIL,
       phone: "(313) 555-0100",
@@ -116,11 +118,12 @@ describe.skipIf(!hasDb)("crm — live (real db)", () => {
       zipCode: "48201",
     });
     portalPassword = "PortalPass123!";
-    await portalDb.createPortalAccount(clientId, TEST_EMAIL, await hashPassword(portalPassword));
+    await portalDb.createPortalAccount(1, clientId, TEST_EMAIL, await hashPassword(portalPassword));
 
-    otherClientId = await db.createClient({ name: "Phase5 Other Client", email: OTHER_EMAIL });
+    otherClientId = await db.createClient({ businessId: 1, name: "Phase5 Other Client", email: OTHER_EMAIL });
 
     openJobId = await db.createServiceRequest({
+      businessId: 1,
       clientId,
       categoryId: null,
       title: "Phase5 open job",
@@ -130,6 +133,7 @@ describe.skipIf(!hasDb)("crm — live (real db)", () => {
       technicianId: null,
     });
     completedJobId = await db.createServiceRequest({
+      businessId: 1,
       clientId,
       categoryId: null,
       title: "Phase5 completed job",
@@ -139,6 +143,7 @@ describe.skipIf(!hasDb)("crm — live (real db)", () => {
       technicianId: null,
     });
     otherCompletedJobId = await db.createServiceRequest({
+      businessId: 1,
       clientId: otherClientId,
       categoryId: null,
       title: "Phase5 other completed job",
@@ -148,12 +153,13 @@ describe.skipIf(!hasDb)("crm — live (real db)", () => {
       technicianId: null,
     });
 
-    const estimateNumber = await db.generateEstimateNumber();
+    const estimateNumber = await db.generateEstimateNumber(1);
     const totals = computeEstimateTotals(
       [{ description: "Test work", quantity: 1, unitPrice: 100 }],
       { taxRatePct: 6 },
     );
     draftEstimateId = await db.createEstimate({
+      businessId: 1,
       estimateNumber,
       clientId,
       title: "Phase5 test estimate",
@@ -167,8 +173,9 @@ describe.skipIf(!hasDb)("crm — live (real db)", () => {
       status: "draft",
     });
 
-    const invoiceNumber = await db.generateInvoiceNumber();
+    const invoiceNumber = await db.generateInvoiceNumber(1);
     draftInvoiceId = await db.createInvoice({
+      businessId: 1,
       invoiceNumber,
       clientId,
       items: [{ description: "Test work", quantity: 1, unitPrice: 100, total: 100 }],
@@ -269,6 +276,7 @@ describe.skipIf(!hasDb)("crm — live (real db)", () => {
     const caller = appRouter.createCaller(ctx);
     // Completion gate: a signature is required before a job completes.
     await db.createJobSignature({
+      businessId: 1,
       jobId: openJobId,
       signerName: "Phase5 Test Client",
       signatureData: '<svg xmlns="http://www.w3.org/2000/svg"><path d="M1 1 L2 2"/></svg>',
@@ -337,7 +345,7 @@ describe.skipIf(!hasDb)("crm — live (real db)", () => {
     });
     expect(result.created).toBe(1);
     expect(result.skipped).toBe(1);
-    const fresh = await db.getClientByEmail(`fresh-${RUN_ID}@example.com`);
+    const fresh = await db.getClientByEmail(1, `fresh-${RUN_ID}@example.com`);
     expect(fresh).not.toBeNull();
     const conn = await db.getDb();
     if (fresh) await conn!.delete(clients).where(eq(clients.id, fresh.id));
@@ -347,12 +355,13 @@ describe.skipIf(!hasDb)("crm — live (real db)", () => {
     const { ctx } = makeStaffCtx();
     const caller = appRouter.createCaller(ctx);
     const { leadId } = await caller.booking.submit({
+      businessSlug: "handypro-demo-co",
       name: "Live Booker",
       email: `live-booker-${RUN_ID}@example.com`,
       serviceId: 1,
       preferredWindow: "Morning",
     });
-    const lead = await db.getLeadById(leadId);
+    const lead = await db.getLeadById(1, leadId);
     expect(lead?.source).toBe("booking");
     expect(lead?.preferredTimeWindow).toBe("Morning");
     const conn = await db.getDb();

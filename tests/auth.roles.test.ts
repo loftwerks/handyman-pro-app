@@ -152,6 +152,7 @@ type UserRow = NonNullable<TrpcContext["user"]>;
 
 function makeUser(overrides: Partial<UserRow>): UserRow {
   return {
+    businessId: 1,
     id: 1,
     openId: "user-openid",
     name: "Test User",
@@ -231,13 +232,13 @@ const otherNotification = { ...ownNotification, id: 21, recipientId: 99 };
 
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.mocked(db.getTechnicianByUserId).mockImplementation(async (userId: number) =>
+  vi.mocked(db.getTechnicianByUserId).mockImplementation(async (_businessId: number, userId: number) =>
     userId === 5 ? (techRow as never) : undefined,
   );
-  vi.mocked(db.getServiceRequests).mockImplementation(async (filters?: { technicianId?: number }) =>
+  vi.mocked(db.getServiceRequests).mockImplementation(async (_businessId: number, filters?: { technicianId?: number }) =>
     filters?.technicianId === 7 ? [ownRequest as never] : [ownRequest as never, otherRequest as never],
   );
-  vi.mocked(db.getServiceRequestById).mockImplementation(async (id: number) =>
+  vi.mocked(db.getServiceRequestById).mockImplementation(async (_businessId: number, id: number) =>
     id === 10 ? (ownRequest as never) : (otherRequest as never),
   );
   vi.mocked(db.getServiceRequestsByDate).mockResolvedValue([ownRequest as never, otherRequest as never]);
@@ -249,11 +250,11 @@ beforeEach(() => {
     workingHoursStart: "08:00",
     workingHoursEnd: "18:00",
   } as never);
-  vi.mocked(db.getTechnicianById).mockImplementation(async (id: number) =>
+  vi.mocked(db.getTechnicianById).mockImplementation(async (_businessId: number, id: number) =>
     id === 7 ? (techRow as never) : undefined,
   );
   vi.mocked(db.getNotifications).mockResolvedValue([ownNotification as never]);
-  vi.mocked(db.getNotificationById).mockImplementation(async (id: number) =>
+  vi.mocked(db.getNotificationById).mockImplementation(async (_businessId: number, id: number) =>
     id === 20 ? (ownNotification as never) : (otherNotification as never),
   );
   vi.mocked(db.getPushTokenByToken).mockResolvedValue(undefined);
@@ -279,6 +280,8 @@ describe("auth roles — unauthenticated access", () => {
       "booking.services",
       "booking.submit",
       "system.health",
+      "tenancy.signup",
+      "tenancy.acceptInvite",
     ]);
     const paths = Object.keys(appRouter._def.procedures).filter((p) => !publicPaths.has(p));
 
@@ -383,9 +386,9 @@ describe("auth roles — admin-only mutations", () => {
     const caller = appRouter.createCaller(ctx);
     vi.mocked(db.createClient).mockResolvedValue(42);
     await expect(caller.clients.create({ name: "New Client" })).resolves.toBe(42);
-    expect(db.createClient).toHaveBeenCalledWith({ name: "New Client" });
+    expect(db.createClient).toHaveBeenCalledWith(expect.objectContaining({ name: "New Client", businessId: 1 }));
     await expect(caller.settings.update({ businessName: "New Name" })).resolves.toBeUndefined();
-    expect(db.upsertBusinessSettings).toHaveBeenCalledWith({ businessName: "New Name" });
+    expect(db.upsertBusinessSettings).toHaveBeenCalledWith(1, { businessName: "New Name" });
   });
 });
 
@@ -405,7 +408,7 @@ describe("auth roles — technician scoping", () => {
     const { ctx } = makeCtx(techUser);
     const caller = appRouter.createCaller(ctx);
     const result = await caller.requests.list();
-    expect(db.getServiceRequests).toHaveBeenCalledWith({ technicianId: 7 });
+    expect(db.getServiceRequests).toHaveBeenCalledWith(1, { technicianId: 7 });
     expect(result).toEqual([ownRequest]);
   });
 
@@ -438,7 +441,7 @@ describe("auth roles — technician scoping", () => {
       estimatedCost: "1.00",
     });
     expect(db.updateServiceRequest).toHaveBeenCalledTimes(1);
-    const [, data] = vi.mocked(db.updateServiceRequest).mock.calls[0] as [number, Record<string, unknown>];
+    const [, , data] = vi.mocked(db.updateServiceRequest).mock.calls[0] as [number, number, Record<string, unknown>];
     expect(data).toMatchObject({ status: "in_progress", actualCost: "120.00", completionNotes: "Fixed" });
     expect(data).not.toHaveProperty("title");
     expect(data).not.toHaveProperty("technicianId");
@@ -458,6 +461,7 @@ describe("auth roles — technician scoping", () => {
     const caller = appRouter.createCaller(ctx);
     await caller.requests.update({ id: 10, title: "Retitled", technicianId: 7, status: "scheduled" });
     expect(db.updateServiceRequest).toHaveBeenCalledWith(
+      1,
       10,
       expect.objectContaining({ title: "Retitled", technicianId: 7 }),
     );
@@ -469,7 +473,7 @@ describe("auth roles — technician scoping", () => {
     await expect(
       caller.technicians.updateLocation({ id: 7, latitude: "42.3", longitude: "-83.0" }),
     ).resolves.toBeUndefined();
-    expect(db.updateTechnicianLocation).toHaveBeenCalledWith(7, "42.3", "-83.0");
+    expect(db.updateTechnicianLocation).toHaveBeenCalledWith(1, 7, "42.3", "-83.0");
     await expectCode(
       caller.technicians.updateLocation({ id: 99, latitude: "42.3", longitude: "-83.0" }),
       "FORBIDDEN",
@@ -492,17 +496,18 @@ describe("auth roles — technician scoping", () => {
     const caller = appRouter.createCaller(ctx);
     await caller.notifications.list({ recipientType: "client", recipientId: 1 });
     expect(db.getNotifications).toHaveBeenCalledWith(
+      1,
       expect.objectContaining({ recipientType: "technician", recipientId: 7 }),
     );
     await expect(caller.notifications.get({ id: 20 })).resolves.toEqual(ownNotification);
     await expectCode(caller.notifications.get({ id: 21 }), "FORBIDDEN");
     await caller.notifications.unreadCount({ recipientType: "client", recipientId: 1 });
-    expect(db.getUnreadNotificationCount).toHaveBeenCalledWith("technician", 7);
+    expect(db.getUnreadNotificationCount).toHaveBeenCalledWith(1, "technician", 7);
     await caller.notifications.markRead({ id: 20 });
-    expect(db.markNotificationRead).toHaveBeenCalledWith(20);
+    expect(db.markNotificationRead).toHaveBeenCalledWith(1, 20);
     await expectCode(caller.notifications.markRead({ id: 21 }), "FORBIDDEN");
     await caller.notifications.markAllRead({ recipientType: "client", recipientId: 1 });
-    expect(db.markAllNotificationsRead).toHaveBeenCalledWith("technician", 7);
+    expect(db.markAllNotificationsRead).toHaveBeenCalledWith(1, "technician", 7);
   });
 
   it("technician pushTokens.register is forced to their own recipient", async () => {
@@ -514,12 +519,15 @@ describe("auth roles — technician scoping", () => {
       token: "ExponentPushToken[abc]",
       platform: "android",
     });
-    expect(db.registerPushToken).toHaveBeenCalledWith({
-      recipientType: "technician",
-      recipientId: 7,
-      token: "ExponentPushToken[abc]",
-      platform: "android",
-    });
+    expect(db.registerPushToken).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({
+        recipientType: "technician",
+        recipientId: 7,
+        token: "ExponentPushToken[abc]",
+        platform: "android",
+      }),
+    );
   });
 
   it("notification delete and preference writes are self-scoped, not admin-only", async () => {
@@ -527,7 +535,7 @@ describe("auth roles — technician scoping", () => {
     const caller = appRouter.createCaller(ctx);
     // Own notification: allowed. Someone else's: forbidden.
     await expect(caller.notifications.delete({ id: 20 })).resolves.toBeUndefined();
-    expect(db.deleteNotification).toHaveBeenCalledWith(20);
+    expect(db.deleteNotification).toHaveBeenCalledWith(1, 20);
     await expectCode(caller.notifications.delete({ id: 21 }), "FORBIDDEN");
     expect(db.deleteNotification).toHaveBeenCalledTimes(1);
     // Preference write for another recipient is forced to the caller's own scope.
@@ -536,7 +544,7 @@ describe("auth roles — technician scoping", () => {
       recipientId: 1,
       reminderHoursBefore: 6,
     });
-    expect(db.upsertNotificationPreferences).toHaveBeenCalledWith("technician", 7, {
+    expect(db.upsertNotificationPreferences).toHaveBeenCalledWith(1, "technician", 7, {
       reminderHoursBefore: 6,
     });
   });
@@ -561,7 +569,7 @@ describe("auth roles — technician scoping", () => {
     const { ctx } = makeCtx(techUser);
     const caller = appRouter.createCaller(ctx);
     await caller.schedule.list();
-    expect(db.getScheduleSlots).toHaveBeenCalledWith(expect.objectContaining({ technicianId: 7 }));
+    expect(db.getScheduleSlots).toHaveBeenCalledWith(1, expect.objectContaining({ technicianId: 7 }));
   });
 
   it("admin notifications are unscoped", async () => {
@@ -569,6 +577,7 @@ describe("auth roles — technician scoping", () => {
     const caller = appRouter.createCaller(ctx);
     await caller.notifications.list({ recipientType: "client", recipientId: 1 });
     expect(db.getNotifications).toHaveBeenCalledWith(
+      1,
       expect.objectContaining({ recipientType: "client", recipientId: 1 }),
     );
     await expect(caller.notifications.get({ id: 21 })).resolves.toEqual(otherNotification);

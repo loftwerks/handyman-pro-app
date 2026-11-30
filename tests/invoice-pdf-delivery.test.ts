@@ -54,8 +54,9 @@ async function cleanupTestRows() {
 }
 
 async function makeInvoice(overrides: Record<string, unknown> = {}) {
-  const invoiceNumber = await db.generateInvoiceNumber();
+  const invoiceNumber = await db.generateInvoiceNumber(1);
   const id = await db.createInvoice({
+    businessId: 1,
     invoiceNumber,
     clientId,
     items: [{ description: "Test repair", quantity: 1, unitPrice: 100, total: 100 }],
@@ -78,7 +79,7 @@ function daysAgo(n: number): Date {
 beforeAll(async () => {
   const conn = await db.getDb();
   expect(conn, "dev DB must be available (DATABASE_URL from .env)").toBeTruthy();
-  clientId = await db.createClient({ name: TEST_CLIENT_NAME, email: "phase2-invoicing@example.com" });
+  clientId = await db.createClient({ businessId: 1, name: TEST_CLIENT_NAME, email: "phase2-invoicing@example.com" });
 });
 
 afterAll(async () => {
@@ -183,7 +184,7 @@ describe("invoice numbering (Phase 5 fix)", () => {
     // failures in parallel full-suite runs). The counters-table
     // generator must never repeat a number under concurrency.
     const numbers = await Promise.all(
-      Array.from({ length: 8 }, () => db.generateInvoiceNumber())
+      Array.from({ length: 8 }, () => db.generateInvoiceNumber(1))
     );
     expect(new Set(numbers).size).toBe(numbers.length);
     for (const n of numbers) expect(n).toMatch(/^INV-\d{6}$/);
@@ -193,14 +194,14 @@ describe("invoice numbering (Phase 5 fix)", () => {
 describe("invoice delivery queue", () => {
   it("deliverInvoice flips draft -> sent and records a queued (not emailed) delivery", async () => {
     const invoiceId = await makeInvoice({ status: "draft" });
-    const result = await db.deliverInvoice(invoiceId);
+    const result = await db.deliverInvoice(1, invoiceId);
 
     expect(result.status).toBe("queued");
     expect(result.fileName).toBe(result.invoice.invoiceNumber + ".pdf");
     expect(Buffer.from(result.pdfBase64, "base64").toString("latin1").startsWith("%PDF-1.4")).toBe(true);
     expect(result.invoice.status).toBe("sent");
 
-    const deliveries = await db.getInvoiceDeliveries(invoiceId);
+    const deliveries = await db.getInvoiceDeliveries(1, invoiceId);
     expect(deliveries.length).toBe(1);
     createdDeliveryIds.push(deliveries[0].id);
     expect(deliveries[0].type).toBe("invoice");
@@ -212,19 +213,19 @@ describe("invoice delivery queue", () => {
 
   it("re-delivering a sent invoice adds another queued row and leaves status sent", async () => {
     const invoiceId = await makeInvoice({ status: "draft" });
-    await db.deliverInvoice(invoiceId);
-    const second = await db.deliverInvoice(invoiceId);
+    await db.deliverInvoice(1, invoiceId);
+    const second = await db.deliverInvoice(1, invoiceId);
     expect(second.invoice.status).toBe("sent");
-    const deliveries = await db.getInvoiceDeliveries(invoiceId);
+    const deliveries = await db.getInvoiceDeliveries(1, invoiceId);
     expect(deliveries.length).toBe(2);
     for (const d of deliveries) createdDeliveryIds.push(d.id);
   });
 
   it("refuses to deliver paid or cancelled invoices", async () => {
     const paidId = await makeInvoice({ status: "paid" });
-    await expect(db.deliverInvoice(paidId)).rejects.toThrow(/already paid/);
+    await expect(db.deliverInvoice(1, paidId)).rejects.toThrow(/already paid/);
     const cancelledId = await makeInvoice({ status: "cancelled" });
-    await expect(db.deliverInvoice(cancelledId)).rejects.toThrow(/cancelled/);
+    await expect(db.deliverInvoice(1, cancelledId)).rejects.toThrow(/cancelled/);
   });
 });
 
@@ -239,7 +240,7 @@ describe("overdue handling", () => {
     const pastDueDraft = await makeInvoice({ status: "draft", dueDate: daysAgo(1) });
     const pastDuePaid = await makeInvoice({ status: "paid", dueDate: daysAgo(1) });
 
-    const flipped = await db.markOverdueInvoices();
+    const flipped = await db.markOverdueInvoices(1);
     // NOTE: do NOT assert flipped contains pastDueSent. A parallel test
     // file (scheduler-push-dashboard) runs the scheduler tick, which also
     // flips overdue invoices — if that tick runs between makeInvoice and
@@ -249,27 +250,27 @@ describe("overdue handling", () => {
     expect(flipped).not.toContain(pastDueDraft);
     expect(flipped).not.toContain(pastDuePaid);
 
-    expect((await db.getInvoiceById(pastDueSent))?.status).toBe("overdue");
-    expect((await db.getInvoiceById(futureSent))?.status).toBe("sent");
-    expect((await db.getInvoiceById(pastDueDraft))?.status).toBe("draft");
-    expect((await db.getInvoiceById(pastDuePaid))?.status).toBe("paid");
+    expect((await db.getInvoiceById(1, pastDueSent))?.status).toBe("overdue");
+    expect((await db.getInvoiceById(1, futureSent))?.status).toBe("sent");
+    expect((await db.getInvoiceById(1, pastDueDraft))?.status).toBe("draft");
+    expect((await db.getInvoiceById(1, pastDuePaid))?.status).toBe("paid");
 
-    const overdue = await db.getOverdueInvoices();
+    const overdue = await db.getOverdueInvoices(1);
     expect(overdue.map((i) => i.id)).toContain(pastDueSent);
   });
 
   it("queues an overdue reminder once per day, and rejects non-overdue invoices", async () => {
     const overdueId = await makeInvoice({ status: "overdue", dueDate: daysAgo(2) });
-    const first = await db.queueOverdueReminder(overdueId);
+    const first = await db.queueOverdueReminder(1, overdueId);
     expect(first.queued).toBe(true);
     if (first.deliveryId) createdDeliveryIds.push(first.deliveryId);
 
-    const second = await db.queueOverdueReminder(overdueId);
+    const second = await db.queueOverdueReminder(1, overdueId);
     expect(second.queued).toBe(false);
     expect(second.reason).toMatch(/already queued today/);
 
     const sentId = await makeInvoice({ status: "sent", dueDate: daysAgo(1) });
-    await expect(db.queueOverdueReminder(sentId)).rejects.toThrow(/must be overdue/);
+    await expect(db.queueOverdueReminder(1, sentId)).rejects.toThrow(/must be overdue/);
   });
 
   it("respects the configured reminder cadence (days since last reminder)", async () => {
@@ -277,6 +278,7 @@ describe("overdue handling", () => {
     // A reminder went out 10 days ago: with the default 7-day cadence a
     // new one is due; with a 30-day cadence it is not.
     const oldReminderId = await db.createInvoiceDelivery({
+      businessId: 1,
       invoiceId: overdueId,
       channel: "email",
       type: "reminder",
@@ -287,27 +289,27 @@ describe("overdue handling", () => {
     } as never);
     createdDeliveryIds.push(oldReminderId);
 
-    const originalDays = await db.getOverdueReminderDays();
+    const originalDays = await db.getOverdueReminderDays(1);
     expect(originalDays).toBe(7);
     try {
-      await db.upsertBusinessSettings({ overdueReminderDays: 30 });
-      expect(await db.getOverdueReminderDays()).toBe(30);
+      await db.upsertBusinessSettings(1, { overdueReminderDays: 30 });
+      expect(await db.getOverdueReminderDays(1)).toBe(30);
       // Cadence is per-invoice: this invoice was reminded 10 days ago,
       // inside the 30-day window, so it must NOT get another reminder.
       // (Other overdue invoices in the shared dev DB may still qualify —
       // assert on this invoice's rows only.)
-      await db.processOverdueInvoices();
-      expect((await db.getInvoiceDeliveries(overdueId)).filter((d) => d.type === "reminder").length).toBe(1);
+      await db.processOverdueInvoices(1);
+      expect((await db.getInvoiceDeliveries(1, overdueId)).filter((d) => d.type === "reminder").length).toBe(1);
 
-      await db.upsertBusinessSettings({ overdueReminderDays: 7 });
-      await db.processOverdueInvoices();
-      const reminders = (await db.getInvoiceDeliveries(overdueId)).filter((d) => d.type === "reminder");
+      await db.upsertBusinessSettings(1, { overdueReminderDays: 7 });
+      await db.processOverdueInvoices(1);
+      const reminders = (await db.getInvoiceDeliveries(1, overdueId)).filter((d) => d.type === "reminder");
       expect(reminders.length).toBe(2);
       for (const d of reminders) {
         if (!createdDeliveryIds.includes(d.id)) createdDeliveryIds.push(d.id);
       }
     } finally {
-      await db.upsertBusinessSettings({ overdueReminderDays: 7 });
+      await db.upsertBusinessSettings(1, { overdueReminderDays: 7 });
     }
   });
 
@@ -318,18 +320,18 @@ describe("overdue handling", () => {
     // nothing new to report. Only assert the report count when this tick
     // is the one doing the flip — the status check below verifies the
     // outcome either way.
-    const wasAlreadyOverdue = (await db.getInvoiceById(pastDueSent))?.status === "overdue";
+    const wasAlreadyOverdue = (await db.getInvoiceById(1, pastDueSent))?.status === "overdue";
     const status = await runSchedulerTick();
     if (!wasAlreadyOverdue) {
       expect(status.invoicesOverdue).toBeGreaterThanOrEqual(1);
     }
-    expect((await db.getInvoiceById(pastDueSent))?.status).toBe("overdue");
-    const deliveries = await db.getInvoiceDeliveries(pastDueSent);
+    expect((await db.getInvoiceById(1, pastDueSent))?.status).toBe("overdue");
+    const deliveries = await db.getInvoiceDeliveries(1, pastDueSent);
     expect(deliveries.some((d) => d.type === "reminder")).toBe(true);
     for (const d of deliveries) {
       if (!createdDeliveryIds.includes(d.id)) createdDeliveryIds.push(d.id);
     }
-    const stats = await db.getDashboardStats();
+    const stats = await db.getDashboardStats(1);
     expect(stats.overdueInvoices).toBeGreaterThanOrEqual(1);
     expect(parseFloat(stats.overdueTotal)).toBeGreaterThan(0);
   });
@@ -342,10 +344,11 @@ describe("overdue handling", () => {
 describe("receipts and client counters", () => {
   it("creates one receipt per completed payment and increments totalSpent once, even on retry", async () => {
     const invoiceId = await makeInvoice({ status: "sent", total: "100.00", subtotal: "100.00" });
-    const before = await db.getClientById(clientId);
+    const before = await db.getClientById(1, clientId);
     const beforeSpent = parseFloat(before?.totalSpent ?? "0");
 
     const paymentId = await db.createPayment({
+      businessId: 1,
       invoiceId,
       clientId,
       amount: "100.00",
@@ -355,35 +358,36 @@ describe("receipts and client counters", () => {
     });
     createdPaymentIds.push(paymentId);
 
-    await db.notifyPaymentConfirmation(invoiceId, paymentId);
-    const receipts = await db.getInvoiceReceipts(invoiceId);
+    await db.notifyPaymentConfirmation(1, invoiceId, paymentId);
+    const receipts = await db.getInvoiceReceipts(1, invoiceId);
     expect(receipts.length).toBe(1);
     createdReceiptIds.push(receipts[0].id);
     expect(receipts[0].receiptNumber).toBe(`RCP-${String(paymentId).padStart(6, "0")}`);
     expect(receipts[0].amount).toBe("100.00");
 
-    const afterFirst = await db.getClientById(clientId);
+    const afterFirst = await db.getClientById(1, clientId);
     expect(parseFloat(afterFirst?.totalSpent ?? "0")).toBeCloseTo(beforeSpent + 100, 2);
 
     // Retried completion: same payment, same invoice — no second receipt,
     // no second totalSpent increment.
-    await db.notifyPaymentConfirmation(invoiceId, paymentId);
-    expect((await db.getInvoiceReceipts(invoiceId)).length).toBe(1);
-    const afterRetry = await db.getClientById(clientId);
+    await db.notifyPaymentConfirmation(1, invoiceId, paymentId);
+    expect((await db.getInvoiceReceipts(1, invoiceId)).length).toBe(1);
+    const afterRetry = await db.getClientById(1, clientId);
     expect(parseFloat(afterRetry?.totalSpent ?? "0")).toBeCloseTo(beforeSpent + 100, 2);
 
     // The receipt PDF renders from the receipt row.
-    const { pdf, fileName } = await db.buildReceiptPdf(receipts[0].id);
+    const { pdf, fileName } = await db.buildReceiptPdf(1, receipts[0].id);
     expect(fileName).toBe(receipts[0].receiptNumber + ".pdf");
     expect(pdf.toString("latin1")).toContain(receipts[0].receiptNumber);
   });
 
   it("reconciles an earlier partial payment when the invoice completes", async () => {
     const invoiceId = await makeInvoice({ status: "sent", total: "100.00", subtotal: "100.00" });
-    const before = await db.getClientById(clientId);
+    const before = await db.getClientById(1, clientId);
     const beforeSpent = parseFloat(before?.totalSpent ?? "0");
 
     const partialId = await db.createPayment({
+      businessId: 1,
       invoiceId,
       clientId,
       amount: "40.00",
@@ -392,6 +396,7 @@ describe("receipts and client counters", () => {
       processedAt: new Date(),
     });
     const finalId = await db.createPayment({
+      businessId: 1,
       invoiceId,
       clientId,
       amount: "60.00",
@@ -402,17 +407,18 @@ describe("receipts and client counters", () => {
     createdPaymentIds.push(partialId, finalId);
 
     // Completion fires once, for the final payment — both payments get receipts.
-    await db.notifyPaymentConfirmation(invoiceId, finalId);
-    const receipts = await db.getInvoiceReceipts(invoiceId);
+    await db.notifyPaymentConfirmation(1, invoiceId, finalId);
+    const receipts = await db.getInvoiceReceipts(1, invoiceId);
     expect(receipts.map((r) => r.paymentId).sort()).toEqual([partialId, finalId].sort());
     for (const r of receipts) createdReceiptIds.push(r.id);
-    const after = await db.getClientById(clientId);
+    const after = await db.getClientById(1, clientId);
     expect(parseFloat(after?.totalSpent ?? "0")).toBeCloseTo(beforeSpent + 100, 2);
   });
 
   it("does not create a receipt for a pending payment", async () => {
     const invoiceId = await makeInvoice({ status: "sent" });
     const paymentId = await db.createPayment({
+      businessId: 1,
       invoiceId,
       clientId,
       amount: "100.00",
@@ -420,35 +426,37 @@ describe("receipts and client counters", () => {
       status: "pending",
     });
     createdPaymentIds.push(paymentId);
-    await db.notifyPaymentConfirmation(invoiceId, paymentId);
-    expect(await db.getInvoiceReceipts(invoiceId)).toEqual([]);
+    await db.notifyPaymentConfirmation(1, invoiceId, paymentId);
+    expect(await db.getInvoiceReceipts(1, invoiceId)).toEqual([]);
   });
 
   it("increments totalJobs exactly once per job completion", async () => {
-    const before = await db.getClientById(clientId);
+    const before = await db.getClientById(1, clientId);
     const beforeJobs = before?.totalJobs ?? 0;
 
     const requestId = await db.createServiceRequest({
+      businessId: 1,
       clientId,
       title: "Phase2 Counter Test Job",
       status: "scheduled",
     });
     createdRequestIds.push(requestId);
 
-    await db.updateServiceRequest(requestId, { status: "completed" });
-    expect((await db.getClientById(clientId))?.totalJobs).toBe(beforeJobs + 1);
+    await db.updateServiceRequest(1, requestId, { status: "completed" });
+    expect((await db.getClientById(1, clientId))?.totalJobs).toBe(beforeJobs + 1);
 
     // Re-saving an already-completed job must not count again.
-    await db.updateServiceRequest(requestId, { status: "completed", notes: "touched again" });
-    expect((await db.getClientById(clientId))?.totalJobs).toBe(beforeJobs + 1);
+    await db.updateServiceRequest(1, requestId, { status: "completed", notes: "touched again" });
+    expect((await db.getClientById(1, clientId))?.totalJobs).toBe(beforeJobs + 1);
 
     const secondId = await db.createServiceRequest({
+      businessId: 1,
       clientId,
       title: "Phase2 Counter Test Job 2",
       status: "scheduled",
     });
     createdRequestIds.push(secondId);
-    await db.updateServiceRequest(secondId, { status: "completed" });
-    expect((await db.getClientById(clientId))?.totalJobs).toBe(beforeJobs + 2);
+    await db.updateServiceRequest(1, secondId, { status: "completed" });
+    expect((await db.getClientById(1, clientId))?.totalJobs).toBe(beforeJobs + 2);
   });
 });

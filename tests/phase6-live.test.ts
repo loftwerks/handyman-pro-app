@@ -39,6 +39,7 @@ let timeEntryIds: number[] = [];
 function makeStaffCtx(role: "admin" | "technician" = "admin") {
   const user = {
     id: 1,
+    businessId: 1,
     openId: "admin-openid",
     name: "Owner",
     email: "owner@example.com",
@@ -74,6 +75,7 @@ describe.skipIf(!hasDb)("phase6 — live (real db)", () => {
     expect(conn, "dev DB must be available (DATABASE_URL from .env)").toBeTruthy();
 
     clientId = await db.createClient({
+      businessId: 1,
       name: "Phase6 Test Client",
       email: `phase6-test-${RUN_ID}@example.com`,
       phone: "(313) 555-0100",
@@ -83,6 +85,7 @@ describe.skipIf(!hasDb)("phase6 — live (real db)", () => {
       zipCode: "48201",
     });
     jobId = await db.createServiceRequest({
+      businessId: 1,
       clientId,
       title: "Phase6 live margin job",
       description: "Live margin test job",
@@ -101,10 +104,11 @@ describe.skipIf(!hasDb)("phase6 — live (real db)", () => {
       ["clock_out", new Date("2026-06-15T16:00:00Z")],
     ] as const) {
       timeEntryIds.push(
-        await db.createJobTimeEntry({ jobId, technicianId: 1, type, at, note: null }),
+        await db.createJobTimeEntry({ businessId: 1, jobId, technicianId: 1, type, at, note: null }),
       );
     }
     invoiceId = await db.createInvoice({
+      businessId: 1,
       invoiceNumber: `INV-P6-${RUN_ID}`,
       clientId,
       serviceRequestId: jobId,
@@ -124,16 +128,16 @@ describe.skipIf(!hasDb)("phase6 — live (real db)", () => {
     const conn = await db.getDb();
     if (!conn) return;
     // Children first; each delete is guarded so a failed test still cleans up.
-    if (estimateId) await db.deleteEstimate(estimateId).catch(() => undefined);
-    if (templateId) await db.deleteEstimateTemplate(templateId).catch(() => undefined);
-    if (costEntryId) await db.deleteJobCostEntry(costEntryId).catch(() => undefined);
-    if (invoiceId) await db.deleteInvoice(invoiceId).catch(() => undefined);
+    if (estimateId) await db.deleteEstimate(1, estimateId).catch(() => undefined);
+    if (templateId) await db.deleteEstimateTemplate(1, templateId).catch(() => undefined);
+    if (costEntryId) await db.deleteJobCostEntry(1, costEntryId).catch(() => undefined);
+    if (invoiceId) await db.deleteInvoice(1, invoiceId).catch(() => undefined);
     for (const id of timeEntryIds) {
       await conn.delete(jobTimeEntries).where(eq(jobTimeEntries.id, id)).catch(() => undefined);
     }
-    if (jobId) await db.deleteServiceRequest(jobId).catch(() => undefined);
-    if (priceBookId) await db.deletePriceBookItem(priceBookId).catch(() => undefined);
-    if (clientId) await db.deleteClient(clientId).catch(() => undefined);
+    if (jobId) await db.deleteServiceRequest(1, jobId).catch(() => undefined);
+    if (priceBookId) await db.deletePriceBookItem(1, priceBookId).catch(() => undefined);
+    if (clientId) await db.deleteClient(1, clientId).catch(() => undefined);
   });
 
   it("price book CRUD round-trips through the real router", async () => {
@@ -172,6 +176,7 @@ describe.skipIf(!hasDb)("phase6 — live (real db)", () => {
     const caller = appRouter.createCaller(makeStaffCtx());
     // Template priced from the live item above ($50 after the update).
     templateId = await db.createEstimateTemplate({
+      businessId: 1,
       name: `Phase6 live template ${RUN_ID}`,
       category: "Plumbing",
       categoryId: 1,
@@ -187,7 +192,7 @@ describe.skipIf(!hasDb)("phase6 — live (real db)", () => {
       clientId,
       title: "Live template estimate",
     });
-    const created = await db.getEstimateById(estimateId);
+    const created = await db.getEstimateById(1, estimateId);
     expect(created).toBeDefined();
     // 2 × $50 (current price, not the $42.50 stored in the template) + $100 = $200.
     expect(created!.total).toBe("200.00");
@@ -241,6 +246,7 @@ describe.skipIf(!hasDb)("phase6 — live (real db)", () => {
     const caller = appRouter.createCaller(makeStaffCtx());
     const conn = await db.getDb();
     await conn!.insert(estimates).values({
+      businessId: 1,
       estimateNumber: `EST-P6-${RUN_ID}`,
       clientId,
       title: "June quote",

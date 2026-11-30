@@ -103,6 +103,8 @@ vi.mock("../server/db", () => {
     updateScheduleSlot: fn(),
     deleteScheduleSlot: fn(),
     getBusinessSettings: fn(),
+    getBusinessBySlug: fn(),
+    getBusinessOwnerId: fn(),
     upsertBusinessSettings: fn(),
     getDashboardStats: fn(),
     getNotifications: fn(),
@@ -193,6 +195,7 @@ type UserRow = NonNullable<TrpcContext["user"]>;
 
 function makeUser(overrides: Partial<UserRow>): UserRow {
   return {
+    businessId: 1,
     id: 1,
     openId: "admin-openid",
     name: "Owner",
@@ -266,8 +269,8 @@ const categories = [
 
 function resetStores() {
   clients = new Map([
-    [1, { id: 1, name: "Alice Client", email: "alice@example.com", phone: "555-0101", address: "1 Main St", city: "Detroit", state: "MI", zipCode: "48201", notes: null, segment: "residential", totalJobs: 2, totalSpent: "100.00", createdAt: new Date(), updatedAt: new Date() }],
-    [2, { id: 2, name: "Bob Client", email: "bob@example.com", phone: "555-0102", address: "2 Oak St", city: "Detroit", state: "MI", zipCode: "48202", notes: null, segment: null, totalJobs: 1, totalSpent: "50.00", createdAt: new Date(), updatedAt: new Date() }],
+    [1, { id: 1, businessId: 1, name: "Alice Client", email: "alice@example.com", phone: "555-0101", address: "1 Main St", city: "Detroit", state: "MI", zipCode: "48201", notes: null, segment: "residential", totalJobs: 2, totalSpent: "100.00", createdAt: new Date(), updatedAt: new Date() }],
+    [2, { id: 2, businessId: 1, name: "Bob Client", email: "bob@example.com", phone: "555-0102", address: "2 Oak St", city: "Detroit", state: "MI", zipCode: "48202", notes: null, segment: null, totalJobs: 1, totalSpent: "50.00", createdAt: new Date(), updatedAt: new Date() }],
   ]);
   properties = new Map([
     [1, { id: 1, clientId: 1, label: "Home", address: "1 Main St", city: "Detroit", state: "MI", zipCode: "48201", propertyType: "house", isPrimary: true, createdAt: new Date(), updatedAt: new Date() }],
@@ -286,8 +289,8 @@ function resetStores() {
   ]);
   notifications = [];
   portalAccounts = new Map([
-    [10, { id: 10, clientId: 1, email: "alice@example.com", passwordHash: "x", resetTokenHash: null, resetExpiresAt: null, createdAt: new Date(), updatedAt: new Date() }],
-    [11, { id: 11, clientId: 2, email: "bob@example.com", passwordHash: "x", resetTokenHash: null, resetExpiresAt: null, createdAt: new Date(), updatedAt: new Date() }],
+    [10, { id: 10, businessId: 1, clientId: 1, email: "alice@example.com", passwordHash: "x", resetTokenHash: null, resetExpiresAt: null, createdAt: new Date(), updatedAt: new Date() }],
+    [11, { id: 11, businessId: 1, clientId: 2, email: "bob@example.com", passwordHash: "x", resetTokenHash: null, resetExpiresAt: null, createdAt: new Date(), updatedAt: new Date() }],
   ]);
   nextId = 100;
 }
@@ -306,15 +309,19 @@ beforeEach(() => {
   const mockedDb = vi.mocked(db);
   const mockedPortalDb = vi.mocked(portalDb);
 
+  mockedDb.getBusinessBySlug.mockImplementation(async (slug: string) =>
+    (slug === "handypro-demo-co" ? ({ id: 1, slug, status: "active", plan: "pro" } as never) : null),
+  );
+  mockedDb.getBusinessOwnerId.mockImplementation(async () => 1 as never);
   mockedDb.getClients.mockImplementation(async () => [...clients.values()]);
-  mockedDb.getClientById.mockImplementation(async (id: number) => {
+  mockedDb.getClientById.mockImplementation(async (_businessId: number, id: number) => {
     // Fresh copy per call, like a real DB row: the router snapshots
     // the row before mutating it (e.g. requests.update compares the
     // old status after the update), so a live reference would lie.
     const c = clients.get(id);
     return c ? { ...c } : undefined;
   });
-  mockedDb.getClientByEmail.mockImplementation(async (email: string) => {
+  mockedDb.getClientByEmail.mockImplementation(async (_businessId: number, email: string) => {
     for (const c of clients.values()) if (c.email === email) return c;
     return null;
   });
@@ -323,18 +330,18 @@ beforeEach(() => {
     clients.set(id, { id, segment: null, totalJobs: 0, totalSpent: "0.00", createdAt: new Date(), updatedAt: new Date(), ...data });
     return id;
   });
-  mockedDb.updateClient.mockImplementation(async (id: number, data: any) => {
+  mockedDb.updateClient.mockImplementation(async (_businessId: number, id: number, data: any) => {
     const c = clients.get(id);
     if (c) Object.assign(c, data);
   });
   mockedDb.getServiceCategories.mockImplementation(async () => categories as never);
-  mockedDb.getServiceRequests.mockImplementation(async (filters?: any) => {
+  mockedDb.getServiceRequests.mockImplementation(async (_businessId: number, filters?: any) => {
     let rows = [...jobs.values()];
     if (filters?.clientId) rows = rows.filter((j) => j.clientId === filters.clientId);
     if (filters?.status) rows = rows.filter((j) => j.status === filters.status);
     return rows as never;
   });
-  mockedDb.getServiceRequestById.mockImplementation(async (id: number) => {
+  mockedDb.getServiceRequestById.mockImplementation(async (_businessId: number, id: number) => {
     const j = jobs.get(id);
     return j ? { ...j } : undefined;
   });
@@ -343,16 +350,16 @@ beforeEach(() => {
     jobs.set(id, { id, createdAt: new Date(), updatedAt: new Date(), ...data });
     return id;
   });
-  mockedDb.updateServiceRequest.mockImplementation(async (id: number, data: any) => {
+  mockedDb.updateServiceRequest.mockImplementation(async (_businessId: number, id: number, data: any) => {
     const j = jobs.get(id);
     if (j) Object.assign(j, data);
   });
   mockedDb.getEstimates.mockImplementation(async () => []);
   mockedDb.getInvoices.mockImplementation(async () => []);
   mockedDb.getPaymentsByClient.mockImplementation(async () => []);
-  mockedDb.getJobPhotos.mockImplementation(async (jobId: number) =>
+  mockedDb.getJobPhotos.mockImplementation(async (_businessId: number, jobId: number) =>
     jobId === 11
-      ? [{ id: 1, jobId: 11, storageKey: "photo-1.jpg", url: "/api/uploads/photo-1.jpg", caption: null, stage: "after", uploadedBy: 1, createdAt: new Date() }]
+      ? [{ id: 1, businessId: 1, jobId: 11, storageKey: "photo-1.jpg", url: "/api/uploads/photo-1.jpg", caption: null, stage: "after", uploadedBy: 1, createdAt: new Date() }]
       : [],
   );
   mockedDb.getIncompleteRequiredChecklistItems.mockImplementation(async () => []);
@@ -367,7 +374,7 @@ beforeEach(() => {
   });
 
   // --- Phase 5 in-memory implementations ---
-  mockedDb.getClientDetail.mockImplementation(async (id: number) => {
+  mockedDb.getClientDetail.mockImplementation(async (_businessId: number, id: number) => {
     const client = clients.get(id);
     if (!client) return null;
     return {
@@ -383,10 +390,10 @@ beforeEach(() => {
       reviews: [...reviews.values()].filter((r) => r.clientId === id),
     } as never;
   });
-  mockedDb.getClientProperties.mockImplementation(async (clientId: number) =>
+  mockedDb.getClientProperties.mockImplementation(async (_businessId: number, clientId: number) =>
     [...properties.values()].filter((p) => p.clientId === clientId),
   );
-  mockedDb.getClientPropertyById.mockImplementation(async (id: number) => properties.get(id) ?? null);
+  mockedDb.getClientPropertyById.mockImplementation(async (_businessId: number, id: number) => properties.get(id) ?? null);
   mockedDb.createClientProperty.mockImplementation(async (data: any) => {
     if (data.isPrimary) {
       for (const p of properties.values()) if (p.clientId === data.clientId) p.isPrimary = false;
@@ -396,7 +403,7 @@ beforeEach(() => {
     properties.set(id, row);
     return row;
   });
-  mockedDb.updateClientProperty.mockImplementation(async (id: number, data: any) => {
+  mockedDb.updateClientProperty.mockImplementation(async (_businessId: number, id: number, data: any) => {
     const p = properties.get(id);
     if (!p) throw new Error(`Client property ${id} not found`);
     if (data.isPrimary) {
@@ -407,11 +414,11 @@ beforeEach(() => {
     Object.assign(p, data);
     return p;
   });
-  mockedDb.deleteClientProperty.mockImplementation(async (id: number) => {
+  mockedDb.deleteClientProperty.mockImplementation(async (_businessId: number, id: number) => {
     properties.delete(id);
   });
   mockedDb.getClientTags.mockImplementation(async () => [...tags.values()]);
-  mockedDb.getClientTagById.mockImplementation(async (id: number) => tags.get(id) ?? null);
+  mockedDb.getClientTagById.mockImplementation(async (_businessId: number, id: number) => tags.get(id) ?? null);
   mockedDb.createClientTag.mockImplementation(async (data: any) => {
     for (const t of tags.values()) if (t.name === data.name) return t;
     const id = nextId++;
@@ -419,15 +426,15 @@ beforeEach(() => {
     tags.set(id, row);
     return row;
   });
-  mockedDb.addClientTag.mockImplementation(async (clientId: number, tagId: number) => {
+  mockedDb.addClientTag.mockImplementation(async (_businessId: number, clientId: number, tagId: number) => {
     if (!tagLinks.some((l) => l.clientId === clientId && l.tagId === tagId)) {
       tagLinks.push({ clientId, tagId });
     }
   });
-  mockedDb.removeClientTag.mockImplementation(async (clientId: number, tagId: number) => {
+  mockedDb.removeClientTag.mockImplementation(async (_businessId: number, clientId: number, tagId: number) => {
     tagLinks = tagLinks.filter((l) => !(l.clientId === clientId && l.tagId === tagId));
   });
-  mockedDb.getClientNotes.mockImplementation(async (clientId: number) =>
+  mockedDb.getClientNotes.mockImplementation(async (_businessId: number, clientId: number) =>
     notes.filter((n) => n.clientId === clientId),
   );
   mockedDb.createClientNote.mockImplementation(async (data: any) => {
@@ -435,12 +442,12 @@ beforeEach(() => {
     notes.push({ id, createdAt: new Date(), ...data });
     return id;
   });
-  mockedDb.getLeads.mockImplementation(async (status?: string) => {
+  mockedDb.getLeads.mockImplementation(async (_businessId: number, status?: string) => {
     const rows = [...leads.values()];
     return (status ? rows.filter((l) => l.status === status) : rows) as never;
   });
-  mockedDb.getLeadById.mockImplementation(async (id: number) => leads.get(id) ?? null);
-  mockedDb.getLeadByServiceRequestId.mockImplementation(async (requestId: number) => {
+  mockedDb.getLeadById.mockImplementation(async (_businessId: number, id: number) => leads.get(id) ?? null);
+  mockedDb.getLeadByServiceRequestId.mockImplementation(async (_businessId: number, requestId: number) => {
     for (const l of leads.values()) if (l.serviceRequestId === requestId) return l;
     return null;
   });
@@ -449,26 +456,26 @@ beforeEach(() => {
     leads.set(id, { id, createdAt: new Date(), updatedAt: new Date(), ...data });
     return id;
   });
-  mockedDb.updateLead.mockImplementation(async (id: number, data: any) => {
+  mockedDb.updateLead.mockImplementation(async (_businessId: number, id: number, data: any) => {
     const l = leads.get(id);
     if (!l) return null;
     Object.assign(l, data);
     return l;
   });
-  mockedDb.getLeadRows.mockImplementation(async (status?: string) => {
+  mockedDb.getLeadRows.mockImplementation(async (_businessId: number, status?: string) => {
     const rows = [...leads.values()];
     const filtered = status ? rows.filter((l) => l.status === status) : rows;
     return filtered.map(leadRow) as never;
   });
-  mockedDb.getLeadRowById.mockImplementation(async (id: number) => {
+  mockedDb.getLeadRowById.mockImplementation(async (_businessId: number, id: number) => {
     const l = leads.get(id);
     return l ? leadRow(l) : null;
   });
-  mockedDb.resolveServiceCategoryId.mockImplementation(async (service: string) => {
+  mockedDb.resolveServiceCategoryId.mockImplementation(async (_businessId: number, service: string) => {
     const found = categories.find((c) => c.name.toLowerCase() === service.trim().toLowerCase());
     return found ? found.id : null;
   });
-  mockedDb.convertLead.mockImplementation(async (id: number, opts?: { clientId?: number | null }) => {
+  mockedDb.convertLead.mockImplementation(async (_businessId: number, id: number, opts?: { clientId?: number | null }) => {
     if (id === 99) throw new Error("Lead 99 not found");
     const lead = leads.get(id);
     if (!lead) throw new Error(`Lead ${id} not found`);
@@ -478,10 +485,11 @@ beforeEach(() => {
       if (!clients.has(opts.clientId)) throw new Error(`Client ${opts.clientId} not found`);
       clientId = opts.clientId;
     } else {
-      clientId = await mockedDb.createClient({ name: lead.name, email: lead.email, phone: lead.phone });
+      clientId = await mockedDb.createClient({ businessId: 1, name: lead.name, email: lead.email, phone: lead.phone });
     }
     const client = clients.get(clientId);
     const serviceRequestId = await mockedDb.createServiceRequest({
+      businessId: 1,
       clientId,
       categoryId: lead.serviceCategoryId ?? null,
       title: `Service request — ${lead.name}`,
@@ -508,7 +516,7 @@ beforeEach(() => {
       portalPassword: "TempPass123!",
     };
   });
-  mockedDb.getClientCommunications.mockImplementation(async (clientId: number) =>
+  mockedDb.getClientCommunications.mockImplementation(async (_businessId: number, clientId: number) =>
     [...comms.values()].filter((c) => c.clientId === clientId),
   );
   mockedDb.logCommunication.mockImplementation(async (data: any) => {
@@ -516,8 +524,8 @@ beforeEach(() => {
     comms.set(id, { id, createdAt: new Date(), ...data });
     return id;
   });
-  mockedDb.getClientCommunicationById.mockImplementation(async (id: number) => comms.get(id) ?? null);
-  mockedDb.getReviewByServiceRequestId.mockImplementation(async (requestId: number) => {
+  mockedDb.getClientCommunicationById.mockImplementation(async (_businessId: number, id: number) => comms.get(id) ?? null);
+  mockedDb.getReviewByServiceRequestId.mockImplementation(async (_businessId: number, requestId: number) => {
     for (const r of reviews.values()) if (r.serviceRequestId === requestId) return r;
     return null;
   });
@@ -526,10 +534,10 @@ beforeEach(() => {
     reviews.set(id, { id, createdAt: new Date(), ...data });
     return id;
   });
-  mockedDb.getClientReviews.mockImplementation(async (clientId: number) =>
+  mockedDb.getClientReviews.mockImplementation(async (_businessId: number, clientId: number) =>
     [...reviews.values()].filter((r) => r.clientId === clientId),
   );
-  mockedDb.requestReviewForJob.mockImplementation(async (jobId: number) => {
+  mockedDb.requestReviewForJob.mockImplementation(async (_businessId: number, jobId: number) => {
     const job = jobs.get(jobId);
     if (!job || job.status !== "completed") return;
     notifications.push({ id: nextId++, recipientType: "client", recipientId: job.clientId, type: "status_update", title: "How was your service?", message: "review", relatedEntityType: "serviceRequest", relatedEntityId: jobId });
@@ -543,12 +551,12 @@ beforeEach(() => {
     for (const a of portalAccounts.values()) if (a.email === email) return a;
     return undefined;
   });
-  mockedPortalDb.createPortalAccount.mockImplementation(async (clientId: number, email: string, passwordHash: string) => {
+  mockedPortalDb.createPortalAccount.mockImplementation(async (_businessId: number, clientId: number, email: string, passwordHash: string) => {
     const id = nextId++;
-    portalAccounts.set(id, { id, clientId, email, passwordHash, resetTokenHash: null, resetExpiresAt: null, createdAt: new Date(), updatedAt: new Date() });
+    portalAccounts.set(id, { id, businessId: _businessId, clientId, email, passwordHash, resetTokenHash: null, resetExpiresAt: null, createdAt: new Date(), updatedAt: new Date() });
     return id;
   });
-  mockedPortalDb.updatePortalAccountEmail.mockImplementation(async (accountId: number, email: string) => {
+  mockedPortalDb.updatePortalAccountEmail.mockImplementation(async (_businessId: number, accountId: number, email: string) => {
     const a = portalAccounts.get(accountId);
     if (a) a.email = email;
   });
@@ -740,7 +748,7 @@ describe("crm — public booking", () => {
   it("services lists id+name only (no internal data)", async () => {
     const { ctx } = makeStaffCtx(null);
     const caller = appRouter.createCaller(ctx);
-    const services = await caller.booking.services();
+    const services = await caller.booking.services({ businessSlug: "handypro-demo-co" });
     expect(services).toEqual([
       { id: 1, name: "Plumbing" },
       { id: 2, name: "Electrical" },
@@ -752,6 +760,7 @@ describe("crm — public booking", () => {
     const { ctx } = makeStaffCtx(null, "203.0.113.1");
     const caller = appRouter.createCaller(ctx);
     const { leadId } = await caller.booking.submit({
+      businessSlug: "handypro-demo-co",
       name: "Hank Booker",
       email: "hank@example.com",
       serviceId: 1,
@@ -764,7 +773,7 @@ describe("crm — public booking", () => {
     expect(lead?.source).toBe("booking");
     expect(lead?.preferredWindow).toBe("Morning");
     await expectCode(
-      caller.booking.submit({ name: "X", email: "x@example.com", serviceId: 999 }),
+      caller.booking.submit({ businessSlug: "handypro-demo-co", name: "X", email: "x@example.com", serviceId: 999 }),
       "BAD_REQUEST",
     );
   });
@@ -774,15 +783,15 @@ describe("crm — public booking", () => {
     const { ctx } = makeStaffCtx(null, ip);
     const caller = appRouter.createCaller(ctx);
     for (let i = 0; i < 5; i++) {
-      await caller.booking.submit({ name: `Person ${i}`, email: `person${i}@example.com` });
+      await caller.booking.submit({ businessSlug: "handypro-demo-co", name: `Person ${i}`, email: `person${i}@example.com` });
     }
     await expectCode(
-      caller.booking.submit({ name: "Sixth", email: "sixth@example.com" }),
+      caller.booking.submit({ businessSlug: "handypro-demo-co", name: "Sixth", email: "sixth@example.com" }),
       "TOO_MANY_REQUESTS",
     );
     const { ctx: ctx2 } = makeStaffCtx(null, "203.0.113.10");
     const other = appRouter.createCaller(ctx2);
-    await expect(other.booking.submit({ name: "Other", email: "other@example.com" })).resolves.toMatchObject({});
+    await expect(other.booking.submit({ businessSlug: "handypro-demo-co", name: "Other", email: "other@example.com" })).resolves.toMatchObject({});
   });
 });
 
@@ -889,7 +898,7 @@ describe("crm — review follow-up on completion", () => {
     const caller = adminCaller();
     await caller.requests.update({ id: 10, status: "completed" });
     expect(notifications.some((n) => n.title === "How was your service?" && n.relatedEntityId === 10)).toBe(true);
-    expect(vi.mocked(db.requestReviewForJob)).toHaveBeenCalledWith(10);
+    expect(vi.mocked(db.requestReviewForJob)).toHaveBeenCalledWith(1, 10);
   });
 
   it("requests.update to a non-completed status does not trigger it", async () => {

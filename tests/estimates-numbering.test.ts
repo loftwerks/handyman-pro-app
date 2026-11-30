@@ -19,7 +19,7 @@ const hasDb = Boolean(process.env.DATABASE_URL);
 describe.skipIf(!hasDb)("generateEstimateNumber — concurrency (live DB)", () => {
   it("returns unique, sequential, well-formed numbers under concurrent creation", async () => {
     const results = await Promise.all(
-      Array.from({ length: 10 }, () => generateEstimateNumber()),
+      Array.from({ length: 10 }, () => generateEstimateNumber(1)),
     );
     expect(results).toHaveLength(10);
     expect(new Set(results).size).toBe(10);

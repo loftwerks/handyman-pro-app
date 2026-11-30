@@ -10,6 +10,7 @@
 import { describe, it, expect } from "vitest";
 import {
   buildSeedData,
+  BUSINESS_2,
   EXPECTED_COUNTS,
   ESTIMATE_STATUSES,
   INVOICE_STATUSES,
@@ -64,18 +65,18 @@ describe("buildSeedData invariants", () => {
   const data = buildSeedData(NOW);
 
   it("defines the expected counts", () => {
-    expect(data.categories.length).toBe(EXPECTED_COUNTS.serviceCategories);
-    expect(data.clients.length).toBe(EXPECTED_COUNTS.clients);
-    expect(data.technicians.length).toBe(EXPECTED_COUNTS.technicians);
-    expect(data.technicianUsers.length).toBe(EXPECTED_COUNTS.technicians);
-    expect(data.requests.length).toBe(EXPECTED_COUNTS.serviceRequests);
-    expect(data.invoices.length).toBe(EXPECTED_COUNTS.invoices);
+    expect(data.categories.length + BUSINESS_2.categories.length).toBe(EXPECTED_COUNTS.serviceCategories);
+    expect(data.clients.length + BUSINESS_2.clients.length).toBe(EXPECTED_COUNTS.clients);
+    expect(data.technicians.length + 1).toBe(EXPECTED_COUNTS.technicians);
+    expect(data.technicianUsers.length + 1).toBe(EXPECTED_COUNTS.technicians);
+    expect(data.requests.length + BUSINESS_2.requests.length).toBe(EXPECTED_COUNTS.serviceRequests);
+    expect(data.invoices.length + BUSINESS_2.invoices.length).toBe(EXPECTED_COUNTS.invoices);
     expect(data.recurring.length).toBe(EXPECTED_COUNTS.recurringServices);
-    expect(data.portalClientIndexes.length).toBe(EXPECTED_COUNTS.portalAccounts);
-    expect(data.estimates.length).toBe(EXPECTED_COUNTS.estimates);
+    expect(data.portalClientIndexes.length + BUSINESS_2.portalClientIndexes.length).toBe(EXPECTED_COUNTS.portalAccounts);
+    expect(data.estimates.length + 1).toBe(EXPECTED_COUNTS.estimates); // + BUSINESS_2.estimate
     expect(data.estimateTemplates.length).toBe(EXPECTED_COUNTS.estimateTemplates);
-    // 1 owner + 4 technicians
-    expect(1 + data.technicianUsers.length).toBe(EXPECTED_COUNTS.users);
+    // Business 1: 1 owner + 4 technicians; business 2: 1 owner + 1 technician
+    expect(1 + data.technicianUsers.length + 2).toBe(EXPECTED_COUNTS.users);
     // Phase 4: scheduleSlots holds NON-JOB blocks only — one per entry
     // in nonJobSlots (1 break + 1 time_off). Jobs are the source of
     // truth for job blocks; the old "one slot per scheduled job" mirror
@@ -103,9 +104,11 @@ describe("buildSeedData invariants", () => {
         expect(slot.startTime >= job.endTime || slot.endTime <= job.startTime).toBe(true);
       }
     }
-    // notifications + prefs are built by the runner: 8 notifications, 1 owner + 4 tech + 2 client prefs
-    expect(EXPECTED_COUNTS.notifications).toBe(8);
-    expect(EXPECTED_COUNTS.notificationPreferences).toBe(1 + 4 + 2);
+    // notifications + prefs are built by the runner: business 1 has
+    // 8 notifications and 1 owner + 4 tech + 2 client prefs; business 2
+    // adds 1 notification and 1 technician pref.
+    expect(EXPECTED_COUNTS.notifications).toBe(8 + 1);
+    expect(EXPECTED_COUNTS.notificationPreferences).toBe(1 + 4 + 2 + 1);
   });
 
   it("covers every request status and every invoice status mix", () => {

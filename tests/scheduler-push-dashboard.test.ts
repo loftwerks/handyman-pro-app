@@ -83,7 +83,7 @@ async function cleanupTestRows() {
 beforeAll(async () => {
   const conn = await db.getDb();
   expect(conn, "dev DB must be available (DATABASE_URL from .env)").toBeTruthy();
-  clientId = await db.createClient({ name: TEST_CLIENT_NAME });
+  clientId = await db.createClient({ businessId: 1, name: TEST_CLIENT_NAME });
 });
 
 afterAll(async () => {
@@ -106,6 +106,7 @@ describe("scheduler tick (real dev DB)", () => {
   it("generates a service request from a due recurring service", async () => {
     const today = startOfDay(new Date());
     const recurringId = await db.createRecurringService({
+      businessId: 1,
       clientId,
       title: "Phase0 Test Weekly Clean",
       frequency: "weekly",
@@ -122,14 +123,14 @@ describe("scheduler tick (real dev DB)", () => {
     expect(status.lastRunAt).not.toBeNull();
     expect(status.lastError).toBeNull();
 
-    const jobs = await db.getServiceRequests({ clientId });
+    const jobs = await db.getServiceRequests(1, { clientId });
     const generated = jobs.filter((j) => j.title === "Phase0 Test Weekly Clean");
     expect(generated.length).toBe(1);
     expect(generated[0].status).toBe("scheduled");
     createdRequestIds.push(generated[0].id);
 
     // The recurring service advanced to its next date.
-    const updated = await db.getRecurringServiceById(recurringId);
+    const updated = await db.getRecurringServiceById(1, recurringId);
     expect(updated?.nextServiceDate).not.toBeNull();
     expect(new Date(updated!.nextServiceDate!).getTime()).toBeGreaterThan(today.getTime());
   });
@@ -142,14 +143,15 @@ describe("Expo push delivery (mocked Expo API)", () => {
     expoMock.sendPushNotificationsAsync.mockResolvedValue([{ status: "ok", id: "receipt-1" }]);
     expoMock.getPushNotificationReceiptsAsync.mockResolvedValue({ "receipt-1": { status: "ok" } });
 
-    await db.registerPushToken({
+    await db.registerPushToken(1, {
+      businessId: 1,
       recipientType: "client",
       recipientId: clientId,
       token: fakeToken,
       platform: "android",
     });
 
-    const notificationId = await db.sendNotification({
+    const notificationId = await db.sendNotification(1, {
       recipientType: "client",
       recipientId: clientId,
       type: "general",
@@ -159,7 +161,7 @@ describe("Expo push delivery (mocked Expo API)", () => {
 
     // In-app notification record is still created exactly as before.
     expect(notificationId).not.toBeNull();
-    const stored = await db.getNotificationById(notificationId as number);
+    const stored = await db.getNotificationById(1, notificationId as number);
     expect(stored?.title).toBe("Phase0 Test Push");
 
     // The Expo client was called with the token, title, body and data.
@@ -192,7 +194,7 @@ describe("Expo push delivery (mocked Expo API)", () => {
       },
     });
 
-    await db.sendNotification({
+    await db.sendNotification(1, {
       recipientType: "client",
       recipientId: clientId,
       type: "general",
@@ -206,7 +208,8 @@ describe("Expo push delivery (mocked Expo API)", () => {
 
   it("deactivates the token on a ticket-level DeviceNotRegistered error", async () => {
     // Re-activate the token for this case.
-    await db.registerPushToken({
+    await db.registerPushToken(1, {
+      businessId: 1,
       recipientType: "client",
       recipientId: clientId,
       token: fakeToken,
@@ -216,7 +219,7 @@ describe("Expo push delivery (mocked Expo API)", () => {
       { status: "error", message: "DeviceNotRegistered", details: { error: "DeviceNotRegistered" } },
     ]);
 
-    await db.sendNotification({
+    await db.sendNotification(1, {
       recipientType: "client",
       recipientId: clientId,
       type: "general",
@@ -239,6 +242,7 @@ describe("appointment reminder dedupe (real dev DB)", () => {
     const hhmm = `${soon.getHours()}:${String(soon.getMinutes()).padStart(2, "0")}`;
 
     const requestId = await db.createServiceRequest({
+      businessId: 1,
       clientId,
       title: "Phase0 Test Reminder Job",
       status: "scheduled",
@@ -247,10 +251,10 @@ describe("appointment reminder dedupe (real dev DB)", () => {
     });
     createdRequestIds.push(requestId);
 
-    const first = await sendAppointmentReminders();
+    const first = await sendAppointmentReminders(1);
     expect(first.sent).toBeGreaterThanOrEqual(1);
 
-    const remindersAfterFirst = await db.getNotifications({ type: "appointment_reminder" });
+    const remindersAfterFirst = await db.getNotifications(1, { type: "appointment_reminder" });
     const forJobAfterFirst = remindersAfterFirst.filter((n) => n.relatedEntityId === requestId);
     expect(forJobAfterFirst.length).toBe(1);
 
@@ -260,9 +264,9 @@ describe("appointment reminder dedupe (real dev DB)", () => {
     // a parallel test file can create a reminder-eligible job between the
     // two ticks (known shared-DB interference — same class as the
     // invoice-pdf-delivery overdue-tick flake in the Phase 2/3 notes).
-    await sendAppointmentReminders();
+    await sendAppointmentReminders(1);
 
-    const remindersAfterSecond = await db.getNotifications({ type: "appointment_reminder" });
+    const remindersAfterSecond = await db.getNotifications(1, { type: "appointment_reminder" });
     const forJobAfterSecond = remindersAfterSecond.filter((n) => n.relatedEntityId === requestId);
     expect(forJobAfterSecond.length).toBe(1);
   });
@@ -276,7 +280,8 @@ describe("Phase 2 Step 0 fixes (real dev DB)", () => {
     nextWeek.setDate(nextWeek.getDate() + 7);
 
     const expiredId = await db.createEstimate({
-      estimateNumber: await db.generateEstimateNumber(),
+      businessId: 1,
+      estimateNumber: await db.generateEstimateNumber(1),
       clientId,
       title: "Phase2 Test Expired Quote",
       lineItems: [{ description: "Fix sink", quantity: 1, unitPrice: 200 }],
@@ -288,7 +293,8 @@ describe("Phase 2 Step 0 fixes (real dev DB)", () => {
     });
     createdEstimateIds.push(expiredId);
     const liveId = await db.createEstimate({
-      estimateNumber: await db.generateEstimateNumber(),
+      businessId: 1,
+      estimateNumber: await db.generateEstimateNumber(1),
       clientId,
       title: "Phase2 Test Live Quote",
       lineItems: [{ description: "Fix sink", quantity: 1, unitPrice: 200 }],
@@ -304,13 +310,14 @@ describe("Phase 2 Step 0 fixes (real dev DB)", () => {
 
     expect(status.estimatesExpired).toBeGreaterThanOrEqual(1);
     expect(status.lastError).toBeNull();
-    expect((await db.getEstimateById(expiredId))?.status).toBe("expired");
-    expect((await db.getEstimateById(liveId))?.status).toBe("sent");
+    expect((await db.getEstimateById(1, expiredId))?.status).toBe("expired");
+    expect((await db.getEstimateById(1, liveId))?.status).toBe("sent");
   });
 
   it("decline reason and change-request message persist on the estimate row", async () => {
     const declinedId = await db.createEstimate({
-      estimateNumber: await db.generateEstimateNumber(),
+      businessId: 1,
+      estimateNumber: await db.generateEstimateNumber(1),
       clientId,
       title: "Phase2 Test Declined Quote",
       lineItems: [{ description: "Paint room", quantity: 1, unitPrice: 500 }],
@@ -321,7 +328,8 @@ describe("Phase 2 Step 0 fixes (real dev DB)", () => {
     });
     createdEstimateIds.push(declinedId);
     const changedId = await db.createEstimate({
-      estimateNumber: await db.generateEstimateNumber(),
+      businessId: 1,
+      estimateNumber: await db.generateEstimateNumber(1),
       clientId,
       title: "Phase2 Test Change-Request Quote",
       lineItems: [{ description: "Paint room", quantity: 1, unitPrice: 500 }],
@@ -332,18 +340,18 @@ describe("Phase 2 Step 0 fixes (real dev DB)", () => {
     });
     createdEstimateIds.push(changedId);
 
-    const declined = await db.respondToEstimate(declinedId, "declined", "Too expensive right now");
+    const declined = await db.respondToEstimate(1, declinedId, "declined", "Too expensive right now");
     expect(declined?.status).toBe("declined");
     expect(declined?.declineReason).toBe("Too expensive right now");
     // Readable via the staff estimates.get path.
-    expect((await db.getEstimateById(declinedId))?.declineReason).toBe("Too expensive right now");
+    expect((await db.getEstimateById(1, declinedId))?.declineReason).toBe("Too expensive right now");
 
-    const changed = await db.recordChangeRequest(changedId, "Can you use eggshell finish?");
+    const changed = await db.recordChangeRequest(1, changedId, "Can you use eggshell finish?");
     expect(changed?.status).toBe("viewed");
     expect(changed?.respondedAt).toBeNull();
     expect(changed?.changeRequestMessage).toBe("Can you use eggshell finish?");
     expect(changed?.changeRequestedAt).not.toBeNull();
-    expect((await db.getEstimateById(changedId))?.changeRequestMessage).toBe(
+    expect((await db.getEstimateById(1, changedId))?.changeRequestMessage).toBe(
       "Can you use eggshell finish?",
     );
   });
@@ -354,6 +362,7 @@ describe("Phase 2 Step 0 fixes (real dev DB)", () => {
       { description: "Parts", quantity: 1, unitPrice: 40, total: 40 },
     ];
     const invoiceId = await db.createInvoice({
+      businessId: 1,
       invoiceNumber: "INV-P2-ITEMS",
       clientId,
       items,
@@ -364,12 +373,12 @@ describe("Phase 2 Step 0 fixes (real dev DB)", () => {
     createdInvoiceIds.push(invoiceId);
 
     // getInvoiceById: the single-invoice path used by the detail screen.
-    const byId = await db.getInvoiceById(invoiceId);
+    const byId = await db.getInvoiceById(1, invoiceId);
     expect(Array.isArray(byId?.items)).toBe(true);
     expect(byId?.items).toEqual(items);
 
     // getInvoices: the list path.
-    const listed = (await db.getInvoices({ clientId })).find((i) => i.id === invoiceId);
+    const listed = (await db.getInvoices(1, { clientId })).find((i) => i.id === invoiceId);
     expect(Array.isArray(listed?.items)).toBe(true);
     expect(listed?.items).toEqual(items);
   });
@@ -386,6 +395,7 @@ describe("dashboard stats periods (real dev DB)", () => {
 
     const mkInvoice = async (n: string, total: string, status: "paid" | "sent", paidAt: Date | null) => {
       const id = await db.createInvoice({
+        businessId: 1,
         invoiceNumber: n,
         clientId,
         subtotal: total,
@@ -399,7 +409,7 @@ describe("dashboard stats periods (real dev DB)", () => {
 
     // Baseline first: the dev DB may already hold seeded demo invoices, so
     // assert the DELTAS this test's invoices add, not absolute totals.
-    const before = await db.getDashboardStats();
+    const before = await db.getDashboardStats(1);
     const add = (base: string, delta: number) => (parseFloat(base) + delta).toFixed(2);
 
     // Fixtures: $100.00 paid today + $25.00 paid with null paidAt
@@ -440,7 +450,7 @@ describe("dashboard stats periods (real dev DB)", () => {
       if (inRange(f.date, startOfMonth, startOfNextMonth)) expMonth += f.amount;
     }
 
-    const stats = await db.getDashboardStats();
+    const stats = await db.getDashboardStats(1);
 
     expect(stats.revenueToday).toBe(add(before.revenueToday, expToday));
     expect(stats.revenueThisWeek).toBe(add(before.revenueThisWeek, expWeek));

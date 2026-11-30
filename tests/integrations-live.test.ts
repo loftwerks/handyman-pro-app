@@ -41,6 +41,7 @@ let jobId = 0;
 function makeStaffCtx(role: "admin" | "technician" = "admin") {
   const user = {
     id: 1,
+    businessId: 1,
     openId: "admin-openid",
     name: "Owner",
     email: "owner@example.com",
@@ -73,6 +74,7 @@ describe.skipIf(!hasDb)("Phase 7 live (real dev DB)", () => {
     await cleanPhase7Rows();
     // Scratch client with a unique phone (inbound-SMS matching).
     clientId = await db.createClient({
+      businessId: 1,
       name: `Phase7 Test ${RUN_ID}`,
       email: `phase7-${RUN_ID}@example.com`,
       phone: "+1 (313) 555-0199",
@@ -102,9 +104,9 @@ describe.skipIf(!hasDb)("Phase 7 live (real dev DB)", () => {
   });
 
   it("integration settings persist (upsert + get round-trip)", async () => {
-    const before = await db.getIntegrationSettings("sendgrid");
+    const before = await db.getIntegrationSettings(1, "sendgrid");
     expect(before).toBeNull();
-    const saved = await db.upsertIntegrationSettings("sendgrid", {
+    const saved = await db.upsertIntegrationSettings(1, "sendgrid", {
       enabled: true,
       senderName: "HandyPro Test",
       senderEmail: "office@demo.handyman",
@@ -112,9 +114,9 @@ describe.skipIf(!hasDb)("Phase 7 live (real dev DB)", () => {
     });
     expect(saved?.senderEmail).toBe("office@demo.handyman");
     expect(saved?.reminderLeadHours).toBe(48);
-    const read = await db.getIntegrationSettings("sendgrid");
+    const read = await db.getIntegrationSettings(1, "sendgrid");
     expect(read?.senderName).toBe("HandyPro Test");
-    const all = await db.getAllIntegrationSettings();
+    const all = await db.getAllIntegrationSettings(1);
     expect(all.map((s) => s.integration)).toContain("sendgrid");
   });
 
@@ -145,21 +147,21 @@ describe.skipIf(!hasDb)("Phase 7 live (real dev DB)", () => {
     expect(updatedCal.config?.calendarId).toBe("primary");
 
     // DB-level getters normalize too (getAll included).
-    const dbRow = await db.getIntegrationSettings("google_calendar");
+    const dbRow = await db.getIntegrationSettings(1, "google_calendar");
     expect(typeof dbRow?.configJson).toBe("object");
     expect(dbRow?.configJson?.calendarId).toBe("primary");
-    const all = await db.getAllIntegrationSettings();
+    const all = await db.getAllIntegrationSettings(1);
     const calRow = all.find((s) => s.integration === "google_calendar");
     expect(calRow?.configJson?.calendarId).toBe("primary");
   });
 
   it("sync state transitions pending -> synced -> failed, attempts increment", async () => {
-    const missing = await db.getSyncState("quickbooks", "invoice", 999999);
+    const missing = await db.getSyncState(1, "quickbooks", "invoice", 999999);
     expect(missing).toBeNull();
-    const pending = await db.upsertSyncState("quickbooks", "invoice", 424242, { status: "pending" });
+    const pending = await db.upsertSyncState(1, "quickbooks", "invoice", 424242, { status: "pending" });
     expect(pending?.status).toBe("pending");
     expect(pending?.attempts).toBe(1);
-    const synced = await db.upsertSyncState("quickbooks", "invoice", 424242, {
+    const synced = await db.upsertSyncState(1, "quickbooks", "invoice", 424242, {
       providerId: "34",
       status: "synced",
       lastError: null,
@@ -168,19 +170,20 @@ describe.skipIf(!hasDb)("Phase 7 live (real dev DB)", () => {
     expect(synced?.providerId).toBe("34");
     expect(synced?.attempts).toBe(2);
     expect(synced?.lastSyncedAt).not.toBeNull();
-    const failed = await db.upsertSyncState("quickbooks", "invoice", 424242, {
+    const failed = await db.upsertSyncState(1, "quickbooks", "invoice", 424242, {
       status: "failed",
       lastError: "401 Unauthorized",
     });
     expect(failed?.status).toBe("failed");
     expect(failed?.lastError).toBe("401 Unauthorized");
     expect(failed?.attempts).toBe(3);
-    const rows = await db.listSyncStates("quickbooks");
+    const rows = await db.listSyncStates(1, "quickbooks");
     expect(rows.some((r) => r.entityId === 424242)).toBe(true);
   });
 
   it("message delivery log records attempts and updates by provider id", async () => {
     const id = await db.createMessageDelivery({
+      businessId: 1,
       channel: "sms",
       direction: "outbound",
       clientId,
@@ -196,11 +199,11 @@ describe.skipIf(!hasDb)("Phase 7 live (real dev DB)", () => {
     expect(id).toBeGreaterThan(0);
     const byProvider = await db.getMessageDeliveryByProviderId(`SM-TEST-${RUN_ID}`);
     expect(byProvider?.id).toBe(id);
-    const updated = await db.updateMessageDeliveryStatus(id, { status: "delivered" });
+    const updated = await db.updateMessageDeliveryStatus(1, id, { status: "delivered" });
     expect(updated?.status).toBe("delivered");
-    const listed = await db.listMessageDeliveries({ clientId });
+    const listed = await db.listMessageDeliveries(1, { clientId });
     expect(listed.some((r) => r.id === id)).toBe(true);
-    const missing = await db.getMessageDeliveryById(999999999);
+    const missing = await db.getMessageDeliveryById(1, 999999999);
     expect(missing).toBeNull();
   });
 
@@ -218,11 +221,11 @@ describe.skipIf(!hasDb)("Phase 7 live (real dev DB)", () => {
   });
 
   it("testConnection with no env returns not_configured and records the probe", async () => {
-    const result = await testConnection("sendgrid");
+    const result = await testConnection(1, "sendgrid");
     expect(result.ok).toBe(false);
     expect(result.status).toBe("not_configured");
     expect(result.detail).toContain("SENDGRID_API_KEY");
-    const stored = await db.getIntegrationSettings("sendgrid");
+    const stored = await db.getIntegrationSettings(1, "sendgrid");
     expect(stored?.lastTestStatus).toBe("failed");
     expect(stored?.liveVerifiedAt).toBeNull();
   });
@@ -240,7 +243,7 @@ describe.skipIf(!hasDb)("Phase 7 live (real dev DB)", () => {
     const sent = await caller.estimates.send({ id: estimateId });
     expect(sent.status).toBe("sent");
     expect(sent.emailDelivery).toMatchObject({ sent: false, reason: "not_configured" });
-    const row = await db.getEstimateById(estimateId);
+    const row = await db.getEstimateById(1, estimateId);
     expect(row?.deliveryStatus).toBe("queued");
   });
 
@@ -259,7 +262,7 @@ describe.skipIf(!hasDb)("Phase 7 live (real dev DB)", () => {
     const delivered = await caller.invoices.deliver({ id: invoiceId });
     expect(delivered.status).toBe("queued");
     expect(delivered.emailDelivery).toMatchObject({ sent: false, reason: "not_configured" });
-    const rows = await db.getInvoiceDeliveries(invoiceId);
+    const rows = await db.getInvoiceDeliveries(1, invoiceId);
     expect(rows.length).toBeGreaterThanOrEqual(1);
     expect(rows[0].status).toBe("queued");
   });
@@ -275,24 +278,25 @@ describe.skipIf(!hasDb)("Phase 7 live (real dev DB)", () => {
     const caller = appRouter.createCaller(makeStaffCtx());
     const result = await caller.integrations.syncInvoice({ invoiceId });
     expect(result).toEqual({ synced: false, reason: "not_configured" });
-    expect(await db.getSyncState("quickbooks", "invoice", invoiceId)).toBeNull();
+    expect(await db.getSyncState(1, "quickbooks", "invoice", invoiceId)).toBeNull();
   });
 
   it("scheduler reminder tick sends in-app only (zero provider sends when unconfigured)", async () => {
     // The settings test earlier in this file set the default reminder
     // lead to 48h; restore the 24h default so a job ~2h out is due.
-    await db.upsertIntegrationSettings("sendgrid", { reminderLeadHours: null });
-    await db.upsertIntegrationSettings("twilio", { reminderLeadHours: null });
+    await db.upsertIntegrationSettings(1, "sendgrid", { reminderLeadHours: null });
+    await db.upsertIntegrationSettings(1, "twilio", { reminderLeadHours: null });
     const soon = new Date(Date.now() + 2 * 60 * 60 * 1000);
     const hhmm = `${String(soon.getHours()).padStart(2, "0")}:${String(soon.getMinutes()).padStart(2, "0")}`;
     jobId = await db.createServiceRequest({
+      businessId: 1,
       clientId,
       title: "Phase 7 Test Reminder Job",
       status: "scheduled",
       scheduledDate: soon,
       scheduledStartTime: hhmm,
     });
-    const result = await sendAppointmentReminders();
+    const result = await sendAppointmentReminders(1);
     expect(result.sent).toBeGreaterThanOrEqual(1);
     expect(result.smsSent).toBe(0);
     expect(result.emailSent).toBe(0);
@@ -312,14 +316,15 @@ describe.skipIf(!hasDb)("Phase 7 live (real dev DB)", () => {
       MessageSid: `SM-IN-${RUN_ID}`,
     });
     expect(matched).toBe(clientId);
-    const logged = await db.listMessageDeliveries({ clientId });
+    const logged = await db.listMessageDeliveries(1, { clientId });
     expect(logged.some((r) => r.providerMessageId === `SM-IN-${RUN_ID}` && r.direction === "inbound")).toBe(true);
-    const comms = await db.getClientCommunications(clientId);
+    const comms = await db.getClientCommunications(1, clientId);
     expect(comms.some((c) => c.direction === "inbound" && c.body === "Yes, confirm")).toBe(true);
   });
 
   it("Twilio status webhook updates a real logged attempt", async () => {
     const id = await db.createMessageDelivery({
+      businessId: 1,
       channel: "sms",
       direction: "outbound",
       clientId,
@@ -331,7 +336,7 @@ describe.skipIf(!hasDb)("Phase 7 live (real dev DB)", () => {
     });
     const updated = await handleTwilioStatusWebhook({ MessageSid: `SM-ST-${RUN_ID}`, MessageStatus: "delivered" });
     expect(updated).toBe(true);
-    const row = await db.getMessageDeliveryById(id);
+    const row = await db.getMessageDeliveryById(1, id);
     expect(row?.status).toBe("delivered");
     const unknown = await handleTwilioStatusWebhook({ MessageSid: `SM-NOPE-${RUN_ID}`, MessageStatus: "delivered" });
     expect(unknown).toBe(false);

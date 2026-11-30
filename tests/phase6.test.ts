@@ -134,6 +134,7 @@ type UserRow = NonNullable<TrpcContext["user"]>;
 
 function makeUser(overrides: Partial<UserRow>): UserRow {
   return {
+    businessId: 1,
     id: 1,
     openId: "admin-openid",
     name: "Owner",
@@ -282,20 +283,20 @@ beforeEach(() => {
   resetStores();
   const mockedDb = vi.mocked(db);
 
-  mockedDb.getTechnicianByUserId.mockImplementation(async (userId: number) => {
+  mockedDb.getTechnicianByUserId.mockImplementation(async (_businessId: number, userId: number) => {
     const tech = technicians.find((t) => t.userId === userId);
     return (tech ?? undefined) as never;
   });
   mockedDb.getTechnicians.mockImplementation(async () => technicians as never);
-  mockedDb.getTechnicianById.mockImplementation(async (id: number) => technicians.find((t) => t.id === id) as never);
+  mockedDb.getTechnicianById.mockImplementation(async (_businessId: number, id: number) => technicians.find((t) => t.id === id) as never);
   mockedDb.getClients.mockImplementation(async () => clients as never);
-  mockedDb.getClientById.mockImplementation(async (id: number) => clients.find((c) => c.id === id) as never);
+  mockedDb.getClientById.mockImplementation(async (_businessId: number, id: number) => clients.find((c) => c.id === id) as never);
   mockedDb.getServiceRequests.mockImplementation(async () => [...jobs.values()] as never);
-  mockedDb.getServiceRequestById.mockImplementation(async (id: number) => {
+  mockedDb.getServiceRequestById.mockImplementation(async (_businessId: number, id: number) => {
     const j = jobs.get(id);
     return j ? { ...j } : undefined;
   });
-  mockedDb.getServiceRequestsInRange.mockImplementation(async (start: Date, end: Date) =>
+  mockedDb.getServiceRequestsInRange.mockImplementation(async (_businessId: number, start: Date, end: Date) =>
     [...jobs.values()].filter((j) => j.scheduledDate && new Date(j.scheduledDate) >= start && new Date(j.scheduledDate) < end) as never,
   );
   mockedDb.getInvoices.mockImplementation(async () => invoices as never);
@@ -303,22 +304,22 @@ beforeEach(() => {
   mockedDb.getPayments.mockImplementation(async () => []);
   mockedDb.getBusinessSettings.mockImplementation(async () => settings as never);
   mockedDb.getEstimates.mockImplementation(async () => [...estimates.values()] as never);
-  mockedDb.getEstimateById.mockImplementation(async (id: number) => estimates.get(id) as never);
+  mockedDb.getEstimateById.mockImplementation(async (_businessId: number, id: number) => estimates.get(id) as never);
   mockedDb.generateEstimateNumber.mockImplementation(async () => "EST-000099");
   mockedDb.createEstimate.mockImplementation(async (data: any) => {
     const id = nextId++;
     estimates.set(id, { id, createdAt: new Date(), updatedAt: new Date(), ...data });
     return id;
   });
-  mockedDb.updateEstimate.mockImplementation(async (id: number, data: any) => {
+  mockedDb.updateEstimate.mockImplementation(async (_businessId: number, id: number, data: any) => {
     const e = estimates.get(id);
     if (e) Object.assign(e, data);
   });
-  mockedDb.getEstimateTemplateById.mockImplementation(async (id: number) => templates.get(id) as never);
+  mockedDb.getEstimateTemplateById.mockImplementation(async (_businessId: number, id: number) => templates.get(id) as never);
   mockedDb.getUnansweredEstimates.mockImplementation(async () => [
     { ...estimates.get(2), ageDays: 9 },
   ] as never);
-  mockedDb.getJobTimeEntries.mockImplementation(async (jobId: number) =>
+  mockedDb.getJobTimeEntries.mockImplementation(async (_businessId: number, jobId: number) =>
     (jobId === 1 ? faucetTimeEntries : jobId === 5
       ? [{ id: 9, jobId: 5, technicianId: 9, type: "clock_in", at: new Date("2026-11-26T14:00:00Z"), note: null, createdAt: new Date() },
          { id: 10, jobId: 5, technicianId: 9, type: "clock_out", at: new Date("2026-11-26T15:00:00Z"), note: null, createdAt: new Date() }]
@@ -342,7 +343,7 @@ beforeEach(() => {
   ] as never);
 
   // --- Phase 6 in-memory implementations ---
-  mockedDb.getPriceBookItems.mockImplementation(async (filters?: any) => {
+  mockedDb.getPriceBookItems.mockImplementation(async (_businessId: number, filters?: any) => {
     let rows = [...priceBook.values()];
     if (filters?.category) rows = rows.filter((r) => r.category === filters.category);
     if (filters?.type) rows = rows.filter((r) => r.type === filters.type);
@@ -353,17 +354,17 @@ beforeEach(() => {
     }
     return rows as never;
   });
-  mockedDb.getPriceBookItemById.mockImplementation(async (id: number) => priceBook.get(id) ?? null);
+  mockedDb.getPriceBookItemById.mockImplementation(async (_businessId: number, id: number) => priceBook.get(id) ?? null);
   mockedDb.createPriceBookItem.mockImplementation(async (data: any) => {
     const id = nextId++;
     priceBook.set(id, { id, createdAt: new Date(), updatedAt: new Date(), ...data });
     return id;
   });
-  mockedDb.updatePriceBookItem.mockImplementation(async (id: number, data: any) => {
+  mockedDb.updatePriceBookItem.mockImplementation(async (_businessId: number, id: number, data: any) => {
     const row = priceBook.get(id);
     if (row) Object.assign(row, data);
   });
-  mockedDb.deletePriceBookItem.mockImplementation(async (id: number) => {
+  mockedDb.deletePriceBookItem.mockImplementation(async (_businessId: number, id: number) => {
     // Mirrors the real implementation: refuse when an estimate or
     // template line references the item.
     const referenced = [...estimates.values(), ...templates.values()].some((row) =>
@@ -373,20 +374,20 @@ beforeEach(() => {
     priceBook.delete(id);
     return true;
   });
-  mockedDb.getJobCostEntries.mockImplementation(async (jobId: number) =>
+  mockedDb.getJobCostEntries.mockImplementation(async (_businessId: number, jobId: number) =>
     [...costEntries.values()].filter((e) => e.jobId === jobId) as never,
   );
-  mockedDb.getJobCostEntryById.mockImplementation(async (id: number) => costEntries.get(id) ?? null);
+  mockedDb.getJobCostEntryById.mockImplementation(async (_businessId: number, id: number) => costEntries.get(id) ?? null);
   mockedDb.createJobCostEntry.mockImplementation(async (data: any) => {
     const id = nextId++;
     costEntries.set(id, { id, createdAt: new Date(), updatedAt: new Date(), ...data });
     return id;
   });
-  mockedDb.updateJobCostEntry.mockImplementation(async (id: number, data: any) => {
+  mockedDb.updateJobCostEntry.mockImplementation(async (_businessId: number, id: number, data: any) => {
     const row = costEntries.get(id);
     if (row) Object.assign(row, data);
   });
-  mockedDb.deleteJobCostEntry.mockImplementation(async (id: number) => {
+  mockedDb.deleteJobCostEntry.mockImplementation(async (_businessId: number, id: number) => {
     costEntries.delete(id);
   });
 });

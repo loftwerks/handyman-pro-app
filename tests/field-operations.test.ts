@@ -117,13 +117,13 @@ vi.mock("../server/db", () => {
 const mockedDb = vi.mocked(db);
 
 function installStoreMocks() {
-  mockedDb.getTechnicianByUserId.mockImplementation(async (userId: number) => {
+  mockedDb.getTechnicianByUserId.mockImplementation(async (_businessId: number, userId: number) => {
     if (userId === 5) return { id: 7, userId: 5, name: "Mike Tech" } as never;
     if (userId === 6) return { id: 8, userId: 6, name: "Sara Tech" } as never;
     return undefined;
   });
-  mockedDb.getServiceRequestById.mockImplementation(async (id: number) => jobs.get(id));
-  mockedDb.updateServiceRequest.mockImplementation(async (id: number, data) => {
+  mockedDb.getServiceRequestById.mockImplementation(async (_businessId: number, id: number) => jobs.get(id));
+  mockedDb.updateServiceRequest.mockImplementation(async (_businessId: number, id: number, data) => {
     const row = jobs.get(id);
     if (row) jobs.set(id, { ...row, ...data });
   });
@@ -135,17 +135,17 @@ function installStoreMocks() {
     timeEntries.set(id, { id, ...data, createdAt: new Date() } as JobTimeEntry);
     return id;
   });
-  mockedDb.getJobTimeEntries.mockImplementation(async (jobId: number) =>
+  mockedDb.getJobTimeEntries.mockImplementation(async (_businessId: number, jobId: number) =>
     [...timeEntries.values()]
       .filter((e) => e.jobId === jobId)
       .sort((a, b) => a.at.getTime() - b.at.getTime() || a.id - b.id),
   );
-  mockedDb.getJobTimeEntryById.mockImplementation(async (id: number) => timeEntries.get(id));
-  mockedDb.updateJobTimeEntry.mockImplementation(async (id: number, data) => {
+  mockedDb.getJobTimeEntryById.mockImplementation(async (_businessId: number, id: number) => timeEntries.get(id));
+  mockedDb.updateJobTimeEntry.mockImplementation(async (_businessId: number, id: number, data) => {
     const row = timeEntries.get(id);
     if (row) timeEntries.set(id, { ...row, ...data });
   });
-  mockedDb.getTimeEntriesByTechnician.mockImplementation(async (technicianId: number) =>
+  mockedDb.getTimeEntriesByTechnician.mockImplementation(async (_businessId: number, technicianId: number) =>
     [...timeEntries.values()]
       .filter((e) => e.technicianId === technicianId)
       .sort((a, b) => a.at.getTime() - b.at.getTime() || a.id - b.id),
@@ -156,20 +156,20 @@ function installStoreMocks() {
     checklistItems.set(id, { id, ...data, doneBy: null, doneAt: null, createdAt: new Date() } as JobChecklistItem);
     return id;
   });
-  mockedDb.getJobChecklistItems.mockImplementation(async (jobId: number) =>
+  mockedDb.getJobChecklistItems.mockImplementation(async (_businessId: number, jobId: number) =>
     [...checklistItems.values()]
       .filter((i) => i.jobId === jobId)
       .sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id),
   );
-  mockedDb.getJobChecklistItemById.mockImplementation(async (id: number) => checklistItems.get(id));
-  mockedDb.updateJobChecklistItem.mockImplementation(async (id: number, data) => {
+  mockedDb.getJobChecklistItemById.mockImplementation(async (_businessId: number, id: number) => checklistItems.get(id));
+  mockedDb.updateJobChecklistItem.mockImplementation(async (_businessId: number, id: number, data) => {
     const row = checklistItems.get(id);
     if (row) checklistItems.set(id, { ...row, ...data });
   });
-  mockedDb.deleteJobChecklistItem.mockImplementation(async (id: number) => {
+  mockedDb.deleteJobChecklistItem.mockImplementation(async (_businessId: number, id: number) => {
     checklistItems.delete(id);
   });
-  mockedDb.getIncompleteRequiredChecklistItems.mockImplementation(async (jobId: number) =>
+  mockedDb.getIncompleteRequiredChecklistItems.mockImplementation(async (_businessId: number, jobId: number) =>
     [...checklistItems.values()].filter((i) => i.jobId === jobId && i.required && !i.done),
   );
 
@@ -178,14 +178,14 @@ function installStoreMocks() {
     photos.set(id, { id, ...data, createdAt: new Date() } as JobPhoto);
     return id;
   });
-  mockedDb.getJobPhotos.mockImplementation(async (jobId: number) =>
+  mockedDb.getJobPhotos.mockImplementation(async (_businessId: number, jobId: number) =>
     [...photos.values()].filter((p) => p.jobId === jobId).sort((a, b) => a.id - b.id),
   );
-  mockedDb.getJobPhotoById.mockImplementation(async (id: number) => photos.get(id) ?? null);
+  mockedDb.getJobPhotoById.mockImplementation(async (_businessId: number, id: number) => photos.get(id) ?? null);
   mockedDb.getJobPhotoByStorageKey.mockImplementation(async (key: string) =>
     [...photos.values()].find((p) => p.storageKey === key),
   );
-  mockedDb.deleteJobPhoto.mockImplementation(async (id: number) => {
+  mockedDb.deleteJobPhoto.mockImplementation(async (_businessId: number, id: number) => {
     photos.delete(id);
   });
 
@@ -194,7 +194,7 @@ function installStoreMocks() {
     signatures.set(id, { id, ...data, createdAt: new Date() } as JobSignature);
     return id;
   });
-  mockedDb.getJobSignatureByJobId.mockImplementation(async (jobId: number) => {
+  mockedDb.getJobSignatureByJobId.mockImplementation(async (_businessId: number, jobId: number) => {
     const rows = [...signatures.values()].filter((s) => s.jobId === jobId);
     rows.sort((a, b) => b.signedAt.getTime() - a.signedAt.getTime() || b.id - a.id);
     return rows[0] ?? null;
@@ -203,6 +203,7 @@ function installStoreMocks() {
 
 function makeUser(overrides: Partial<NonNullable<TrpcContext["user"]>>) {
   return {
+    businessId: 1,
     id: 1,
     openId: "admin-openid",
     name: "Owner",
@@ -332,6 +333,7 @@ describe("timeTracking totals", () => {
       const id = nextId++;
       timeEntries.set(id, {
         id,
+        businessId: 1,
         jobId,
         technicianId,
         type: row.type,
@@ -489,7 +491,7 @@ describe("completion gate on requests.update", () => {
     await admin.jobSignatures.capture({ jobId: 12, signerName: "Marcus Johnson", signatureData: SVG_SIGNATURE });
     await admin.requests.update({ id: 12, status: "completed" });
     expect(jobs.get(12)?.status).toBe("completed");
-    expect(mockedDb.notifyStatusUpdate).toHaveBeenCalledWith(12, "completed");
+    expect(mockedDb.notifyStatusUpdate).toHaveBeenCalledWith(1, 12, "completed");
   });
 
   it("does not gate non-completion transitions, and lets the owning technician complete", async () => {
@@ -529,7 +531,7 @@ describe("jobPhotos", () => {
     expect(row!.url).toMatch(/^\/api\/uploads\/10-[0-9a-f]{32}\.png$/);
     expect(row!.uploadedBy).toBe(5);
     // The file is really on disk, under the non-guessable key.
-    expect(existsSync(join(uploadDir, row!.storageKey))).toBe(true);
+    expect(existsSync(join(uploadDir, "1", "job-photos", row!.storageKey))).toBe(true);
 
     const listed = await mike.jobPhotos.list({ jobId: 10 });
     expect(listed).toHaveLength(1);
@@ -540,7 +542,7 @@ describe("jobPhotos", () => {
     const admin = appRouter.createCaller(ctxFor(adminUser));
     await admin.jobPhotos.remove({ id: row!.id });
     expect(await admin.jobPhotos.list({ jobId: 10 })).toHaveLength(0);
-    expect(existsSync(join(uploadDir, row!.storageKey))).toBe(false);
+    expect(existsSync(join(uploadDir, "1", "job-photos", row!.storageKey))).toBe(false);
   });
 
   it("rejects oversize photos and unsupported content types", async () => {

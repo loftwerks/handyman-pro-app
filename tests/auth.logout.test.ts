@@ -15,6 +15,8 @@ function createAuthContext(): { ctx: TrpcContext; clearedCookies: CookieCall[] }
   
   const user: AuthenticatedUser = {
     id: 1,
+    businessId: 1,
+    isActive: true,
     openId: "sample-user",
     email: "sample@example.com",
     name: "Sample User",

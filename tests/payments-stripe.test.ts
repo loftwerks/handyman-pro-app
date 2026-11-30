@@ -69,6 +69,7 @@ let notifyCalls: { invoiceId: number; paymentId: number }[];
 function makeInvoice(partial: Partial<Invoice> & { id: number }): Invoice {
   return {
     invoiceNumber: `INV-${String(partial.id).padStart(6, "0")}`,
+    businessId: 1,
     clientId: 1,
     serviceRequestId: null,
     items: [],
@@ -91,6 +92,7 @@ function makeInvoice(partial: Partial<Invoice> & { id: number }): Invoice {
 
 function makePayment(partial: Partial<Payment> & { id: number }): Payment {
   return {
+    businessId: 1,
     invoiceId: 1,
     clientId: 1,
     amount: "200.00",
@@ -126,19 +128,22 @@ vi.mock("../server/db", () => {
     getPaymentByStripeSessionId: fn(),
     getPaymentByStripePaymentIntentId: fn(),
     getPaymentByStripeChargeId: fn(),
+    getPaymentByIdForWebhook: fn(),
+    getInvoiceByIdForWebhook: fn(),
     getStripeWebhookEvent: fn(),
     recordStripeWebhookEvent: fn(),
     getBusinessSettings: fn(),
     notifyPaymentConfirmation: fn(),
     createReceiptForPayment: fn(),
+    createReceiptForOnePayment: fn(),
   };
 });
 
 const mockedDb = vi.mocked(db);
 
 function installStoreMocks() {
-  mockedDb.getInvoiceById.mockImplementation(async (id: number) => invoices.get(id));
-  mockedDb.getPayments.mockImplementation(async (invoiceId?: number) => {
+  mockedDb.getInvoiceById.mockImplementation(async (_businessId: number, id: number) => invoices.get(id));
+  mockedDb.getPayments.mockImplementation(async (_businessId: number, invoiceId?: number) => {
     const rows = [...payments.values()];
     return invoiceId ? rows.filter((p) => p.invoiceId === invoiceId) : rows;
   });
@@ -147,11 +152,13 @@ function installStoreMocks() {
     payments.set(id, makePayment({ ...data, id } as Partial<Payment> & { id: number }));
     return id;
   });
-  mockedDb.updatePayment.mockImplementation(async (id: number, data) => {
+  mockedDb.updatePayment.mockImplementation(async (_businessId: number, id: number, data) => {
     const row = payments.get(id);
     if (row) payments.set(id, { ...row, ...data });
   });
-  mockedDb.getPaymentById.mockImplementation(async (id: number) => payments.get(id));
+  mockedDb.getPaymentById.mockImplementation(async (_businessId: number, id: number) => payments.get(id));
+  mockedDb.getPaymentByIdForWebhook.mockImplementation(async (id: number) => payments.get(id));
+  mockedDb.getInvoiceByIdForWebhook.mockImplementation(async (id: number) => invoices.get(id));
   mockedDb.getPaymentByStripeSessionId.mockImplementation(async (sessionId: string) =>
     [...payments.values()].find((p) => p.stripeCheckoutSessionId === sessionId),
   );
@@ -169,7 +176,7 @@ function installStoreMocks() {
     webhookEventIds.add(eventId);
     return true;
   });
-  mockedDb.updateInvoice.mockImplementation(async (id: number, data) => {
+  mockedDb.updateInvoice.mockImplementation(async (_businessId: number, id: number, data) => {
     const row = invoices.get(id);
     if (row) invoices.set(id, { ...row, ...data });
   });
@@ -178,7 +185,7 @@ function installStoreMocks() {
     depositPercentage: "0.00",
     cardFeeHandling: "absorb",
   }) as never);
-  mockedDb.notifyPaymentConfirmation.mockImplementation(async (invoiceId: number, paymentId: number) => {
+  mockedDb.notifyPaymentConfirmation.mockImplementation(async (_businessId: number, invoiceId: number, paymentId: number) => {
     notifyCalls.push({ invoiceId, paymentId });
   });
 }
@@ -204,6 +211,7 @@ async function portalToken(clientId: number): Promise<string> {
 function adminCtx() {
   const user = {
     id: 1,
+    businessId: 1,
     openId: "admin-openid",
     name: "Owner",
     email: "owner@example.com",
@@ -291,7 +299,7 @@ describe("createCheckoutSessionForInvoice (fake gateway)", () => {
   it("creates a pending Stripe payment row, then stores the session id + URL on it", async () => {
     const invoice = makeInvoice({ id: 1, total: "200.00" });
     invoices.set(1, invoice);
-    const result = await createCheckoutSessionForInvoice(invoice, { gateway: fakeGateway });
+    const result = await createCheckoutSessionForInvoice(1, invoice, { gateway: fakeGateway });
     expect(result).toEqual({
       paymentId: 1,
       sessionId: "cs_test_123",
@@ -313,7 +321,7 @@ describe("createCheckoutSessionForInvoice (fake gateway)", () => {
   it("payDeposit charges only the deposit amount", async () => {
     const invoice = makeInvoice({ id: 1, total: "200.00", depositPercentage: "50.00" });
     invoices.set(1, invoice);
-    const result = await createCheckoutSessionForInvoice(invoice, { gateway: fakeGateway, payDeposit: true });
+    const result = await createCheckoutSessionForInvoice(1, invoice, { gateway: fakeGateway, payDeposit: true });
     expect(result.amount).toBe("100.00");
     expect(result.kind).toBe("deposit");
     expect(payments.get(result.paymentId)!.amount).toBe("100.00");
@@ -323,7 +331,7 @@ describe("createCheckoutSessionForInvoice (fake gateway)", () => {
     const invoice = makeInvoice({ id: 1 });
     invoices.set(1, invoice);
     const gateway = { ...fakeGateway, createCheckoutSession: vi.fn() };
-    await expectCode(createCheckoutSessionForInvoice(invoice, { gateway, payDeposit: true }), "BAD_REQUEST");
+    await expectCode(createCheckoutSessionForInvoice(1, invoice, { gateway, payDeposit: true }), "BAD_REQUEST");
     expect(gateway.createCheckoutSession).not.toHaveBeenCalled();
     expect(payments.size).toBe(0);
   });
@@ -332,7 +340,7 @@ describe("createCheckoutSessionForInvoice (fake gateway)", () => {
     const invoice = makeInvoice({ id: 1, status: "draft" });
     invoices.set(1, invoice);
     const gateway = { ...fakeGateway, createCheckoutSession: vi.fn() };
-    await expectCode(createCheckoutSessionForInvoice(invoice, { gateway }), "BAD_REQUEST");
+    await expectCode(createCheckoutSessionForInvoice(1, invoice, { gateway }), "BAD_REQUEST");
     expect(gateway.createCheckoutSession).not.toHaveBeenCalled();
     expect(payments.size).toBe(0);
   });
@@ -341,7 +349,7 @@ describe("createCheckoutSessionForInvoice (fake gateway)", () => {
     const invoice = makeInvoice({ id: 1 });
     invoices.set(1, invoice);
     try {
-      await createCheckoutSessionForInvoice(invoice);
+      await createCheckoutSessionForInvoice(1, invoice);
       expect.unreachable("expected not-configured error");
     } catch (err) {
       expect(err).toBeInstanceOf(TRPCError);
@@ -359,7 +367,7 @@ describe("createCheckoutSessionForInvoice (fake gateway)", () => {
       },
       createRefund: async () => ({ id: "re_x", status: "succeeded" }),
     };
-    await expect(createCheckoutSessionForInvoice(invoice, { gateway: failing })).rejects.toThrow(
+    await expect(createCheckoutSessionForInvoice(1, invoice, { gateway: failing })).rejects.toThrow(
       "card declined by gateway",
     );
     const row = payments.get(1)!;
@@ -512,7 +520,7 @@ describe("refunds (fake gateway)", () => {
       1,
       makePayment({ id: 1, status: "completed", stripePaymentIntentId: "pi_1", source: "stripe" }),
     );
-    const result = await refundStripePayment(1, { gateway: fakeGateway });
+    const result = await refundStripePayment(1, 1, { gateway: fakeGateway });
     expect(result).toEqual({ paymentId: 1, refundId: "re_test_123" });
     expect(payments.get(1)!.status).toBe("refunded");
     expect(invoices.get(1)!.amountPaid).toBe("0.00");
@@ -521,21 +529,21 @@ describe("refunds (fake gateway)", () => {
 
   it("refuses to refund a manual payment through Stripe", async () => {
     payments.set(1, makePayment({ id: 1, status: "completed", source: "manual", method: "cash" }));
-    await expectCode(refundStripePayment(1, { gateway: fakeGateway }), "BAD_REQUEST");
+    await expectCode(refundStripePayment(1, 1, { gateway: fakeGateway }), "BAD_REQUEST");
     expect(payments.get(1)!.status).toBe("completed");
   });
 
   it("refuses to refund an already-refunded or non-completed payment", async () => {
     payments.set(1, makePayment({ id: 1, status: "refunded", source: "stripe" }));
-    await expectCode(refundStripePayment(1, { gateway: fakeGateway }), "BAD_REQUEST");
+    await expectCode(refundStripePayment(1, 1, { gateway: fakeGateway }), "BAD_REQUEST");
     payments.set(2, makePayment({ id: 2, status: "pending", source: "stripe" }));
-    await expectCode(refundStripePayment(2, { gateway: fakeGateway }), "BAD_REQUEST");
+    await expectCode(refundStripePayment(1, 2, { gateway: fakeGateway }), "BAD_REQUEST");
   });
 
   it("without Stripe keys, refund fails as 'not configured'", async () => {
     payments.set(1, makePayment({ id: 1, status: "completed", source: "stripe", stripePaymentIntentId: "pi_1" }));
     try {
-      await refundStripePayment(1);
+      await refundStripePayment(1, 1);
       expect.unreachable("expected not-configured error");
     } catch (err) {
       expect((err as TRPCError).message).toMatch(/Stripe is not configured/);
@@ -596,12 +604,12 @@ describe("payments.create — honest manual recording (staff router)", () => {
 describe("portal.createCheckoutSession — ownership first", () => {
   async function portalCaller(clientId: number) {
     const token = await portalToken(clientId);
-    mockedDb.getClientById.mockImplementation(async (id: number) =>
-      id === clientId ? ({ id: clientId, name: "Client", email: "c@example.com" } as never) : undefined,
+    mockedDb.getClientById.mockImplementation(async (_businessId: number, id: number) =>
+      id === clientId ? ({ id: clientId, businessId: 1, name: "Client", email: "c@example.com" } as never) : undefined,
     );
     vi.mocked(portalDb).getPortalAccountByClientId.mockImplementation(async (id: number) =>
       id === clientId
-        ? ({ id: 10 + clientId, clientId, email: "c@example.com" } as never)
+        ? ({ id: 10 + clientId, businessId: 1, clientId, email: "c@example.com" } as never)
         : undefined,
     );
     const ctx = {

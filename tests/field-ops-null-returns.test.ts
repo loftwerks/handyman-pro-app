@@ -16,21 +16,21 @@ describe("single-row getters return null (never undefined) on a miss", () => {
   it("getJobSignatureByJobId returns null for a job with no signature", async () => {
     const conn = await db.getDb();
     expect(conn, "dev DB must be available (DATABASE_URL from .env)").toBeTruthy();
-    const result = await db.getJobSignatureByJobId(999999);
+    const result = await db.getJobSignatureByJobId(1, 999999);
     expect(result).toBeNull();
   });
 
   it("getJobPhotoById returns null for an unknown photo", async () => {
     const conn = await db.getDb();
     expect(conn, "dev DB must be available (DATABASE_URL from .env)").toBeTruthy();
-    const result = await db.getJobPhotoById(999999);
+    const result = await db.getJobPhotoById(1, 999999);
     expect(result).toBeNull();
   });
 
   it("getNotificationPreferences returns null for an unknown recipient", async () => {
     const conn = await db.getDb();
     expect(conn, "dev DB must be available (DATABASE_URL from .env)").toBeTruthy();
-    const result = await db.getNotificationPreferences("admin", 999999);
+    const result = await db.getNotificationPreferences(1, "admin", 999999);
     expect(result).toBeNull();
   });
 });

@@ -65,6 +65,7 @@ vi.mock("../server/db", () => {
 
 type PortalAccountRow = {
   id: number;
+  businessId: number;
   clientId: number;
   email: string;
   passwordHash: string;
@@ -74,8 +75,8 @@ type PortalAccountRow = {
   updatedAt: Date;
 };
 
-const clientA = { id: 1, name: "Alice Client", email: "alice@example.com" };
-const clientB = { id: 2, name: "Bob Client", email: "bob@example.com" };
+const clientA = { id: 1, businessId: 1, name: "Alice Client", email: "alice@example.com" };
+const clientB = { id: 2, businessId: 1, name: "Bob Client", email: "bob@example.com" };
 
 let accountA: PortalAccountRow;
 let accountB: PortalAccountRow;
@@ -120,6 +121,7 @@ beforeEach(async () => {
   vi.clearAllMocks();
   accountA = {
     id: 10,
+    businessId: 1,
     clientId: 1,
     email: "alice@example.com",
     passwordHash: await hashPassword("portal-pass-123"),
@@ -130,6 +132,7 @@ beforeEach(async () => {
   };
   accountB = {
     id: 11,
+    businessId: 1,
     clientId: 2,
     email: "bob@example.com",
     passwordHash: await hashPassword("bob-portal-pass"),
@@ -146,7 +149,7 @@ beforeEach(async () => {
   vi.mocked(portalDb.getPortalAccountByClientId).mockImplementation(async (clientId: number) =>
     accounts.find((a) => a.clientId === clientId),
   );
-  vi.mocked(portalDb.setResetToken).mockImplementation(async (accountId: number, tokenHash: string, expiresAt: Date) => {
+  vi.mocked(portalDb.setResetToken).mockImplementation(async (_businessId: number, accountId: number, tokenHash: string, expiresAt: Date) => {
     const account = accounts.find((a) => a.id === accountId);
     if (account) {
       account.resetTokenHash = tokenHash;
@@ -166,7 +169,7 @@ beforeEach(async () => {
     }
     return null as never;
   });
-  vi.mocked(portalDb.updatePortalPassword).mockImplementation(async (accountId: number, passwordHash: string) => {
+  vi.mocked(portalDb.updatePortalPassword).mockImplementation(async (_businessId: number, accountId: number, passwordHash: string) => {
     const account = accounts.find((a) => a.id === accountId);
     if (account) {
       account.passwordHash = passwordHash;
@@ -180,19 +183,19 @@ beforeEach(async () => {
     ) as never,
   );
 
-  vi.mocked(db.getClientById).mockImplementation(async (id: number) =>
+  vi.mocked(db.getClientById).mockImplementation(async (_businessId: number, id: number) =>
     id === 1 ? (clientA as never) : id === 2 ? (clientB as never) : undefined,
   );
-  vi.mocked(db.getInvoices).mockImplementation(async (filters?: { clientId?: number }) =>
+  vi.mocked(db.getInvoices).mockImplementation(async (_businessId: number, filters?: { clientId?: number }) =>
     (filters?.clientId === 1 ? [invoiceA] : filters?.clientId === 2 ? [invoiceB] : [invoiceA, invoiceB]) as never,
   );
-  vi.mocked(db.getInvoiceById).mockImplementation(async (id: number) =>
+  vi.mocked(db.getInvoiceById).mockImplementation(async (_businessId: number, id: number) =>
     id === 100 ? (invoiceA as never) : id === 200 ? (invoiceB as never) : undefined,
   );
-  vi.mocked(db.getServiceRequests).mockImplementation(async (filters?: { clientId?: number }) =>
+  vi.mocked(db.getServiceRequests).mockImplementation(async (_businessId: number, filters?: { clientId?: number }) =>
     (filters?.clientId === 1 ? [requestA] : filters?.clientId === 2 ? [requestB] : [requestA, requestB]) as never,
   );
-  vi.mocked(db.getServiceRequestById).mockImplementation(async (id: number) =>
+  vi.mocked(db.getServiceRequestById).mockImplementation(async (_businessId: number, id: number) =>
     id === 10 ? (requestA as never) : id === 20 ? (requestB as never) : undefined,
   );
   vi.mocked(db.createServiceRequest).mockResolvedValue(99 as never);
@@ -275,7 +278,7 @@ describe("portal scoping", () => {
     const { ctx } = makeCtx(token);
     const caller = appRouter.createCaller(ctx);
     const result = await caller.portal.myInvoices();
-    expect(db.getInvoices).toHaveBeenCalledWith({ clientId: 1 });
+    expect(db.getInvoices).toHaveBeenCalledWith(1, { clientId: 1 });
     expect(result).toEqual([invoiceA]);
   });
 
@@ -376,6 +379,7 @@ describe("portal password reset", () => {
 
     const adminUser = {
       id: 1,
+      businessId: 1,
       openId: "admin-openid",
       name: "Owner",
       email: "owner@example.com",

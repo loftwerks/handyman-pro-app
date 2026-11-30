@@ -57,12 +57,14 @@ vi.mock("../server/db", () => {
     respondToEstimate: fn(),
     expireEstimate: fn(),
     recordChangeRequest: fn(),
+    getBusinessOwnerId: fn(),
     createNotification: fn(),
   };
 });
 
 type PortalAccountRow = {
   id: number;
+  businessId: number;
   clientId: number;
   email: string;
   passwordHash: string;
@@ -72,8 +74,8 @@ type PortalAccountRow = {
   updatedAt: Date;
 };
 
-const clientA = { id: 1, name: "Alice Client", email: "alice@example.com" };
-const clientB = { id: 2, name: "Bob Client", email: "bob@example.com" };
+const clientA = { id: 1, businessId: 1, name: "Alice Client", email: "alice@example.com" };
+const clientB = { id: 2, businessId: 1, name: "Bob Client", email: "bob@example.com" };
 
 let accountA: PortalAccountRow;
 let estimates: Estimate[];
@@ -82,6 +84,7 @@ let notifications: InsertNotification[];
 function makeEstimate(partial: Partial<Estimate> & { id: number }): Estimate {
   return {
     estimateNumber: `EST-${String(partial.id).padStart(6, "0")}`,
+    businessId: 1,
     clientId: 1,
     categoryId: null,
     title: "Test estimate",
@@ -157,6 +160,7 @@ beforeEach(async () => {
   vi.clearAllMocks();
   accountA = {
     id: 10,
+    businessId: 1,
     clientId: 1,
     email: "alice@example.com",
     passwordHash: await hashPassword("portal-pass-123"),
@@ -167,6 +171,7 @@ beforeEach(async () => {
   };
   const accountB: PortalAccountRow = {
     id: 11,
+    businessId: 1,
     clientId: 2,
     email: "bob@example.com",
     passwordHash: await hashPassword("bob-portal-pass"),
@@ -213,19 +218,19 @@ beforeEach(async () => {
   vi.mocked(portalDb.getPortalAccountByClientId).mockImplementation(async (clientId: number) =>
     accounts.find((a) => a.clientId === clientId),
   );
-  vi.mocked(db.getClientById).mockImplementation(async (id: number) =>
+  vi.mocked(db.getClientById).mockImplementation(async (_businessId: number, id: number) =>
     id === 1 ? (clientA as never) : id === 2 ? (clientB as never) : undefined,
   );
 
   // In-memory store with the real db semantics: viewed is idempotent for
   // already-viewed rows; responses enforce the real transition table.
-  vi.mocked(db.getEstimates).mockImplementation(async (filters?: { clientId?: number }) =>
+  vi.mocked(db.getEstimates).mockImplementation(async (_businessId: number, filters?: { clientId?: number }) =>
     estimates.filter((e) => filters?.clientId === undefined || e.clientId === filters.clientId),
   );
-  vi.mocked(db.getEstimateById).mockImplementation(async (id: number) =>
+  vi.mocked(db.getEstimateById).mockImplementation(async (_businessId: number, id: number) =>
     estimates.find((e) => e.id === id),
   );
-  vi.mocked(db.markEstimateViewed).mockImplementation(async (id: number) => {
+  vi.mocked(db.markEstimateViewed).mockImplementation(async (_businessId: number, id: number) => {
     const estimate = estimates.find((e) => e.id === id);
     if (!estimate) throw new Error(`Estimate ${id} not found`);
     if (estimate.status === "viewed") return estimate;
@@ -237,7 +242,7 @@ beforeEach(async () => {
     return estimate;
   });
   vi.mocked(db.respondToEstimate).mockImplementation(
-    async (id: number, decision: "approved" | "declined", declineReason?: string) => {
+    async (_businessId: number, id: number, decision: "approved" | "declined", declineReason?: string) => {
       const estimate = estimates.find((e) => e.id === id);
       if (!estimate) throw new Error(`Estimate ${id} not found`);
       if (!canTransition(estimate.status, decision)) {
@@ -254,7 +259,7 @@ beforeEach(async () => {
       return estimate;
     },
   );
-  vi.mocked(db.expireEstimate).mockImplementation(async (id: number) => {
+  vi.mocked(db.expireEstimate).mockImplementation(async (_businessId: number, id: number) => {
     const estimate = estimates.find((e) => e.id === id);
     if (!estimate) throw new Error(`Estimate ${id} not found`);
     if (!canTransition(estimate.status, "expired")) {
@@ -266,7 +271,7 @@ beforeEach(async () => {
     estimate.status = "expired";
     return estimate;
   });
-  vi.mocked(db.recordChangeRequest).mockImplementation(async (id: number, message: string) => {
+  vi.mocked(db.recordChangeRequest).mockImplementation(async (_businessId: number, id: number, message: string) => {
     const estimate = estimates.find((e) => e.id === id);
     if (!estimate) throw new Error(`Estimate ${id} not found`);
     if (estimate.status !== "sent" && estimate.status !== "viewed") {
@@ -279,6 +284,7 @@ beforeEach(async () => {
     estimate.changeRequestedAt = new Date();
     return estimate;
   });
+  vi.mocked(db.getBusinessOwnerId).mockImplementation(async () => 1 as never);
   vi.mocked(db.createNotification).mockImplementation(async (data: InsertNotification) => {
     notifications.push(data);
     return 1;
@@ -291,7 +297,7 @@ describe("portal.myEstimates", () => {
     const { ctx } = makeCtx(token);
     const caller = appRouter.createCaller(ctx);
     const result = await caller.portal.myEstimates();
-    expect(db.getEstimates).toHaveBeenCalledWith({ clientId: 1 });
+    expect(db.getEstimates).toHaveBeenCalledWith(1, { clientId: 1 });
     expect(result.map((e) => e.id).sort()).toEqual([500, 501, 502, 503, 504, 505]);
     expect(result.every((e) => e.clientId === 1)).toBe(true);
     // Staff-only columns never leak to the portal.
@@ -352,7 +358,7 @@ describe("portal.estimateById and viewed tracking", () => {
     const { ctx } = makeCtx(token);
     const caller = appRouter.createCaller(ctx);
     const result = await caller.portal.estimateById({ id: 500 });
-    expect(db.markEstimateViewed).toHaveBeenCalledWith(500);
+    expect(db.markEstimateViewed).toHaveBeenCalledWith(1, 500);
     expect(result.status).toBe("viewed");
     expect(result.viewedAt).not.toBeNull();
     expect(result.lineItems).toHaveLength(1);
@@ -402,7 +408,7 @@ describe("portal.approveEstimate", () => {
     const { ctx } = makeCtx(token);
     const caller = appRouter.createCaller(ctx);
     const result = await caller.portal.approveEstimate({ id: 500 });
-    expect(db.respondToEstimate).toHaveBeenCalledWith(500, "approved");
+    expect(db.respondToEstimate).toHaveBeenCalledWith(1, 500, "approved");
     expect(result.status).toBe("approved");
     expect(result.respondedAt).not.toBeNull();
   });
@@ -438,7 +444,7 @@ describe("portal.approveEstimate", () => {
     const caller = appRouter.createCaller(ctx);
     await expectCode(caller.portal.approveEstimate({ id: 505 }), "BAD_REQUEST");
     expect(db.respondToEstimate).not.toHaveBeenCalled();
-    expect(db.expireEstimate).toHaveBeenCalledWith(505);
+    expect(db.expireEstimate).toHaveBeenCalledWith(1, 505);
     expect(estimates.find((e) => e.id === 505)?.status).toBe("expired");
   });
 });
@@ -449,7 +455,7 @@ describe("portal.declineEstimate", () => {
     const { ctx } = makeCtx(token);
     const caller = appRouter.createCaller(ctx);
     const result = await caller.portal.declineEstimate({ id: 500, reason: "Too expensive right now" });
-    expect(db.respondToEstimate).toHaveBeenCalledWith(500, "declined", "Too expensive right now");
+    expect(db.respondToEstimate).toHaveBeenCalledWith(1, 500, "declined", "Too expensive right now");
     expect(result.status).toBe("declined");
     expect(result.respondedAt).not.toBeNull();
     expect(notifications).toHaveLength(1);
@@ -467,7 +473,7 @@ describe("portal.declineEstimate", () => {
     const { ctx } = makeCtx(token);
     const caller = appRouter.createCaller(ctx);
     const result = await caller.portal.declineEstimate({ id: 500, reason: "Too expensive right now" });
-    expect(db.respondToEstimate).toHaveBeenCalledWith(500, "declined", "Too expensive right now");
+    expect(db.respondToEstimate).toHaveBeenCalledWith(1, 500, "declined", "Too expensive right now");
     expect(result.status).toBe("declined");
     expect(result.declineReason).toBe("Too expensive right now");
     expect(estimates.find((e) => e.id === 500)?.declineReason).toBe("Too expensive right now");
@@ -560,6 +566,7 @@ describe("portal.requestChanges", () => {
       message: "Can you use a brushed-nickel faucet instead?",
     });
     expect(db.recordChangeRequest).toHaveBeenCalledWith(
+      1,
       500,
       "Can you use a brushed-nickel faucet instead?",
     );
@@ -580,7 +587,7 @@ describe("portal.requestChanges", () => {
       "BAD_REQUEST",
     );
     expect(db.recordChangeRequest).not.toHaveBeenCalled();
-    expect(db.expireEstimate).toHaveBeenCalledWith(505);
+    expect(db.expireEstimate).toHaveBeenCalledWith(1, 505);
     expect(estimates.find((e) => e.id === 505)?.status).toBe("expired");
     expect(notifications).toHaveLength(0);
   });
