@@ -49,8 +49,34 @@ const status: SchedulerStatus = {
   totalRuns: 0,
 };
 
-export function getSchedulerStatus(): SchedulerStatus {
-  return { ...status };
+// Last-run status per business (a business admin only ever sees their own
+// slice; the global aggregate is for the server log / platform use).
+const statusByBusiness = new Map<number, SchedulerStatus>();
+const businessRuns = new Map<number, number>();
+
+function emptyStatus(): SchedulerStatus {
+  return {
+    lastRunAt: null,
+    servicesExamined: 0,
+    jobsGenerated: 0,
+    remindersSent: 0,
+    remindersSkipped: 0,
+    estimatesExpired: 0,
+    invoicesOverdue: 0,
+    overdueRemindersQueued: 0,
+    remindersSmsSent: 0,
+    remindersEmailSent: 0,
+    overdueRemindersSent: 0,
+    lastError: null,
+    lastRunDurationMs: null,
+    totalRuns: 0,
+  };
+}
+
+export function getSchedulerStatus(businessId?: number): SchedulerStatus {
+  if (businessId === undefined) return { ...status };
+  const slice = statusByBusiness.get(businessId);
+  return slice ? { ...slice } : emptyStatus();
 }
 
 interface ReminderTickResult {
@@ -74,8 +100,8 @@ interface ReminderTickResult {
  * Dedupe: a job that already has an appointment_reminder notification
  * created today is skipped, so a restart or double tick never double-reminds.
  */
-export async function sendAppointmentReminders(now: Date = new Date()): Promise<ReminderTickResult> {
-  const requests = await db.getServiceRequests();
+export async function sendAppointmentReminders(businessId: number, now: Date = new Date()): Promise<ReminderTickResult> {
+  const requests = await db.getServiceRequests(businessId);
   let examined = 0;
   let sent = 0;
   let skipped = 0;
@@ -84,7 +110,7 @@ export async function sendAppointmentReminders(now: Date = new Date()): Promise<
 
   // Phase 7: the default reminder lead time can be set in integration
   // settings (SendGrid/Twilio); a per-recipient preference still wins.
-  const defaultLeadHours = (await getDefaultReminderLeadHours()) ?? 24;
+  const defaultLeadHours = (await getDefaultReminderLeadHours(businessId)) ?? 24;
 
   for (const request of requests) {
     if (!request.scheduledDate) continue;
@@ -109,7 +135,7 @@ export async function sendAppointmentReminders(now: Date = new Date()): Promise<
 
     let due = false;
     for (const recipient of recipients) {
-      const prefs = await db.getNotificationPreferences(recipient.recipientType, recipient.recipientId);
+      const prefs = await db.getNotificationPreferences(businessId, recipient.recipientType, recipient.recipientId);
       if (prefs && !prefs.appointmentReminders) continue;
       const hoursBefore = prefs?.reminderHoursBefore ?? defaultLeadHours;
       if (hoursUntil <= hoursBefore && hoursUntil > hoursBefore - 24) {
@@ -121,14 +147,14 @@ export async function sendAppointmentReminders(now: Date = new Date()): Promise<
 
     examined += 1;
 
-    if (await db.hasAppointmentReminderToday(request.id)) {
+    if (await db.hasAppointmentReminderToday(businessId, request.id)) {
       skipped += 1;
       console.log(`[Scheduler] Reminder skipped: job ${request.id} already reminded today`);
       continue;
     }
 
     try {
-      await db.notifyAppointmentReminder(request.id);
+      await db.notifyAppointmentReminder(businessId, request.id);
       sent += 1;
       console.log(
         `[Scheduler] Reminder sent: job ${request.id} "${request.title}" scheduled ${scheduledAt.toISOString()}`,
@@ -144,7 +170,7 @@ export async function sendAppointmentReminders(now: Date = new Date()): Promise<
     // provider is configured this is a no-op (the in-app + push
     // reminder above is the whole reminder, as before).
     try {
-      const channels = await sendAppointmentReminderChannels(request.id);
+      const channels = await sendAppointmentReminderChannels(businessId, request.id);
       if (channels.sms?.sent) smsSent += 1;
       if (channels.email?.sent) emailSent += 1;
     } catch (error) {
@@ -160,9 +186,8 @@ export async function sendAppointmentReminders(now: Date = new Date()): Promise<
  * then send appointment reminders. Never throws — errors are recorded in
  * the last-run status so a silent failure is detectable.
  */
-export async function runSchedulerTick(): Promise<SchedulerStatus> {
+async function runBusinessTick(businessId: number, runStarted: string): Promise<SchedulerStatus> {
   const startedAt = Date.now();
-  const runStarted = new Date().toISOString();
   let servicesExamined = 0;
   let jobsGenerated = 0;
   let remindersSent = 0;
@@ -170,50 +195,50 @@ export async function runSchedulerTick(): Promise<SchedulerStatus> {
   let lastError: string | null = null;
 
   try {
-    const result = await db.processRecurringServices();
+    const result = await db.processRecurringServices(businessId);
     servicesExamined = result.examined;
     jobsGenerated = result.generated;
     if (result.errors > 0) {
       lastError = `${result.errors} recurring service(s) failed to generate`;
     }
     console.log(
-      `[Scheduler] Tick ${runStarted}: examined ${servicesExamined} due recurring service(s), generated ${jobsGenerated} job(s), ${result.errors} error(s)`,
+      `[Scheduler] Tick ${runStarted} business ${businessId}: examined ${servicesExamined} due recurring service(s), generated ${jobsGenerated} job(s), ${result.errors} error(s)`,
     );
   } catch (error) {
     lastError = error instanceof Error ? error.message : String(error);
-    console.error(`[Scheduler] Tick ${runStarted}: recurring processing failed:`, error);
+    console.error(`[Scheduler] Tick ${runStarted} business ${businessId}: recurring processing failed:`, error);
   }
 
   let remindersSmsSent = 0;
   let remindersEmailSent = 0;
   try {
-    const reminders = await sendAppointmentReminders();
+    const reminders = await sendAppointmentReminders(businessId);
     remindersSent = reminders.sent;
     remindersSkipped = reminders.skipped;
     remindersSmsSent = reminders.smsSent;
     remindersEmailSent = reminders.emailSent;
     console.log(
-      `[Scheduler] Tick ${runStarted}: reminders examined ${reminders.examined}, sent ${reminders.sent}, skipped ${reminders.skipped}, sms ${reminders.smsSent}, email ${reminders.emailSent}`,
+      `[Scheduler] Tick ${runStarted} business ${businessId}: reminders examined ${reminders.examined}, sent ${reminders.sent}, skipped ${reminders.skipped}, sms ${reminders.smsSent}, email ${reminders.emailSent}`,
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     lastError = lastError ? `${lastError}; reminders failed: ${message}` : `reminders failed: ${message}`;
-    console.error(`[Scheduler] Tick ${runStarted}: appointment reminders failed:`, error);
+    console.error(`[Scheduler] Tick ${runStarted} business ${businessId}: appointment reminders failed:`, error);
   }
 
   // Phase 2 Step 0: expire sent/viewed estimates past their expiry date.
   // Its own try/catch so an expiry failure never blocks the other tick work.
   let estimatesExpired = 0;
   try {
-    const expiredIds = await db.expireDueEstimates();
+    const expiredIds = await db.expireDueEstimates(businessId);
     estimatesExpired = expiredIds.length;
     if (estimatesExpired > 0) {
-      console.log(`[Scheduler] Tick ${runStarted}: expired ${estimatesExpired} estimate(s): ${expiredIds.join(", ")}`);
+      console.log(`[Scheduler] Tick ${runStarted} business ${businessId}: expired ${estimatesExpired} estimate(s): ${expiredIds.join(", ")}`);
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     lastError = lastError ? `${lastError}; estimate expiry failed: ${message}` : `estimate expiry failed: ${message}`;
-    console.error(`[Scheduler] Tick ${runStarted}: estimate expiry failed:`, error);
+    console.error(`[Scheduler] Tick ${runStarted} business ${businessId}: estimate expiry failed:`, error);
   }
 
   // Phase 2: flip past-due sent invoices to overdue and queue reminders
@@ -223,56 +248,122 @@ export async function runSchedulerTick(): Promise<SchedulerStatus> {
   let overdueRemindersQueued = 0;
   let overdueRemindersSent = 0;
   try {
-    const overdue = await db.processOverdueInvoices();
+    const overdue = await db.processOverdueInvoices(businessId);
     invoicesOverdue = overdue.overdueIds.length;
     overdueRemindersQueued = overdue.remindersQueued;
     if (invoicesOverdue > 0 || overdueRemindersQueued > 0) {
       console.log(
-        `[Scheduler] Tick ${runStarted}: ${invoicesOverdue} invoice(s) newly overdue, ${overdueRemindersQueued} overdue reminder(s) queued`,
+        `[Scheduler] Tick ${runStarted} business ${businessId}: ${invoicesOverdue} invoice(s) newly overdue, ${overdueRemindersQueued} overdue reminder(s) queued`,
       );
     }
     // Phase 7: send the queued overdue reminders by email when
     // SendGrid is configured. Best-effort: failures stay queued/failed
     // in the delivery log and never fail the tick.
     try {
-      const sent = await sendQueuedOverdueReminders();
+      const sent = await sendQueuedOverdueReminders(businessId);
       overdueRemindersSent = sent.sent;
       if (sent.examined > 0) {
         console.log(
-          `[Scheduler] Tick ${runStarted}: overdue reminders examined ${sent.examined}, sent ${sent.sent}, failed ${sent.failed}${sent.skippedNotConfigured ? " (no email provider configured)" : ""}`,
+          `[Scheduler] Tick ${runStarted} business ${businessId}: overdue reminders examined ${sent.examined}, sent ${sent.sent}, failed ${sent.failed}${sent.skippedNotConfigured ? " (no email provider configured)" : ""}`,
         );
       }
     } catch (error) {
-      console.error(`[Scheduler] Tick ${runStarted}: overdue reminder send failed:`, error);
+      console.error(`[Scheduler] Tick ${runStarted} business ${businessId}: overdue reminder send failed:`, error);
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     lastError = lastError ? `${lastError}; overdue processing failed: ${message}` : `overdue processing failed: ${message}`;
-    console.error(`[Scheduler] Tick ${runStarted}: overdue processing failed:`, error);
+    console.error(`[Scheduler] Tick ${runStarted} business ${businessId}: overdue processing failed:`, error);
   }
 
-  status.lastRunAt = runStarted;
-  status.servicesExamined = servicesExamined;
-  status.jobsGenerated = jobsGenerated;
-  status.remindersSent = remindersSent;
-  status.remindersSkipped = remindersSkipped;
-  status.remindersSmsSent = remindersSmsSent;
-  status.remindersEmailSent = remindersEmailSent;
-  status.estimatesExpired = estimatesExpired;
-  status.invoicesOverdue = invoicesOverdue;
-  status.overdueRemindersQueued = overdueRemindersQueued;
-  status.overdueRemindersSent = overdueRemindersSent;
-  status.lastError = lastError;
-  status.lastRunDurationMs = Date.now() - startedAt;
-  status.totalRuns += 1;
+  const totalRuns = (businessRuns.get(businessId) ?? 0) + 1;
+  businessRuns.set(businessId, totalRuns);
+  const slice: SchedulerStatus = {
+    lastRunAt: runStarted,
+    servicesExamined,
+    jobsGenerated,
+    remindersSent,
+    remindersSkipped,
+    remindersSmsSent,
+    remindersEmailSent,
+    estimatesExpired,
+    invoicesOverdue,
+    overdueRemindersQueued,
+    overdueRemindersSent,
+    lastError,
+    lastRunDurationMs: Date.now() - startedAt,
+    totalRuns,
+  };
 
   console.log(
-    `[Scheduler] Tick ${runStarted} finished in ${status.lastRunDurationMs}ms: ` +
+    `[Scheduler] Tick ${runStarted} business ${businessId} finished in ${slice.lastRunDurationMs}ms: ` +
       `jobsGenerated=${jobsGenerated}, remindersSent=${remindersSent}, remindersSkipped=${remindersSkipped}, ` +
-      `remindersSmsSent=${status.remindersSmsSent}, remindersEmailSent=${status.remindersEmailSent}, ` +
+      `remindersSmsSent=${slice.remindersSmsSent}, remindersEmailSent=${slice.remindersEmailSent}, ` +
       `estimatesExpired=${estimatesExpired}, invoicesOverdue=${invoicesOverdue}, overdueRemindersQueued=${overdueRemindersQueued}, overdueRemindersSent=${overdueRemindersSent}, lastError=${lastError ?? "none"}`,
   );
 
+  return slice;
+}
+
+
+/**
+ * One scheduler tick: loop every usable business (trialing / active /
+ * past_due within grace) and run its tick with its own settings, then
+ * aggregate the counts into the global status. A failure in one
+ * business never blocks the others — it is recorded on that business's
+ * slice and in the aggregate lastError.
+ */
+export async function runSchedulerTick(): Promise<SchedulerStatus> {
+  const startedAt = Date.now();
+  const runStarted = new Date().toISOString();
+  const agg = emptyStatus();
+  agg.lastRunAt = runStarted;
+  const errors: string[] = [];
+
+  let businesses: import("../drizzle/schema").Business[] = [];
+  try {
+    businesses = await db.getAllBusinesses();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    status.lastError = `failed to list businesses: ${message}`;
+    status.lastRunAt = runStarted;
+    status.lastRunDurationMs = Date.now() - startedAt;
+    status.totalRuns += 1;
+    console.error(`[Scheduler] Tick ${runStarted}: failed to list businesses:`, error);
+    return getSchedulerStatus();
+  }
+
+  for (const business of businesses) {
+    if (!db.isBusinessUsable(business)) continue;
+    try {
+      const slice = await runBusinessTick(business.id, runStarted);
+      statusByBusiness.set(business.id, slice);
+      agg.servicesExamined += slice.servicesExamined;
+      agg.jobsGenerated += slice.jobsGenerated;
+      agg.remindersSent += slice.remindersSent;
+      agg.remindersSkipped += slice.remindersSkipped;
+      agg.remindersSmsSent += slice.remindersSmsSent;
+      agg.remindersEmailSent += slice.remindersEmailSent;
+      agg.estimatesExpired += slice.estimatesExpired;
+      agg.invoicesOverdue += slice.invoicesOverdue;
+      agg.overdueRemindersQueued += slice.overdueRemindersQueued;
+      agg.overdueRemindersSent += slice.overdueRemindersSent;
+      if (slice.lastError) errors.push(`business ${business.id}: ${slice.lastError}`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      errors.push(`business ${business.id}: ${message}`);
+      console.error(`[Scheduler] Tick ${runStarted} business ${business.id} failed:`, error);
+    }
+  }
+
+  agg.lastError = errors.length > 0 ? errors.join("; ") : null;
+  agg.lastRunDurationMs = Date.now() - startedAt;
+  agg.totalRuns = status.totalRuns + 1;
+  Object.assign(status, agg);
+  console.log(
+    `[Scheduler] Tick ${runStarted} finished in ${agg.lastRunDurationMs}ms across ${businesses.filter((b) => db.isBusinessUsable(b)).length} business(es): ` +
+      `jobsGenerated=${agg.jobsGenerated}, remindersSent=${agg.remindersSent}, lastError=${agg.lastError ?? "none"}`,
+  );
   return getSchedulerStatus();
 }
 

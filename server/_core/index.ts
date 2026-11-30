@@ -11,7 +11,9 @@ import { initializeScheduler } from "../recurring-scheduler";
 import { stripeWebhookHandler } from "../stripe";
 import { sdk } from "./sdk";
 import * as db from "../db";
-import { resolveJobPhotoPath } from "../jobPhotos";
+import { findJobPhotoPath } from "../jobPhotos";
+import { isBusinessAdmin } from "../tenancy";
+import * as portalDb from "../portalDb";
 import { verifyPortalToken } from "./portalAuth";
 import { PORTAL_COOKIE_NAME } from "../portalRouter";
 import { parse as parseCookieHeader } from "cookie";
@@ -106,14 +108,20 @@ async function startServer() {
       user = null;
     }
     if (user) {
+      // Cross-tenant: a staff session only ever serves its own business's
+      // photos (platform admins have no business and get 403 here).
+      if (user.businessId !== photo.businessId) {
+        res.sendStatus(403);
+        return;
+      }
       if (user.role === "technician") {
-        const job = await db.getServiceRequestById(photo.jobId);
-        const tech = await db.getTechnicianByUserId(user.id);
+        const job = await db.getServiceRequestById(photo.businessId, photo.jobId);
+        const tech = await db.getTechnicianByUserId(photo.businessId, user.id);
         if (!job || !tech || job.technicianId !== tech.id) {
           res.sendStatus(403);
           return;
         }
-      } else if (user.role !== "admin") {
+      } else if (!isBusinessAdmin(user)) {
         res.sendStatus(403);
         return;
       }
@@ -136,7 +144,12 @@ async function startServer() {
         res.sendStatus(401);
         return;
       }
-      const job = await db.getServiceRequestById(photo.jobId);
+      const account = await portalDb.getPortalAccountByClientId(portalClientId);
+      if (!account || account.businessId !== photo.businessId) {
+        res.sendStatus(403);
+        return;
+      }
+      const job = await db.getServiceRequestById(photo.businessId, photo.jobId);
       if (!job || job.clientId !== portalClientId) {
         res.sendStatus(403);
         return;
@@ -144,7 +157,9 @@ async function startServer() {
     }
     let filePath: string;
     try {
-      filePath = resolveJobPhotoPath(req.params.key);
+      // Per-business path first, legacy flat path as fallback (pre-Phase-8
+      // business-1 files). The business check above already ran.
+      filePath = findJobPhotoPath(req.params.key, photo.businessId);
     } catch {
       res.sendStatus(404);
       return;

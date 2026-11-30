@@ -2,6 +2,7 @@ import { z } from "zod";
 import { notifyOwner } from "./notification";
 import { getSchedulerStatus, runSchedulerTick } from "../recurring-scheduler";
 import { adminProcedure, protectedProcedure, publicProcedure, router } from "./trpc";
+import { ctxBusinessId } from "../tenancy";
 
 export const systemRouter = router({
   health: publicProcedure
@@ -31,9 +32,15 @@ export const systemRouter = router({
   // Last scheduler tick status (recurring generation + appointment
   // reminders). A null lastRunAt or a stale lastRunAt / non-null lastError
   // means the scheduler has not run or has failed — surfaced on the dashboard.
-  schedulerStatus: protectedProcedure.query(() => getSchedulerStatus()),
+  // Per-business view: a business admin only ever sees their own slice.
+  schedulerStatus: protectedProcedure.query(({ ctx }) => getSchedulerStatus(ctxBusinessId(ctx))),
 
   // Manually trigger a scheduler tick now (admin only). Returns the
   // updated last-run status.
-  runSchedulerNow: adminProcedure.mutation(() => runSchedulerTick()),
+  // Runs the tick for every usable business, but returns only the
+  // caller's own slice (the aggregate would leak other tenants' counts).
+  runSchedulerNow: adminProcedure.mutation(async ({ ctx }) => {
+    await runSchedulerTick();
+    return getSchedulerStatus(ctxBusinessId(ctx));
+  }),
 });
