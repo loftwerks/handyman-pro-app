@@ -168,7 +168,6 @@ export async function upsertUser(user: InsertUser): Promise<void> {
   if (!user.openId) {
     throw new Error("User openId is required for upsert");
   }
-
   const db = await getDb();
   if (!db) {
     console.warn("[Database] Cannot upsert user: database not available");
@@ -221,6 +220,18 @@ export async function upsertUser(user: InsertUser): Promise<void> {
     console.error("[Database] Failed to upsert user:", error);
     throw error;
   }
+}
+
+/**
+ * Insert a full staff user row (Phase 8 signup/invite). Unlike upsertUser
+ * (which only touches openId/name/email/role), this stamps businessId,
+ * passwordHash and isActive — the fields a password login needs.
+ */
+export async function createStaffUser(data: InsertUser): Promise<number> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  const result = await db.insert(users).values(data);
+  return result[0].insertId;
 }
 
 export async function getUserByOpenId(openId: string) {

@@ -6,6 +6,7 @@ import { getSessionCookieOptions } from "./_core/cookies";
 import { verifyPassword } from "./_core/passwords";
 import { sdk } from "./_core/sdk";
 import { systemRouter } from "./_core/systemRouter";
+import { tenancyRouter, businessesRouter, teamRouter } from "./tenancyRouter";
 import { portalRouter } from "./portalRouter";
 import { adminProcedure, protectedProcedure, publicProcedure, router } from "./_core/trpc";
 import { ctxBusinessId, isBusinessAdmin } from "./tenancy";
@@ -593,6 +594,11 @@ async function resolveOwnRecipient(businessId: number, user: User): Promise<Noti
 
 export const appRouter = router({
   system: systemRouter,
+
+  // Phase 8 — tenancy / businesses / team (signup, onboarding, invites).
+  tenancy: tenancyRouter,
+  businesses: businessesRouter,
+  team: teamRouter,
   portal: portalRouter,
   // Phase 7 — integrations (QuickBooks, Google Calendar, Twilio SMS,
   // SendGrid email, Google Maps). Admin-only for settings/status.
