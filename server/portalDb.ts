@@ -11,6 +11,11 @@ import { verifyPassword } from "./_core/passwords";
  * never persisted.
  */
 
+/**
+ * Global lookup by login email: login/reset have no caller business yet.
+ * The returned row carries businessId; every subsequent call scopes by it,
+ * and the router verifies account.businessId === client.businessId.
+ */
 export async function getPortalAccountByEmail(email: string): Promise<PortalAccount | undefined> {
   const db = await getDb();
   if (!db) return undefined;
@@ -18,6 +23,11 @@ export async function getPortalAccountByEmail(email: string): Promise<PortalAcco
   return result.length > 0 ? result[0] : undefined;
 }
 
+/**
+ * Global lookup by clientId: client ids are globally unique (one
+ * auto-increment sequence), so the row is unambiguous. Callers scope
+ * everything after it by the account/client businessId.
+ */
 export async function getPortalAccountByClientId(clientId: number): Promise<PortalAccount | undefined> {
   const db = await getDb();
   if (!db) return undefined;
@@ -26,29 +36,34 @@ export async function getPortalAccountByClientId(clientId: number): Promise<Port
 }
 
 export async function createPortalAccount(
+  businessId: number,
   clientId: number,
   email: string,
   passwordHash: string,
 ): Promise<number> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  const values: InsertPortalAccount = { clientId, email, passwordHash };
+  const values: InsertPortalAccount = { businessId, clientId, email, passwordHash };
   const result = await db.insert(portalAccounts).values(values);
   return result[0].insertId;
 }
 
-export async function setResetToken(accountId: number, tokenHash: string, expiresAt: Date): Promise<void> {
+export async function setResetToken(businessId: number, accountId: number, tokenHash: string, expiresAt: Date): Promise<void> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
   await db
     .update(portalAccounts)
     .set({ resetTokenHash: tokenHash, resetExpiresAt: expiresAt })
-    .where(eq(portalAccounts.id, accountId));
+    .where(and(eq(portalAccounts.businessId, businessId), eq(portalAccounts.id, accountId)));
 }
 
 /**
  * Find the account holding a given raw reset token (hash-verified, unexpired).
  * Returns null for unknown, expired, or already-used tokens.
+ */
+/**
+ * Global lookup by raw reset token (bearer secret, hash-verified). The
+ * returned row carries businessId; the password update scopes by it.
  */
 export async function verifyResetToken(token: string): Promise<PortalAccount | null> {
   const db = await getDb();
@@ -67,31 +82,31 @@ export async function verifyResetToken(token: string): Promise<PortalAccount | n
   return null;
 }
 
-export async function updatePortalPassword(accountId: number, passwordHash: string): Promise<void> {
+export async function updatePortalPassword(businessId: number, accountId: number, passwordHash: string): Promise<void> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
   await db
     .update(portalAccounts)
     .set({ passwordHash, resetTokenHash: null, resetExpiresAt: null })
-    .where(eq(portalAccounts.id, accountId));
+    .where(and(eq(portalAccounts.businessId, businessId), eq(portalAccounts.id, accountId)));
 }
 
 /** Change a portal account's login email (kept in sync when the client edits their contact email). */
-export async function updatePortalAccountEmail(accountId: number, email: string): Promise<void> {
+export async function updatePortalAccountEmail(businessId: number, accountId: number, email: string): Promise<void> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  await db.update(portalAccounts).set({ email }).where(eq(portalAccounts.id, accountId));
+  await db.update(portalAccounts).set({ email }).where(and(eq(portalAccounts.businessId, businessId), eq(portalAccounts.id, accountId)));
 }
 
 /** Accounts with a live (unexpired) reset token, newest first. */
-export async function listPendingResetAccounts(): Promise<PortalAccount[]> {
+export async function listPendingResetAccounts(businessId: number): Promise<PortalAccount[]> {
   const db = await getDb();
   if (!db) return [];
   return db
     .select()
     .from(portalAccounts)
     .where(
-      and(isNotNull(portalAccounts.resetTokenHash), gt(portalAccounts.resetExpiresAt, new Date())),
+      and(eq(portalAccounts.businessId, businessId), isNotNull(portalAccounts.resetTokenHash), gt(portalAccounts.resetExpiresAt, new Date())),
     )
     .orderBy(portalAccounts.resetExpiresAt);
 }

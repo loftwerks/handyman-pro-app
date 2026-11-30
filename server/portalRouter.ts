@@ -11,6 +11,7 @@ import type { Client, Estimate } from "../drizzle/schema";
 import * as db from "./db";
 import * as portalDb from "./portalDb";
 import { createCheckoutSessionForInvoice } from "./stripe";
+import { ctxBusinessId } from "./tenancy";
 
 /**
  * Customer-portal router (Phase 0).
@@ -39,7 +40,12 @@ function buildResetLink(token: string): string {
   return `/portal/reset?token=${token}`;
 }
 
-export type PortalClient = { clientId: number; accountId: number; client: Client };
+export type PortalClient = { clientId: number; accountId: number; client: Client; businessId: number };
+
+/** Business id of the authenticated portal caller (from their client row). */
+function pb(ctx: TrpcContext): number {
+  return (ctx as PortalContext).portalClient.businessId;
+}
 
 type PortalContext = TrpcContext & { portalClient: PortalClient };
 
@@ -73,12 +79,15 @@ export const portalProcedure = publicProcedure.use(async (opts) => {
     throw new TRPCError({ code: "UNAUTHORIZED", message: "Portal sign-in required" });
   }
   const account = await portalDb.getPortalAccountByClientId(clientId);
-  const client = await db.getClientById(clientId);
-  if (!account || !client) {
+  if (!account) {
+    throw new TRPCError({ code: "UNAUTHORIZED", message: "Portal sign-in required" });
+  }
+  const client = await db.getClientById(account.businessId, clientId);
+  if (!client || client.businessId !== account.businessId) {
     throw new TRPCError({ code: "UNAUTHORIZED", message: "Portal sign-in required" });
   }
   return next({
-    ctx: { ...ctx, portalClient: { clientId, accountId: account.id, client } } as PortalContext,
+    ctx: { ...ctx, portalClient: { clientId, accountId: account.id, client, businessId: client.businessId } } as PortalContext,
   });
 });
 
@@ -98,7 +107,7 @@ async function rejectIfExpired(estimate: Estimate): Promise<void> {
   if (estimate.status !== "sent" && estimate.status !== "viewed") return;
   if (!estimate.expiryDate) return;
   if (new Date(estimate.expiryDate).getTime() > Date.now()) return;
-  await db.expireEstimate(estimate.id);
+  await db.expireEstimate(estimate.businessId, estimate.id);
   throw new TRPCError({
     code: "BAD_REQUEST",
     message: `This estimate has expired (expiry date: ${new Date(estimate.expiryDate).toLocaleDateString()})`,
@@ -221,19 +230,20 @@ export function toPortalEstimate(estimate: Estimate): PortalEstimate {
 }
 
 /**
- * The business owner (admin user id 1, Dana Owner — see Phase 0 runbook).
  * Estimate decline reasons and change requests are persisted on the
  * estimate row (Phase 2 Step 0) AND notified to the office as admin
  * notifications, so the office sees them in-app even before opening the
- * estimate.
+ * estimate. The recipient is THAT business's owner (never a hardcoded
+ * user id); when a business has no owner/admin user the notification is
+ * skipped (the row is still persisted).
  */
-const OFFICE_ADMIN_USER_ID = 1;
-
-async function notifyOffice(params: { title: string; message: string; estimateId: number }) {
+async function notifyOffice(businessId: number, params: { title: string; message: string; estimateId: number }) {
   console.log(`[Estimate] ${params.title}: ${params.message}`);
-  await db.createNotification({
+  const ownerId = await db.getBusinessOwnerId(businessId);
+  if (ownerId === null) return;
+  await db.createNotification({ businessId,
     recipientType: "admin",
-    recipientId: OFFICE_ADMIN_USER_ID,
+    recipientId: ownerId,
     type: "status_update",
     title: params.title,
     message: params.message,
@@ -252,8 +262,8 @@ export const portalRouter = router({
       if (!account || !valid) {
         throw new TRPCError({ code: "UNAUTHORIZED", message: "Invalid email or password" });
       }
-      const client = await db.getClientById(account.clientId);
-      if (!client) {
+      const client = await db.getClientById(account.businessId, account.clientId);
+      if (!client || client.businessId !== account.businessId) {
         throw new TRPCError({ code: "UNAUTHORIZED", message: "Invalid email or password" });
       }
       const token = await signPortalToken(account.clientId);
@@ -271,11 +281,11 @@ export const portalRouter = router({
   me: portalProcedure.query(({ ctx }) => (ctx as PortalContext).portalClient.client),
 
   myRequests: portalProcedure.query(({ ctx }) =>
-    db.getServiceRequests({ clientId: (ctx as PortalContext).portalClient.clientId }),
+    db.getServiceRequests(pb(ctx), { clientId: (ctx as PortalContext).portalClient.clientId }),
   ),
 
   myRequest: portalProcedure.input(z.object({ id: z.number() })).query(async ({ ctx, input }) => {
-    const request = await db.getServiceRequestById(input.id);
+    const request = await db.getServiceRequestById(pb(ctx), input.id);
     if (!request) {
       throw new TRPCError({ code: "NOT_FOUND", message: "Request not found" });
     }
@@ -290,7 +300,7 @@ export const portalRouter = router({
   // Upcoming jobs: new/scheduled/in-progress jobs with a date, soonest first.
   myAppointments: portalProcedure.query(async ({ ctx }) => {
     const clientId = (ctx as PortalContext).portalClient.clientId;
-    const jobs = await db.getServiceRequests({ clientId });
+    const jobs = await db.getServiceRequests(pb(ctx), { clientId });
     return jobs
       .filter(
         (job) =>
@@ -306,10 +316,10 @@ export const portalRouter = router({
   // Completed jobs with their photos (Phase 3 photo gap, portal side).
   myServiceHistory: portalProcedure.query(async ({ ctx }) => {
     const clientId = (ctx as PortalContext).portalClient.clientId;
-    const jobs = await db.getServiceRequests({ clientId });
+    const jobs = await db.getServiceRequests(pb(ctx), { clientId });
     const completed = jobs.filter((job) => job.status === "completed");
     return Promise.all(
-      completed.map(async (job) => ({ ...job, photos: await db.getJobPhotos(job.id) })),
+      completed.map(async (job) => ({ ...job, photos: await db.getJobPhotos(pb(ctx), job.id) })),
     );
   }),
 
@@ -321,7 +331,7 @@ export const portalRouter = router({
   // detail view reads the stored rows, the portal reads these.
   myMessages: portalProcedure.query(async ({ ctx }) => {
     const clientId = (ctx as PortalContext).portalClient.clientId;
-    const all = await db.getClientCommunications(clientId);
+    const all = await db.getClientCommunications(pb(ctx), clientId);
     return all
       .filter((row) => row.channel === "portal")
       .map((row) => ({
@@ -341,8 +351,7 @@ export const portalRouter = router({
     )
     .mutation(async ({ ctx, input }) => {
       const { clientId, client } = (ctx as PortalContext).portalClient;
-      const id = await db.logCommunication({
-        clientId,
+      const id = await db.logCommunication({ businessId: pb(ctx), clientId,
         channel: "portal",
         direction: "inbound",
         subject: input.subject ?? null,
@@ -351,25 +360,28 @@ export const portalRouter = router({
         relatedId: null,
         status: "sent",
       });
-      await db.createNotification({
-        recipientType: "admin",
-        recipientId: OFFICE_ADMIN_USER_ID,
-        type: "status_update",
-        title: "New portal message",
-        message: `Message from ${client.name} (${client.email ?? "no email"}): ${input.body.slice(0, 200)}`,
-        relatedEntityType: "client",
-        relatedEntityId: clientId,
-      });
+      const ownerId = await db.getBusinessOwnerId(pb(ctx));
+      if (ownerId !== null) {
+        await db.createNotification({ businessId: pb(ctx),
+          recipientType: "admin",
+          recipientId: ownerId,
+          type: "status_update",
+          title: "New portal message",
+          message: `Message from ${client.name} (${client.email ?? "no email"}): ${input.body.slice(0, 200)}`,
+          relatedEntityType: "client",
+          relatedEntityId: clientId,
+        });
+      }
       if (id === null) {
         throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Could not send message" });
       }
-      return (await db.getClientCommunicationById(id)) ?? { id };
+      return (await db.getClientCommunicationById(pb(ctx), id)) ?? { id };
     }),
 
   // All communication history for the caller (estimates, invoices,
   // reminders, portal messages, review requests).
   myCommunications: portalProcedure.query(({ ctx }) =>
-    db.getClientCommunications((ctx as PortalContext).portalClient.clientId),
+    db.getClientCommunications(pb(ctx), (ctx as PortalContext).portalClient.clientId),
   ),
 
   // Submit a review for one of the caller's OWN completed jobs only.
@@ -384,7 +396,7 @@ export const portalRouter = router({
     )
     .mutation(async ({ ctx, input }) => {
       const clientId = (ctx as PortalContext).portalClient.clientId;
-      const job = await db.getServiceRequestById(input.serviceRequestId);
+      const job = await db.getServiceRequestById(pb(ctx), input.serviceRequestId);
       if (!job) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Request not found" });
       }
@@ -395,18 +407,16 @@ export const portalRouter = router({
           message: "Only completed jobs can be reviewed",
         });
       }
-      const existing = await db.getReviewByServiceRequestId(input.serviceRequestId);
+      const existing = await db.getReviewByServiceRequestId(pb(ctx), input.serviceRequestId);
       if (existing) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "This job already has a review" });
       }
-      const id = await db.createClientReview({
-        clientId,
+      const id = await db.createClientReview({ businessId: pb(ctx), clientId,
         serviceRequestId: input.serviceRequestId,
         rating: input.rating,
         feedback: input.feedback ?? null,
       });
-      await db.logCommunication({
-        clientId,
+      await db.logCommunication({ businessId: pb(ctx), clientId,
         channel: "portal",
         direction: "inbound",
         subject: "Review submitted",
@@ -439,23 +449,23 @@ export const portalRouter = router({
       // Snapshot the old email BEFORE the update: the client row must
       // not be compared after it has been overwritten.
       const previousEmail = client.email;
-      await db.updateClient(clientId, { ...rest, ...(email !== undefined ? { email } : {}) });
+      await db.updateClient(pb(ctx), clientId, { ...rest, ...(email !== undefined ? { email } : {}) });
       if (email !== undefined && email !== previousEmail) {
         try {
-          await portalDb.updatePortalAccountEmail(accountId, email);
+          await portalDb.updatePortalAccountEmail(pb(ctx), accountId, email);
         } catch (error) {
           console.error(`[Portal] Failed to sync portal account email for client ${clientId}:`, error);
         }
       }
-      return (await db.getClientById(clientId)) ?? null;
+      return (await db.getClientById(pb(ctx), clientId)) ?? null;
     }),
 
   myInvoices: portalProcedure.query(({ ctx }) =>
-    db.getInvoices({ clientId: (ctx as PortalContext).portalClient.clientId }),
+    db.getInvoices(pb(ctx), { clientId: (ctx as PortalContext).portalClient.clientId }),
   ),
 
   myInvoice: portalProcedure.input(z.object({ id: z.number() })).query(async ({ ctx, input }) => {
-    const invoice = await db.getInvoiceById(input.id);
+    const invoice = await db.getInvoiceById(pb(ctx), input.id);
     if (!invoice) {
       throw new TRPCError({ code: "NOT_FOUND", message: "Invoice not found" });
     }
@@ -466,12 +476,12 @@ export const portalRouter = router({
   // Phase 2 (invoicing): the owning customer only may download their own
   // invoice PDF (base64). Cross-customer → 403, same as myInvoice.
   myInvoicePdf: portalProcedure.input(z.object({ id: z.number() })).query(async ({ ctx, input }) => {
-    const invoice = await db.getInvoiceById(input.id);
+    const invoice = await db.getInvoiceById(pb(ctx), input.id);
     if (!invoice) {
       throw new TRPCError({ code: "NOT_FOUND", message: "Invoice not found" });
     }
     if (invoice.clientId !== (ctx as PortalContext).portalClient.clientId) forbidden();
-    const { pdf, fileName } = await db.buildInvoicePdf(input.id);
+    const { pdf, fileName } = await db.buildInvoicePdf(pb(ctx), input.id);
     return { fileName, contentType: "application/pdf", base64: pdf.toString("base64") };
   }),
 
@@ -481,14 +491,14 @@ export const portalRouter = router({
     .query(async ({ ctx, input }) => {
       const clientId = (ctx as PortalContext).portalClient.clientId;
       if (input?.invoiceId) {
-        const invoice = await db.getInvoiceById(input.invoiceId);
+        const invoice = await db.getInvoiceById(pb(ctx), input.invoiceId);
         if (!invoice) {
           throw new TRPCError({ code: "NOT_FOUND", message: "Invoice not found" });
         }
         if (invoice.clientId !== clientId) forbidden();
-        return db.getInvoiceReceipts(input.invoiceId);
+        return db.getInvoiceReceipts(pb(ctx), input.invoiceId);
       }
-      const all = await db.getInvoiceReceipts();
+      const all = await db.getInvoiceReceipts(pb(ctx), );
       return all.filter((receipt) => receipt.clientId === clientId);
     }),
 
@@ -500,12 +510,12 @@ export const portalRouter = router({
   createCheckoutSession: portalProcedure
     .input(z.object({ id: z.number(), payDeposit: z.boolean().optional() }))
     .mutation(async ({ ctx, input }) => {
-      const invoice = await db.getInvoiceById(input.id);
+      const invoice = await db.getInvoiceById(pb(ctx), input.id);
       if (!invoice) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Invoice not found" });
       }
       if (invoice.clientId !== (ctx as PortalContext).portalClient.clientId) forbidden();
-      return createCheckoutSessionForInvoice(invoice, { payDeposit: input.payDeposit });
+      return createCheckoutSessionForInvoice(pb(ctx), invoice, { payDeposit: input.payDeposit });
     }),
 
   // --- Estimates (Phase 1, portal side) ---------------------------------
@@ -516,14 +526,14 @@ export const portalRouter = router({
   // change request only from sent/viewed with the status left untouched.
 
   myEstimates: portalProcedure.query(async ({ ctx }) => {
-    const rows = await db.getEstimates({
+    const rows = await db.getEstimates(pb(ctx), {
       clientId: (ctx as PortalContext).portalClient.clientId,
     });
     return rows.map(toPortalEstimate);
   }),
 
   estimateById: portalProcedure.input(z.object({ id: z.number() })).query(async ({ ctx, input }) => {
-    const estimate = await db.getEstimateById(input.id);
+    const estimate = await db.getEstimateById(pb(ctx), input.id);
     if (!estimate) {
       throw new TRPCError({ code: "NOT_FOUND", message: "Estimate not found" });
     }
@@ -531,7 +541,7 @@ export const portalRouter = router({
     // Viewed event: opening the detail flips sent -> viewed via the shared
     // db function (idempotent; already-viewed rows are not re-stamped).
     if (estimate.status === "sent") {
-      const viewed = await db.markEstimateViewed(estimate.id);
+      const viewed = await db.markEstimateViewed(pb(ctx), estimate.id);
       if (!viewed) {
         throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Could not record estimate view" });
       }
@@ -543,7 +553,7 @@ export const portalRouter = router({
   approveEstimate: portalProcedure
     .input(z.object({ id: z.number() }))
     .mutation(async ({ ctx, input }) => {
-      const estimate = await db.getEstimateById(input.id);
+      const estimate = await db.getEstimateById(pb(ctx), input.id);
       if (!estimate) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Estimate not found" });
       }
@@ -555,7 +565,7 @@ export const portalRouter = router({
       // respondToEstimate enforces sent/viewed -> approved (BAD_REQUEST
       // otherwise) and records respondedAt. Conversion to a job is a
       // separate staff action (estimates.convert).
-      const updated = await db.respondToEstimate(estimate.id, "approved");
+      const updated = await db.respondToEstimate(pb(ctx), estimate.id, "approved");
       if (!updated) {
         throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Could not approve estimate" });
       }
@@ -565,7 +575,7 @@ export const portalRouter = router({
   declineEstimate: portalProcedure
     .input(z.object({ id: z.number(), reason: z.string().trim().min(1).max(1000) }))
     .mutation(async ({ ctx, input }) => {
-      const estimate = await db.getEstimateById(input.id);
+      const estimate = await db.getEstimateById(pb(ctx), input.id);
       if (!estimate) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Estimate not found" });
       }
@@ -575,11 +585,11 @@ export const portalRouter = router({
       // keeping; flipping to "expired" instead would discard it. Approve
       // and change requests are the live-quote actions, so only those are
       // blocked by expiry.
-      const updated = await db.respondToEstimate(estimate.id, "declined", input.reason);
+      const updated = await db.respondToEstimate(pb(ctx), estimate.id, "declined", input.reason);
       if (!updated) {
         throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Could not decline estimate" });
       }
-      await notifyOffice({
+      await notifyOffice(pb(ctx), {
         title: "Estimate declined",
         message:
           `Client declined estimate ${estimate.estimateNumber} (${estimate.title}) — ` +
@@ -592,7 +602,7 @@ export const portalRouter = router({
   requestChanges: portalProcedure
     .input(z.object({ id: z.number(), message: z.string().trim().min(1).max(2000) }))
     .mutation(async ({ ctx, input }) => {
-      const estimate = await db.getEstimateById(input.id);
+      const estimate = await db.getEstimateById(pb(ctx), input.id);
       if (!estimate) {
         throw new TRPCError({ code: "NOT_FOUND", message: "Estimate not found" });
       }
@@ -612,11 +622,11 @@ export const portalRouter = router({
       // reply, so dashboard "unanswered" follow-up keeps surfacing it.
       // The message is persisted on the row (Phase 2 Step 0) and notified
       // to the office.
-      const updated = await db.recordChangeRequest(estimate.id, input.message);
+      const updated = await db.recordChangeRequest(pb(ctx), estimate.id, input.message);
       if (!updated) {
         throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Could not record change request" });
       }
-      await notifyOffice({
+      await notifyOffice(pb(ctx), {
         title: "Estimate change requested",
         message:
           `Client requested changes to estimate ${estimate.estimateNumber} (${estimate.title}): ` +
@@ -647,17 +657,16 @@ export const portalRouter = router({
         clientId: (ctx as PortalContext).portalClient.clientId,
         scheduledDate: input.scheduledDate ? new Date(input.scheduledDate) : null,
       };
-      const requestId = await db.createServiceRequest(data);
+      const requestId = await db.createServiceRequest({ ...data, businessId: pb(ctx) });
       // Phase 5: the portal request form feeds the lead pipeline — a
       // lead (source "portal") linked to the client and the new request,
       // unless one already exists for this request. Best-effort: a lead
       // failure must never lose the customer's request itself.
       try {
-        const existing = await db.getLeadByServiceRequestId(requestId);
+        const existing = await db.getLeadByServiceRequestId(pb(ctx), requestId);
         if (!existing) {
           const { client } = (ctx as PortalContext).portalClient;
-          await db.createLead({
-            source: "portal",
+          await db.createLead({ businessId: pb(ctx), source: "portal",
             name: client.name,
             email: client.email ?? null,
             phone: client.phone ?? null,
@@ -684,7 +693,7 @@ export const portalRouter = router({
       const token = randomBytes(32).toString("hex");
       const tokenHash = await hashPassword(token);
       const expiresAt = new Date(Date.now() + RESET_TOKEN_TTL_MS);
-      await portalDb.setResetToken(account.id, tokenHash, expiresAt);
+      await portalDb.setResetToken(account.businessId, account.id, tokenHash, expiresAt);
       const resetLink = buildResetLink(token);
       pendingResetTokens.set(account.id, token);
       // No email provider exists (Phase 0): log the link and expose it to
@@ -704,13 +713,13 @@ export const portalRouter = router({
         throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid or expired reset link" });
       }
       const passwordHash = await hashPassword(input.newPassword);
-      await portalDb.updatePortalPassword(account.id, passwordHash);
+      await portalDb.updatePortalPassword(account.businessId, account.id, passwordHash);
       pendingResetTokens.delete(account.id);
       return { success: true } as const;
     }),
 
-  listResetRequests: adminProcedure.query(async () => {
-    const accounts = await portalDb.listPendingResetAccounts();
+  listResetRequests: adminProcedure.query(async ({ ctx }) => {
+    const accounts = await portalDb.listPendingResetAccounts(ctxBusinessId(ctx));
     return accounts.map((account) => ({
       accountId: account.id,
       clientId: account.clientId,
