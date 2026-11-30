@@ -365,9 +365,17 @@ export default function CustomerPortalScreen() {
 
         {/* Upcoming Appointments */}
         <View className="px-4 py-4 border-b border-border">
-          <Text className="text-sm font-semibold text-muted uppercase tracking-wide mb-3">
-            Upcoming Appointments
-          </Text>
+          <View className="flex-row items-center justify-between mb-3">
+            <Text className="text-sm font-semibold text-muted uppercase tracking-wide">
+              Upcoming Appointments
+            </Text>
+            <Pressable
+              onPress={() => router.push("/portal/appointments" as any)}
+              style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+            >
+              <Text className="text-sm text-primary font-medium">View all</Text>
+            </Pressable>
+          </View>
           {requestsLoading ? (
             <ActivityIndicator size="small" color={colors.primary} />
           ) : upcomingRequests.length > 0 ? (
@@ -389,10 +397,18 @@ export default function CustomerPortalScreen() {
         </View>
 
         {/* Service History */}
-        <View className="px-4 py-4">
-          <Text className="text-sm font-semibold text-muted uppercase tracking-wide mb-3">
-            Service History
-          </Text>
+        <View className="px-4 py-4 border-b border-border">
+          <View className="flex-row items-center justify-between mb-3">
+            <Text className="text-sm font-semibold text-muted uppercase tracking-wide">
+              Service History
+            </Text>
+            <Pressable
+              onPress={() => router.push("/portal/history" as any)}
+              style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+            >
+              <Text className="text-sm text-primary font-medium">View full history</Text>
+            </Pressable>
+          </View>
           {pastRequests.length > 0 ? (
             pastRequests.slice(0, 5).map((request) => (
               <ServiceRequestCard
@@ -409,6 +425,36 @@ export default function CustomerPortalScreen() {
               <Text className="text-base text-muted mt-3">No service history yet</Text>
             </View>
           )}
+        </View>
+
+        {/* My Account (Phase 5) */}
+        <View className="px-4 py-4">
+          <Text className="text-sm font-semibold text-muted uppercase tracking-wide mb-3">
+            My Account
+          </Text>
+          {(
+            [
+              ["message.fill", "Messages", "Message the business", "/portal/messages"],
+              ["person.fill", "Contact Details", "Update your name, email, phone and address", "/portal/contact"],
+              ["envelope.fill", "Communications", "Quotes, invoices and reminders we've sent you", "/portal/communications"],
+            ] as const
+          ).map(([icon, title, subtitle, href]) => (
+            <Pressable
+              key={href}
+              onPress={() => router.push(href as any)}
+              style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+              className="flex-row items-center bg-surface rounded-xl p-4 border border-border mb-3"
+            >
+              <View className="w-12 h-12 rounded-full bg-primary/10 items-center justify-center mr-4">
+                <IconSymbol name={icon} size={24} color={colors.primary} />
+              </View>
+              <View className="flex-1">
+                <Text className="text-base font-semibold text-foreground">{title}</Text>
+                <Text className="text-sm text-muted mt-1">{subtitle}</Text>
+              </View>
+              <IconSymbol name="chevron.right" size={20} color={colors.muted} />
+            </Pressable>
+          ))}
         </View>
 
         <View className="h-24" />
