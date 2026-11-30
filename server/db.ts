@@ -242,7 +242,7 @@ export async function getUserByOpenId(openId: string) {
   }
 
   const result = await db.select().from(users).where(eq(users.openId, openId)).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 export async function getUserByEmail(email: string) {
@@ -253,7 +253,7 @@ export async function getUserByEmail(email: string) {
   }
 
   const result = await db.select().from(users).where(eq(users.email, email)).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 export async function setUserPasswordHash(userId: number, passwordHash: string) {
@@ -284,7 +284,7 @@ export async function getClientById(businessId: number, id: number) {
   if (!db) return undefined;
 
   const result = await db.select().from(clients).where(and(eq(clients.businessId, businessId), eq(clients.id, id))).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 /** Phase 5 (CRM import dedupe): the client with this email, or null. */
@@ -331,7 +331,7 @@ export async function getTechnicianById(businessId: number, id: number) {
   if (!db) return undefined;
 
   const result = await db.select().from(technicians).where(and(eq(technicians.businessId, businessId), eq(technicians.id, id))).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 export async function getTechnicianByUserId(businessId: number, userId: number) {
@@ -339,7 +339,7 @@ export async function getTechnicianByUserId(businessId: number, userId: number) 
   if (!db) return undefined;
 
   const result = await db.select().from(technicians).where(and(eq(technicians.businessId, businessId), eq(technicians.userId, userId))).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 export async function createTechnician(data: InsertTechnician) {
@@ -435,7 +435,7 @@ export async function getServiceRequestById(businessId: number, id: number) {
   if (!db) return undefined;
 
   const result = await db.select().from(serviceRequests).where(and(eq(serviceRequests.businessId, businessId), eq(serviceRequests.id, id))).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 export async function getServiceRequestsByDate(businessId: number, date: Date) {
@@ -562,7 +562,7 @@ export async function getInvoiceById(businessId: number, id: number) {
   if (!db) return undefined;
 
   const result = await db.select().from(invoices).where(and(eq(invoices.businessId, businessId), eq(invoices.id, id))).limit(1);
-  return result.length > 0 ? normalizeInvoiceRow(result[0]) : undefined;
+  return result.length > 0 ? normalizeInvoiceRow(result[0]) : null;
 }
 
 /**
@@ -578,7 +578,7 @@ export async function getInvoiceByIdForWebhook(id: number) {
   if (!db) return undefined;
 
   const result = await db.select().from(invoices).where(eq(invoices.id, id)).limit(1);
-  return result.length > 0 ? normalizeInvoiceRow(result[0]) : undefined;
+  return result.length > 0 ? normalizeInvoiceRow(result[0]) : null;
 }
 
 /** Drizzle returns json() columns as strings — normalize items to an array on read (same pattern as estimates). */
@@ -665,7 +665,7 @@ export const NO_EMAIL_PROVIDER_NOTE =
 /** Build the PDF bytes for an invoice, with business + client details. */
 export async function buildInvoicePdf(businessId: number, 
   invoiceId: number,
-): Promise<{ pdf: Buffer; fileName: string; invoice: Invoice; client: Client | undefined }> {
+): Promise<{ pdf: Buffer; fileName: string; invoice: Invoice; client: Client | null | undefined }> {
   const invoice = await getInvoiceById(businessId, invoiceId);
   if (!invoice) throw new Error(`Invoice ${invoiceId} not found`);
   const client = await getClientById(businessId, invoice.clientId);
@@ -954,7 +954,7 @@ export async function getInvoiceReceiptByPaymentId(businessId: number, paymentId
     .from(invoiceReceipts)
     .where(and(eq(invoiceReceipts.businessId, businessId), eq(invoiceReceipts.paymentId, paymentId)))
     .limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 /** Build the receipt PDF bytes for a receipt row. */
@@ -1121,7 +1121,7 @@ export async function getPaymentById(businessId: number, id: number) {
   if (!db) return undefined;
 
   const result = await db.select().from(payments).where(and(eq(payments.businessId, businessId), eq(payments.id, id))).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 /** Webhook-only unscoped read — see getInvoiceByIdForWebhook. */
@@ -1130,7 +1130,7 @@ export async function getPaymentByIdForWebhook(id: number) {
   if (!db) return undefined;
 
   const result = await db.select().from(payments).where(eq(payments.id, id)).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 async function getPaymentByStripeField(field: "stripeCheckoutSessionId" | "stripePaymentIntentId" | "stripeChargeId", value: string) {
@@ -1138,7 +1138,7 @@ async function getPaymentByStripeField(field: "stripeCheckoutSessionId" | "strip
   if (!db) return undefined;
 
   const result = await db.select().from(payments).where(eq(payments[field], value)).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 export async function getPaymentByStripeSessionId(sessionId: string) {
@@ -1159,7 +1159,7 @@ export async function getStripeWebhookEvent(eventId: string) {
   if (!db) return undefined;
 
   const result = await db.select().from(stripeWebhookEvents).where(eq(stripeWebhookEvents.eventId, eventId)).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 /**
@@ -1449,7 +1449,7 @@ export async function getNotificationById(businessId: number, id: number) {
   if (!db) return undefined;
 
   const result = await db.select().from(notifications).where(and(eq(notifications.businessId, businessId), eq(notifications.id, id))).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 export async function createNotification(data: InsertNotification) {
@@ -1603,7 +1603,7 @@ export async function getPushTokenByToken(token: string) {
   if (!db) return undefined;
 
   const result = await db.select().from(pushTokens).where(eq(pushTokens.token, token)).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 export async function registerPushToken(businessId: number, data: InsertPushToken) {
@@ -2033,7 +2033,7 @@ export async function getRecurringServiceById(businessId: number, id: number) {
   if (!db) return undefined;
 
   const result = await db.select().from(recurringServices).where(and(eq(recurringServices.businessId, businessId), eq(recurringServices.id, id))).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 export async function createRecurringService(data: InsertRecurringService) {
@@ -2319,7 +2319,7 @@ export async function getEstimateById(businessId: number, id: number) {
   if (!db) return undefined;
 
   const result = await db.select().from(estimates).where(and(eq(estimates.businessId, businessId), eq(estimates.id, id))).limit(1);
-  return result.length > 0 ? normalizeEstimateRow(result[0]) : undefined;
+  return result.length > 0 ? normalizeEstimateRow(result[0]) : null;
 }
 
 /** Drizzle returns json() columns as strings — normalize lineItems to an array on read. */
@@ -2651,7 +2651,7 @@ export async function getEstimateTemplateById(businessId: number, id: number) {
   if (!db) return undefined;
 
   const result = await db.select().from(estimateTemplates).where(and(eq(estimateTemplates.businessId, businessId), eq(estimateTemplates.id, id))).limit(1);
-  return result.length > 0 ? normalizeTemplateRow(result[0]) : undefined;
+  return result.length > 0 ? normalizeTemplateRow(result[0]) : null;
 }
 
 export async function createEstimateTemplate(data: InsertEstimateTemplate) {
@@ -2706,7 +2706,7 @@ export async function getJobTimeEntryById(businessId: number, id: number) {
   if (!db) return undefined;
 
   const result = await db.select().from(jobTimeEntries).where(and(eq(jobTimeEntries.businessId, businessId), eq(jobTimeEntries.id, id))).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 export async function updateJobTimeEntry(businessId: number, id: number, data: Partial<InsertJobTimeEntry>) {
@@ -2751,7 +2751,7 @@ export async function getJobChecklistItemById(businessId: number, id: number) {
   if (!db) return undefined;
 
   const result = await db.select().from(jobChecklistItems).where(and(eq(jobChecklistItems.businessId, businessId), eq(jobChecklistItems.id, id))).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 export async function updateJobChecklistItem(businessId: number, id: number, data: Partial<InsertJobChecklistItem>) {
@@ -2813,7 +2813,7 @@ export async function getJobPhotoByStorageKey(storageKey: string) {
   if (!db) return undefined;
 
   const result = await db.select().from(jobPhotos).where(eq(jobPhotos.storageKey, storageKey)).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 export async function deleteJobPhoto(businessId: number, id: number) {

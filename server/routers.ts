@@ -1189,7 +1189,9 @@ export const appRouter = router({
 
     get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ ctx, input }) => {
       const request = await db.getServiceRequestById(ctxBusinessId(ctx), input.id);
-      if (ctx.user.role === "technician" && request) {
+      // Cross-tenant or missing: as if the row does not exist (Phase 8).
+      if (!request) throw new TRPCError({ code: "NOT_FOUND", message: "Service request not found" });
+      if (ctx.user.role === "technician") {
         const techId = await getOwnTechnicianId(ctxBusinessId(ctx), ctx.user);
         if (request.technicianId !== techId) forbidden();
       }
@@ -1226,6 +1228,14 @@ export const appRouter = router({
         // Unassigned creation already works: technicianId is optional /
         // nullable, and a job with no technician is a valid "new" job
         // (it surfaces in schedule.unassigned). No fix needed here.
+        // Phase 8: the referenced client / technician must belong to the
+        // caller's business — a foreign id is NOT_FOUND, never leaked.
+        if (!(await db.getClientById(ctxBusinessId(ctx), input.clientId))) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Client not found" });
+        }
+        if (input.technicianId != null && !(await db.getTechnicianById(ctxBusinessId(ctx), input.technicianId))) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Technician not found" });
+        }
         const { timezone } = await getSchedulingSettings(ctxBusinessId(ctx));
         const data = {
           ...input,
@@ -1475,7 +1485,12 @@ export const appRouter = router({
       )
       .query(({ ctx, input }) => db.getInvoices(ctxBusinessId(ctx), input)),
 
-    get: protectedProcedure.input(z.object({ id: z.number() })).query(({ ctx, input }) => db.getInvoiceById(ctxBusinessId(ctx), input.id)),
+    get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ ctx, input }) => {
+      // Cross-tenant or missing: as if the row does not exist (Phase 8).
+      const invoice = await db.getInvoiceById(ctxBusinessId(ctx), input.id);
+      if (!invoice) throw new TRPCError({ code: "NOT_FOUND", message: "Invoice not found" });
+      return invoice;
+    }),
 
     create: adminProcedure
       .input(
@@ -1507,6 +1522,14 @@ export const appRouter = router({
         })
       )
       .mutation(async ({ ctx, input }) => {
+        // Phase 8: the referenced client / job must belong to the caller's
+        // business — a foreign id is NOT_FOUND, never leaked.
+        if (!(await db.getClientById(ctxBusinessId(ctx), input.clientId))) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Client not found" });
+        }
+        if (input.serviceRequestId != null && !(await db.getServiceRequestById(ctxBusinessId(ctx), input.serviceRequestId))) {
+          throw new TRPCError({ code: "NOT_FOUND", message: "Service request not found" });
+        }
         const invoiceNumber = await db.generateInvoiceNumber(ctxBusinessId(ctx));
         const data = {
           ...input,
@@ -2281,6 +2304,12 @@ export const appRouter = router({
     get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ ctx, input }) => getEstimateOrThrow(ctxBusinessId(ctx), input.id)),
 
     create: adminProcedure.input(estimateFieldsInput).mutation(async ({ ctx, input }) => {
+      // Phase 8: the client must belong to the caller's business — a
+      // foreign client id is NOT_FOUND, never leaked. Checked before any
+      // number is burned on the per-business estimate counter.
+      if (!(await db.getClientById(ctxBusinessId(ctx), input.clientId))) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Client not found" });
+      }
       // Phase 6: lines referencing a price book item are priced from
       // the CURRENT price book price (snapshot), not the caller's price.
       const resolvedItems = await resolvePriceBookPrices(ctxBusinessId(ctx), input.lineItems, { strict: true });
