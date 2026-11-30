@@ -8,7 +8,7 @@ import { useColors } from "@/hooks/use-colors";
 interface MenuItemProps {
   title: string;
   subtitle?: string;
-  icon: "person.fill" | "location.fill" | "creditcard.fill" | "person.2.fill" | "gear" | "wrench.fill" | "calendar" | "person.badge.plus";
+  icon: "person.fill" | "location.fill" | "creditcard.fill" | "person.2.fill" | "gear" | "wrench.fill" | "calendar" | "person.badge.plus" | "doc.text.fill" | "chart.bar.fill";
   onPress: () => void;
   showBadge?: boolean;
 }
@@ -103,6 +103,18 @@ export default function MoreScreen() {
             subtitle="Create and manage invoices"
             icon="creditcard.fill"
             onPress={() => router.push("/invoices" as any)}
+          />
+          <MenuItem
+            title="Price Book"
+            subtitle="Standard prices, labour rates and mark-ups"
+            icon="doc.text.fill"
+            onPress={() => router.push("/price-book" as any)}
+          />
+          <MenuItem
+            title="Reports"
+            subtitle="Revenue, jobs, conversion, balances and more"
+            icon="chart.bar.fill"
+            onPress={() => router.push("/reports" as any)}
           />
           <MenuItem
             title="Payments"
