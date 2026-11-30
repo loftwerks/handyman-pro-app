@@ -7,6 +7,10 @@ import { IconSymbol } from "@/components/ui/icon-symbol";
 import { useColors } from "@/hooks/use-colors";
 import { savePdf } from "@/lib/save-pdf";
 import { trpc } from "@/lib/trpc";
+import {
+  DeliveryStatusBadge,
+  IntegrationStatusLine,
+} from "@/components/integration-status-badge";
 
 export default function InvoiceDetailScreen() {
   const router = useRouter();
@@ -346,12 +350,21 @@ export default function InvoiceDetailScreen() {
           )}
         </View>
 
-        {/* Delivery history (Phase 2): every send / reminder / receipt
-            attempt, queued — never "sent" unless a provider confirms it. */}
+        {/* Delivery history (Phase 2 rows, Phase 7 surfacing): every
+            send / reminder / receipt attempt with its REAL status —
+            "sent" only when a provider confirms it (sentAt), "failed"
+            with the provider error, "queued" explicitly not emailed.
+            The email provider state comes from integrations.status. */}
         <View className="px-4 py-4 border-b border-border">
           <Text className="text-sm font-semibold text-muted uppercase tracking-wide mb-3">
             Delivery History
           </Text>
+          <View className="mb-3">
+            <IntegrationStatusLine
+              integrationId="sendgrid"
+              whenNotConfigured="Sends are queued, not emailed."
+            />
+          </View>
           {!deliveries || deliveries.length === 0 ? (
             <Text className="text-sm text-muted">
               No deliveries recorded yet. Sending this invoice queues it for email delivery.
@@ -359,7 +372,7 @@ export default function InvoiceDetailScreen() {
           ) : (
             deliveries.map((delivery: any) => (
               <View key={delivery.id} className="py-3 border-b border-border">
-                <View className="flex-row justify-between">
+                <View className="flex-row justify-between items-center">
                   <Text className="text-base font-medium text-foreground capitalize">
                     {delivery.type === "invoice"
                       ? "Invoice"
@@ -367,17 +380,22 @@ export default function InvoiceDetailScreen() {
                         ? "Overdue reminder"
                         : "Receipt"}
                   </Text>
-                  <Text
-                    className="text-sm font-semibold"
-                    style={{ color: delivery.status === "sent" ? colors.success : colors.warning }}
-                  >
-                    {delivery.status === "queued" ? "Queued (not emailed)" : delivery.status}
-                  </Text>
+                  <DeliveryStatusBadge status={delivery.status} />
                 </View>
                 <Text className="text-sm text-muted mt-1">
                   {delivery.recipient || "No email on file"} ·{" "}
                   {new Date(delivery.createdAt).toLocaleString()}
                 </Text>
+                {delivery.sentAt && (
+                  <Text className="text-sm text-muted mt-1">
+                    Sent {new Date(delivery.sentAt).toLocaleString()}
+                  </Text>
+                )}
+                {delivery.error && (
+                  <Text className="text-sm mt-1" style={{ color: colors.error }}>
+                    Error: {delivery.error}
+                  </Text>
+                )}
                 {delivery.note && (
                   <Text className="text-sm text-muted mt-1">{delivery.note}</Text>
                 )}

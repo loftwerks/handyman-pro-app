@@ -5,6 +5,7 @@ import { ScreenContainer } from "@/components/screen-container";
 import { IconSymbol } from "@/components/ui/icon-symbol";
 import { useColors } from "@/hooks/use-colors";
 import { trpc } from "@/lib/trpc";
+import { IntegrationStatusLine } from "@/components/integration-status-badge";
 
 const STATUS_LABELS: Record<string, string> = {
   draft: "Draft",
@@ -261,6 +262,27 @@ export default function EstimateDetailScreen() {
         {estimate.deliveryNote && (
           <Text className="text-xs text-muted mt-4">Delivery: {estimate.deliveryNote}</Text>
         )}
+
+        {/* Delivery (Phase 7): the estimate's sent state plus the REAL
+            email provider state. "Marked sent" is a HandyPro status —
+            the customer has only been emailed when the provider is
+            connected; otherwise the send is queued, not emailed. */}
+        <Text className="text-base font-semibold text-foreground mt-5 mb-2">Delivery</Text>
+        <View className="bg-surface rounded-xl p-4 border border-border">
+          {estimate.status === "draft" ? (
+            <Text className="text-sm text-muted">Not sent yet.</Text>
+          ) : (
+            <Text className="text-sm text-foreground">
+              Marked sent{estimate.sentAt ? ` ${fmtDateTime(estimate.sentAt)}` : ""}.
+            </Text>
+          )}
+          <View className="mt-2">
+            <IntegrationStatusLine
+              integrationId="sendgrid"
+              whenNotConfigured="The customer has not been emailed — delivery is queued until an email provider is connected."
+            />
+          </View>
+        </View>
 
         {/* Status timeline */}
         <Text className="text-base font-semibold text-foreground mt-5 mb-2">Timeline</Text>

@@ -27,6 +27,7 @@ import {
   segmentLabel,
   type ClientProperty,
 } from "@/lib/phase5";
+import { CommunicationStatusPill } from "@/components/integration-status-badge";
 
 function Section({ title, actionLabel, onAction, children }: {
   title: string;
@@ -757,7 +758,10 @@ export default function ClientDetailScreen() {
           )}
         </Section>
 
-        {/* Communications */}
+        {/* Communications (Phase 7): SMS/email attempts now show their
+            REAL status — queued means not sent, sent/delivered only
+            when the provider confirms it. Rows come from the landed
+            clients.detail communications (clientCommunications.status). */}
         <Section title="Communications">
           {detail.communications.length > 0 ? (
             detail.communications.map((comm) => (
@@ -767,7 +771,10 @@ export default function ClientDetailScreen() {
                     {comm.channel}
                     {comm.direction ? ` · ${comm.direction}` : ""}
                   </Text>
-                  <Text className="text-sm text-muted">{formatShortDate(comm.createdAt)}</Text>
+                  <View className="flex-row items-center gap-2">
+                    <Text className="text-sm text-muted">{formatShortDate(comm.createdAt)}</Text>
+                    <CommunicationStatusPill status={comm.status} />
+                  </View>
                 </View>
                 {comm.subject ? (
                   <Text className="text-sm text-foreground mt-1" numberOfLines={1}>
