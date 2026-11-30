@@ -40,7 +40,11 @@ export const unstable_settings = {
 function AuthGate({ children }: { children: ReactNode }) {
   const { user, loading, refresh } = useAuth();
   const segments = useSegments();
-  const segment = segments[0] ?? "";
+  // Widened to string: useSegments() is typed from the generated route
+  // union (.expo/types/router.d.ts), which only refreshes when Metro
+  // runs — a newly added route (signup/invite/legal) would otherwise
+  // fail the comparison below until the next dev-server start.
+  const segment = (segments[0] ?? "") as string;
   const isExempt =
     segment === "login" ||
     segment === "portal" ||
