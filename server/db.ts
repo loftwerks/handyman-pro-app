@@ -3127,6 +3127,22 @@ export async function getLeadById(businessId: number, id: number) {
   return result.length > 0 ? result[0] : null;
 }
 
+/**
+ * Phase 8 fix — onboarding `firstBooking`: a public booking creates only
+ * a Lead (source "booking"), never a serviceRequest, so the onboarding
+ * checklist must count booking-source leads too. Existence check only —
+ * no full rows fetched. Manual/portal leads do NOT count.
+ */
+export async function hasBookingLead(businessId: number): Promise<boolean> {
+  const db = await getDb();
+  if (!db) return false;
+  const rows = await db
+    .select({ count: sql<number>`COUNT(*)` })
+    .from(leads)
+    .where(and(eq(leads.businessId, businessId), eq(leads.source, "booking")));
+  return (rows[0]?.count ?? 0) > 0;
+}
+
 export async function getLeadByServiceRequestId(businessId: number, serviceRequestId: number) {
   const db = await getDb();
   if (!db) return null;

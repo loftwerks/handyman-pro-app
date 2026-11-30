@@ -391,7 +391,7 @@ export const businessesRouter = router({
 
   onboarding: adminProcedure.query(async ({ ctx }) => {
     const businessId = ctxBusinessId(ctx);
-    const [settings, categories, priceBook, users, invitations, clients, jobs] = await Promise.all([
+    const [settings, categories, priceBook, users, invitations, clients, jobs, hasBooking] = await Promise.all([
       db.getBusinessSettings(businessId),
       db.getServiceCategories(businessId),
       db.getPriceBookItems(businessId, { activeOnly: true }),
@@ -399,6 +399,9 @@ export const businessesRouter = router({
       db.getInvitationsForBusiness(businessId),
       db.getClients(businessId),
       db.getServiceRequests(businessId),
+      // A public booking creates only a Lead (source "booking"), never a
+      // serviceRequest — a booking-source lead IS a first booking.
+      db.hasBookingLead(businessId),
     ]);
     const checklist = {
       profile: Boolean(settings?.businessName) && Boolean(settings?.phone || settings?.email || settings?.address),
@@ -406,7 +409,7 @@ export const businessesRouter = router({
       priceBook: priceBook.length > 0,
       teamInvited: invitations.length > 0 || users.length > 1,
       firstClient: clients.length > 0,
-      firstBooking: jobs.length > 0,
+      firstBooking: jobs.length > 0 || hasBooking,
     };
     return {
       ...checklist,

@@ -148,6 +148,7 @@ describe.skipIf(!hasDb)("tenancy — live isolation (real db)", () => {
     await conn
       .delete(invitations)
       .where(eq(invitations.businessId, journeyBusinessId));
+    await conn.delete(leads).where(eq(leads.businessId, journeyBusinessId));
     await conn.delete(users).where(eq(users.businessId, journeyBusinessId));
     await conn
       .delete(serviceCategories)
@@ -386,6 +387,27 @@ describe.skipIf(!hasDb)("tenancy — live isolation (real db)", () => {
     // The new owner sees their own onboarding state and team.
     const profile = await ownerCaller.businesses.profile({});
     expect(profile.name).toBe(`Journey Co ${RUN_ID}`);
+
+    // Defect #1 regression (live): a public booking completes the
+    // "First booking" onboarding step even though it creates only a Lead
+    // (source "booking"), never a serviceRequest.
+    expect((await ownerCaller.businesses.onboarding()).firstBooking).toBe(
+      false,
+    );
+    const services = await publicCaller.booking.services({
+      businessSlug: signed.business.slug,
+    });
+    const { leadId } = await publicCaller.booking.submit({
+      businessSlug: signed.business.slug,
+      name: "Journey Booker",
+      email: `journey-booker-${RUN_ID}@example.com`,
+      serviceId: services[0].id,
+    });
+    expect(await db.getLeadById(journeyBusinessId, leadId)).not.toBeNull();
+    expect((await ownerCaller.businesses.onboarding()).firstBooking).toBe(
+      true,
+    );
+
     const team = await ownerCaller.team.list();
     expect(team.users.map((u) => u.email)).toContain(
       `journey-tech-${RUN_ID}@example.com`,

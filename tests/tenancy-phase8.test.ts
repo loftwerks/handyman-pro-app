@@ -47,6 +47,8 @@ vi.mock("../server/db", () => {
     getAuditLog: fn(),
     getClients: fn(),
     getServiceRequests: fn(),
+    getLeads: fn(),
+    hasBookingLead: fn(),
     getPriceBookItems: fn(),
     isBusinessUsable: fn(),
   };
@@ -140,6 +142,7 @@ let invitations: any[];
 let audit: any[];
 let clients: any[];
 let jobs: any[];
+let leads: any[];
 let nextId: number;
 
 function installStoreMocks() {
@@ -258,6 +261,13 @@ function installStoreMocks() {
   mockedDb.getServiceRequests.mockImplementation(async (businessId: number) =>
     jobs.filter((j) => j.businessId === businessId),
   );
+  // Mirrors the real db.hasBookingLead: only source "booking" counts.
+  mockedDb.getLeads.mockImplementation(async (businessId: number) =>
+    leads.filter((l) => l.businessId === businessId),
+  );
+  mockedDb.hasBookingLead.mockImplementation(async (businessId: number) =>
+    leads.some((l) => l.businessId === businessId && l.source === "booking"),
+  );
   mockedDb.getPriceBookItems.mockImplementation(async () => []);
   mockedDb.isBusinessUsable.mockImplementation(() => true);
 }
@@ -326,6 +336,7 @@ beforeEach(() => {
   audit = [];
   clients = [];
   jobs = [];
+  leads = [];
   nextId = 100;
   installStoreMocks();
 });
@@ -537,6 +548,17 @@ describe("businesses.profile / onboarding", () => {
     expect(invited.firstClient).toBe(true);
     expect(invited.firstBooking).toBe(true);
     expect(invited.teamInvited).toBe(true);
+  });
+
+  it("firstBooking is true from a booking-source lead alone, false for a manual lead alone", async () => {
+    const c = caller(ownerUser);
+    // A public booking creates only a Lead (source "booking"), never a
+    // serviceRequest — that lead IS the first booking (Defect #1).
+    expect((await c.businesses.onboarding()).firstBooking).toBe(false);
+    leads.push({ id: 11, businessId: 1, source: "manual" });
+    expect((await c.businesses.onboarding()).firstBooking).toBe(false);
+    leads.push({ id: 12, businessId: 1, source: "booking" });
+    expect((await c.businesses.onboarding()).firstBooking).toBe(true);
   });
 
   it("a platform admin (no business) gets FORBIDDEN on business procedures", async () => {
