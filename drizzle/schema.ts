@@ -32,6 +32,8 @@ export const clients = mysqlTable("clients", {
   state: varchar("state", { length: 50 }),
   zipCode: varchar("zipCode", { length: 20 }),
   notes: text("notes"),
+  // Phase 5 (CRM): free-form segment, e.g. residential / commercial / vip.
+  segment: varchar("segment", { length: 50 }),
   totalJobs: int("totalJobs").default(0).notNull(),
   totalSpent: decimal("totalSpent", { precision: 10, scale: 2 }).default("0.00").notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
@@ -40,6 +42,138 @@ export const clients = mysqlTable("clients", {
 
 export type Client = typeof clients.$inferSelect;
 export type InsertClient = typeof clients.$inferInsert;
+
+/**
+ * Phase 5 (CRM) — client properties, tags, notes, leads, communications,
+ * reviews. A client has one address on the clients row (their primary
+ * contact address) plus any number of properties here; `isPrimary`
+ * marks the main service property.
+ */
+export const clientProperties = mysqlTable("clientProperties", {
+  id: int("id").autoincrement().primaryKey(),
+  clientId: int("clientId").notNull().references(() => clients.id),
+  label: varchar("label", { length: 255 }).notNull(),
+  address: text("address"),
+  city: varchar("city", { length: 100 }),
+  state: varchar("state", { length: 50 }),
+  zipCode: varchar("zipCode", { length: 20 }),
+  // Free-form property type, e.g. "house", "duplex" (staff-entered).
+  propertyType: varchar("propertyType", { length: 100 }),
+  isPrimary: boolean("isPrimary").default(false).notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type ClientProperty = typeof clientProperties.$inferSelect;
+export type InsertClientProperty = typeof clientProperties.$inferInsert;
+
+export const clientTags = mysqlTable("clientTags", {
+  id: int("id").autoincrement().primaryKey(),
+  name: varchar("name", { length: 100 }).notNull().unique(),
+  color: varchar("color", { length: 20 }),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export type ClientTag = typeof clientTags.$inferSelect;
+export type InsertClientTag = typeof clientTags.$inferInsert;
+
+export const clientTagLinks = mysqlTable(
+  "clientTagLinks",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    clientId: int("clientId").notNull().references(() => clients.id),
+    tagId: int("tagId").notNull().references(() => clientTags.id),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex("clientTagLinks_client_tag_unique").on(table.clientId, table.tagId)],
+);
+
+export type ClientTagLink = typeof clientTagLinks.$inferSelect;
+export type InsertClientTagLink = typeof clientTagLinks.$inferInsert;
+
+export const clientNotes = mysqlTable("clientNotes", {
+  id: int("id").autoincrement().primaryKey(),
+  clientId: int("clientId").notNull().references(() => clients.id),
+  authorUserId: int("authorUserId"),
+  body: text("body").notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export type ClientNote = typeof clientNotes.$inferSelect;
+export type InsertClientNote = typeof clientNotes.$inferInsert;
+
+/**
+ * Lead pipeline. `source` is where the enquiry came from: the public
+ * booking form, the customer portal request form, or a manual staff
+ * entry. `preferredTimeWindow` is free-form as entered ("morning",
+ * "09:00-11:00"); leads.convert parses an HH:MM(-HH:MM) window into
+ * the created job's scheduled times and keeps anything else in notes.
+ */
+export const leads = mysqlTable("leads", {
+  id: int("id").autoincrement().primaryKey(),
+  source: mysqlEnum("source", ["booking", "portal", "manual"]).notNull(),
+  name: varchar("name", { length: 255 }).notNull(),
+  email: varchar("email", { length: 320 }),
+  phone: varchar("phone", { length: 20 }),
+  serviceCategoryId: int("serviceCategoryId"),
+  message: text("message"),
+  preferredDate: timestamp("preferredDate"),
+  preferredTimeWindow: varchar("preferredTimeWindow", { length: 50 }),
+  status: mysqlEnum("status", ["new", "contacted", "quoted", "won", "lost"]).default("new").notNull(),
+  clientId: int("clientId"),
+  serviceRequestId: int("serviceRequestId"),
+  estimateId: int("estimateId"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type Lead = typeof leads.$inferSelect;
+export type InsertLead = typeof leads.$inferInsert;
+
+/**
+ * Per-client communication history. Every automated message is logged
+ * here (estimate send/remind, invoice deliver, appointment reminders,
+ * reschedules, review requests) — status "queued" with an honest note
+ * while no email/SMS provider exists (Phase 7). Portal messages from
+ * the customer are direction "inbound", channel "portal".
+ */
+export const clientCommunications = mysqlTable("clientCommunications", {
+  id: int("id").autoincrement().primaryKey(),
+  // Owned by the client: deleting a client removes its communication
+  // history (ON DELETE CASCADE). Without this, any test or admin flow
+  // that deletes a client while history rows exist fails on the FK
+  // (Phase 5 follow-up: invoice-pdf-delivery + scheduler-push-dashboard
+  // cleanups hit exactly that).
+  clientId: int("clientId").notNull().references(() => clients.id, { onDelete: "cascade" }),
+  channel: mysqlEnum("channel", ["email", "sms", "push", "portal", "phone"]).notNull(),
+  direction: mysqlEnum("direction", ["outbound", "inbound"]).notNull(),
+  subject: varchar("subject", { length: 255 }),
+  body: text("body").notNull(),
+  relatedType: varchar("relatedType", { length: 50 }),
+  relatedId: int("relatedId"),
+  status: mysqlEnum("status", ["queued", "sent", "delivered", "failed"]).default("queued").notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export type ClientCommunication = typeof clientCommunications.$inferSelect;
+export type InsertClientCommunication = typeof clientCommunications.$inferInsert;
+
+/** Customer reviews, submitted from the portal for completed jobs. One review per job. */
+export const clientReviews = mysqlTable(
+  "clientReviews",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    clientId: int("clientId").notNull().references(() => clients.id),
+    serviceRequestId: int("serviceRequestId").notNull().references(() => serviceRequests.id),
+    rating: int("rating").notNull(),
+    feedback: text("feedback"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex("clientReviews_job_unique").on(table.serviceRequestId)],
+);
+
+export type ClientReview = typeof clientReviews.$inferSelect;
+export type InsertClientReview = typeof clientReviews.$inferInsert;
 
 /**
  * Portal accounts table - customer-portal credentials (Phase 0).

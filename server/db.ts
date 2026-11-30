@@ -1,4 +1,4 @@
-import { eq, desc, and, gte, lte, sql, like, or, isNull, inArray } from "drizzle-orm";
+import { eq, desc, and, gte, lte, sql, like, or, isNull, inArray, ne } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import mysql from "mysql2";
 import { Expo } from "expo-server-sdk";
@@ -73,6 +73,28 @@ import {
   jobSignatures,
   InsertJobSignature,
   JobSignature,
+  clientProperties,
+  InsertClientProperty,
+  ClientProperty,
+  clientTags,
+  InsertClientTag,
+  ClientTag,
+  clientTagLinks,
+  InsertClientTagLink,
+  ClientTagLink,
+  clientNotes,
+  InsertClientNote,
+  ClientNote,
+  leads,
+  InsertLead,
+  Lead,
+  clientCommunications,
+  InsertClientCommunication,
+  ClientCommunication,
+  clientReviews,
+  InsertClientReview,
+  ClientReview,
+  portalAccounts,
 } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 import {
@@ -83,11 +105,10 @@ import {
   parseEstimateLineItems,
   type EstimateStatus,
 } from "./estimates";
-import {
-  generateInvoicePdf,
-  generateReceiptPdf,
-  type InvoicePdfInput,
-} from "./invoicePdf";
+import { generateInvoicePdf, generateReceiptPdf, type InvoicePdfInput } from "./invoicePdf";
+import { randomBytes } from "node:crypto";
+import { hashPassword } from "./_core/passwords";
+import { parsePreferredWindow } from "./crm";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 
@@ -225,6 +246,15 @@ export async function getClientById(id: number) {
 
   const result = await db.select().from(clients).where(eq(clients.id, id)).limit(1);
   return result.length > 0 ? result[0] : undefined;
+}
+
+/** Phase 5 (CRM import dedupe): the client with this email, or null. */
+export async function getClientByEmail(email: string) {
+  const db = await getDb();
+  if (!db) return null;
+
+  const result = await db.select().from(clients).where(eq(clients.email, email)).limit(1);
+  return result.length > 0 ? result[0] : null;
 }
 
 export async function createClient(data: InsertClient) {
@@ -523,13 +553,38 @@ export async function deleteInvoice(id: number) {
   await db.delete(invoices).where(eq(invoices.id, id));
 }
 
+/**
+ * Concurrency-safe invoice number. Uses the `counters` table ("invoice"
+ * row, SELECT ... FOR UPDATE inside a transaction) — the same pattern as
+ * generateEstimateNumber (Phase 1). The old count-based generator
+ * (`COUNT(*)+1`) raced under parallel callers: two simultaneous creates
+ * got the same count and the second insert threw on the unique
+ * invoiceNumber constraint — the intermittent invoice-pdf-delivery
+ * failures in parallel full-suite runs (Phase 5 follow-up). On first use
+ * the counter starts above the highest existing INV-###### number so it
+ * can never collide with a row created by the old generator (seeded rows
+ * use INV-DEMO-*, test rows used INV-0000NN from the count pattern).
+ */
 export async function generateInvoiceNumber() {
   const db = await getDb();
   if (!db) return `INV-${Date.now()}`;
 
-  const result = await db.select({ count: sql<number>`COUNT(*)` }).from(invoices);
-  const count = result[0]?.count || 0;
-  return `INV-${String(count + 1).padStart(6, "0")}`;
+  const next = await db.transaction(async (tx) => {
+    const rows = await tx.select().from(counters).where(eq(counters.name, "invoice")).for("update");
+    if (rows.length === 0) {
+      const existing = await tx
+        .select({ maxNum: sql<number>`COALESCE(MAX(CAST(SUBSTRING(invoiceNumber, 5) AS UNSIGNED)), 0)` })
+        .from(invoices)
+        .where(sql`invoiceNumber REGEXP '^INV-[0-9]+$'`);
+      const start = (existing[0]?.maxNum ?? 0) + 1;
+      await tx.insert(counters).values({ name: "invoice", value: start });
+      return start;
+    }
+    const nextValue = (rows[0].value ?? 0) + 1;
+    await tx.update(counters).set({ value: nextValue }).where(eq(counters.name, "invoice"));
+    return nextValue;
+  });
+  return `INV-${String(next).padStart(6, "0")}`;
 }
 
 // ============ INVOICE PDF + DELIVERY QUEUE (Phase 2) ============
@@ -646,6 +701,17 @@ export async function deliverInvoice(id: number): Promise<{
     subject: `Invoice ${invoice.invoiceNumber} from ${"HandyPro"}`,
     note: NO_EMAIL_PROVIDER_NOTE,
     pdfReference: fileName,
+  });
+  // Phase 5: log the delivery on the client record (queued — no provider).
+  await logCommunication({
+    clientId: invoice.clientId,
+    channel: "email",
+    direction: "outbound",
+    subject: `Invoice ${invoice.invoiceNumber} delivered`,
+    body: NO_EMAIL_PROVIDER_NOTE,
+    relatedType: "invoice",
+    relatedId: id,
+    status: "queued",
   });
 
   if (invoice.status === "draft") {
@@ -1651,7 +1717,7 @@ export async function notifyAppointmentReminder(serviceRequestId: number) {
 
   // Notify client
   if (client) {
-    await sendNotification({
+    const notificationId = await sendNotification({
       recipientType: "client",
       recipientId: request.clientId,
       type: "appointment_reminder",
@@ -1662,6 +1728,24 @@ export async function notifyAppointmentReminder(serviceRequestId: number) {
       relatedEntityType: "serviceRequest",
       relatedEntityId: serviceRequestId,
     });
+    // Phase 5: log the reminder on the client record when it was
+    // actually notified (sendNotification returns null when the
+    // client's reminder preference is off). In-app + push only — no
+    // email/SMS provider exists, so the log stays "queued" honestly.
+    if (notificationId !== null) {
+      await logCommunication({
+        clientId: request.clientId,
+        channel: "push",
+        direction: "outbound",
+        subject: "Upcoming Appointment",
+        body: `Reminder: ${request.title} is scheduled for ${
+          request.scheduledDate ? new Date(request.scheduledDate).toLocaleDateString() : "soon"
+        }${request.scheduledStartTime ? ` at ${request.scheduledStartTime}` : ""} (in-app notification; push only if a device token is registered — no email/SMS provider).`,
+        relatedType: "serviceRequest",
+        relatedId: serviceRequestId,
+        status: "queued",
+      });
+    }
   }
 
   // Notify technician
@@ -1769,7 +1853,7 @@ export async function notifyJobRescheduled(serviceRequestId: number) {
 
   // Notify client
   if (client) {
-    await sendNotification({
+    const notificationId = await sendNotification({
       recipientType: "client",
       recipientId: request.clientId,
       type: "status_update",
@@ -1778,6 +1862,21 @@ export async function notifyJobRescheduled(serviceRequestId: number) {
       relatedEntityType: "serviceRequest",
       relatedEntityId: serviceRequestId,
     });
+    // Phase 5: log the reschedule notice on the client record when it
+    // was actually notified (null when the client's status-update
+    // preference is off). In-app + push only — no email/SMS provider.
+    if (notificationId !== null) {
+      await logCommunication({
+        clientId: request.clientId,
+        channel: "portal",
+        direction: "outbound",
+        subject: "Appointment Rescheduled",
+        body: `Your appointment "${request.title}" has been rescheduled to ${when}${time}. (In-app notification; push only if a device token is registered — no email/SMS provider.)`,
+        relatedType: "serviceRequest",
+        relatedId: serviceRequestId,
+        status: "queued",
+      });
+    }
   }
 
   // Notify technician
@@ -2174,6 +2273,17 @@ export async function sendEstimate(id: number) {
     relatedEntityType: "estimate",
     relatedEntityId: id,
   });
+  // Phase 5: log the send on the client record (queued — no provider).
+  await logCommunication({
+    clientId: estimate.clientId,
+    channel: "email",
+    direction: "outbound",
+    subject: `Estimate ${estimate.estimateNumber} sent`,
+    body: `Estimate ${estimate.estimateNumber} (${estimate.title}) — $${estimate.total} — sent (queued — email provider pending Phase 2/7).`,
+    relatedType: "estimate",
+    relatedId: id,
+    status: "queued",
+  });
   return getEstimateById(id);
 }
 
@@ -2390,6 +2500,17 @@ export async function queueEstimateReminder(id: number): Promise<{ sent: boolean
     relatedEntityType: "estimate",
     relatedEntityId: id,
   });
+  // Phase 5: log the reminder on the client record (queued — no provider).
+  await logCommunication({
+    clientId: estimate.clientId,
+    channel: "email",
+    direction: "outbound",
+    subject: `Estimate ${estimate.estimateNumber} follow-up reminder`,
+    body: `Reminder for estimate ${estimate.estimateNumber} (${estimate.title}) — $${estimate.total} — queued (email provider pending Phase 2/7).`,
+    relatedType: "estimate",
+    relatedId: id,
+    status: "queued",
+  });
   return { sent: true };
 }
 
@@ -2603,4 +2724,559 @@ export async function getJobSignatureByJobId(jobId: number) {
   // Jobs with no signature yet (the common case on the field-ops screen)
   // hit this on every load.
   return result.length > 0 ? result[0] : null;
+}
+
+// ============ PHASE 5 — CRM, LEADS, COMMUNICATIONS, REVIEWS ============
+// All single-row getters return null, never undefined (Phase 3 lesson).
+// Access control lives in the router; these functions are plain data
+// access, except convertLead which owns the lead -> client + portal
+// account + job transaction (same pattern as convertEstimate).
+
+// --- Client properties ---
+export async function getClientProperties(clientId: number): Promise<ClientProperty[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db
+    .select()
+    .from(clientProperties)
+    .where(eq(clientProperties.clientId, clientId))
+    .orderBy(desc(clientProperties.isPrimary), clientProperties.id);
+}
+
+export async function getClientPropertyById(id: number) {
+  const db = await getDb();
+  if (!db) return null;
+
+  const result = await db.select().from(clientProperties).where(eq(clientProperties.id, id)).limit(1);
+  return result.length > 0 ? result[0] : null;
+}
+
+async function clearPrimaryProperty(clientId: number, exceptId?: number): Promise<void> {
+  const db = await getDb();
+  if (!db) return;
+  const conditions = [eq(clientProperties.clientId, clientId), eq(clientProperties.isPrimary, true)];
+  if (exceptId !== undefined) {
+    conditions.push(ne(clientProperties.id, exceptId));
+  }
+  await db
+    .update(clientProperties)
+    .set({ isPrimary: false })
+    .where(and(...conditions));
+}
+
+export async function createClientProperty(data: InsertClientProperty) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  if (data.isPrimary) await clearPrimaryProperty(data.clientId);
+  const result = await db.insert(clientProperties).values(data);
+  const created = await getClientPropertyById(result[0].insertId);
+  if (!created) throw new Error("Failed to create client property");
+  return created;
+}
+
+export async function updateClientProperty(id: number, data: Partial<InsertClientProperty>) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const current = await getClientPropertyById(id);
+  if (!current) throw new Error(`Client property ${id} not found`);
+  if (data.isPrimary) await clearPrimaryProperty(current.clientId, id);
+  await db.update(clientProperties).set(data).where(eq(clientProperties.id, id));
+  const updated = await getClientPropertyById(id);
+  if (!updated) throw new Error(`Client property ${id} not found`);
+  return updated;
+}
+
+export async function deleteClientProperty(id: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.delete(clientProperties).where(eq(clientProperties.id, id));
+}
+
+// --- Client tags ---
+export async function getClientTags(): Promise<ClientTag[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db.select().from(clientTags).orderBy(clientTags.name);
+}
+
+export async function getClientTagById(id: number) {
+  const db = await getDb();
+  if (!db) return null;
+
+  const result = await db.select().from(clientTags).where(eq(clientTags.id, id)).limit(1);
+  return result.length > 0 ? result[0] : null;
+}
+
+export async function getClientTagsForClient(clientId: number): Promise<ClientTag[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  const rows = await db
+    .select({ tag: clientTags })
+    .from(clientTagLinks)
+    .innerJoin(clientTags, eq(clientTagLinks.tagId, clientTags.id))
+    .where(eq(clientTagLinks.clientId, clientId))
+    .orderBy(clientTags.name);
+  return rows.map((row) => row.tag);
+}
+
+/** Create a tag, or return the existing tag when the name is taken. */
+export async function createClientTag(data: InsertClientTag) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const existing = await db
+    .select()
+    .from(clientTags)
+    .where(eq(clientTags.name, data.name))
+    .limit(1);
+  if (existing.length > 0) return existing[0];
+  const result = await db.insert(clientTags).values(data);
+  const created = await getClientTagById(result[0].insertId);
+  if (!created) throw new Error("Failed to create tag");
+  return created;
+}
+
+export async function addClientTag(clientId: number, tagId: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.insert(clientTagLinks).values({ clientId, tagId }).onDuplicateKeyUpdate({ set: { tagId } });
+}
+
+export async function removeClientTag(clientId: number, tagId: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db
+    .delete(clientTagLinks)
+    .where(and(eq(clientTagLinks.clientId, clientId), eq(clientTagLinks.tagId, tagId)));
+}
+
+// --- Client notes ---
+export async function getClientNotes(clientId: number): Promise<ClientNote[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db
+    .select()
+    .from(clientNotes)
+    .where(eq(clientNotes.clientId, clientId))
+    .orderBy(desc(clientNotes.createdAt), desc(clientNotes.id));
+}
+
+export async function createClientNote(data: InsertClientNote) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const result = await db.insert(clientNotes).values(data);
+  return result[0].insertId;
+}
+
+// --- Client detail (one call for the whole client record) ---
+export interface ClientDetail {
+  client: Client;
+  properties: ClientProperty[];
+  tags: ClientTag[];
+  notes: ClientNote[];
+  jobs: ServiceRequest[];
+  estimates: Estimate[];
+  invoices: Invoice[];
+  payments: Payment[];
+  communications: ClientCommunication[];
+  reviews: ClientReview[];
+}
+
+/** The full client record in one call, or null when the client does not exist. */
+export async function getClientDetail(id: number): Promise<ClientDetail | null> {
+  const client = await getClientById(id);
+  if (!client) return null;
+  const [properties, tags, notes, jobs, estimatesList, invoicesList, paymentsList, communicationsList, reviewsList] =
+    await Promise.all([
+      getClientProperties(id),
+      getClientTagsForClient(id),
+      getClientNotes(id),
+      getServiceRequests({ clientId: id }),
+      getEstimates({ clientId: id }),
+      getInvoices({ clientId: id }),
+      getPaymentsByClient(id),
+      getClientCommunications(id),
+      getClientReviews(id),
+    ]);
+  return {
+    client,
+    properties,
+    tags,
+    notes,
+    jobs,
+    estimates: estimatesList,
+    invoices: invoicesList,
+    payments: paymentsList,
+    communications: communicationsList,
+    reviews: reviewsList,
+  };
+}
+
+/** Payments for one client, newest first (getPayments filters by invoice only). */
+export async function getPaymentsByClient(clientId: number): Promise<Payment[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db
+    .select()
+    .from(payments)
+    .where(eq(payments.clientId, clientId))
+    .orderBy(desc(payments.createdAt), desc(payments.id));
+}
+
+// --- Communications log ---
+/**
+ * Append a row to a client's communication history. This is a LOG — it
+ * must never fail the action it records, so a write error is warned
+ * and swallowed (returns null) instead of throwing into the caller.
+ * Status "queued" is the honest default while no email/SMS provider
+ * exists (Phase 7); callers that really delivered something pass
+ * status "sent" explicitly.
+ */
+export async function logCommunication(
+  data: InsertClientCommunication,
+): Promise<number | null> {
+  try {
+    const db = await getDb();
+    if (!db) return null;
+    const result = await db.insert(clientCommunications).values(data);
+    return result[0].insertId;
+  } catch (error) {
+    console.warn("[Communications] Failed to log communication:", error);
+    return null;
+  }
+}
+
+export async function getClientCommunications(clientId: number): Promise<ClientCommunication[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db
+    .select()
+    .from(clientCommunications)
+    .where(eq(clientCommunications.clientId, clientId))
+    .orderBy(desc(clientCommunications.createdAt), desc(clientCommunications.id));
+}
+
+export async function getClientCommunicationById(id: number) {
+  const db = await getDb();
+  if (!db) return null;
+
+  const result = await db
+    .select()
+    .from(clientCommunications)
+    .where(eq(clientCommunications.id, id))
+    .limit(1);
+  return result.length > 0 ? result[0] : null;
+}
+
+// --- Leads ---
+export async function getLeads(status?: string): Promise<Lead[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  if (status) {
+    return db
+      .select()
+      .from(leads)
+      .where(eq(leads.status, status as Lead["status"]))
+      .orderBy(desc(leads.createdAt), desc(leads.id));
+  }
+  return db.select().from(leads).orderBy(desc(leads.createdAt), desc(leads.id));
+}
+
+export async function getLeadById(id: number) {
+  const db = await getDb();
+  if (!db) return null;
+
+  const result = await db.select().from(leads).where(eq(leads.id, id)).limit(1);
+  return result.length > 0 ? result[0] : null;
+}
+
+export async function getLeadByServiceRequestId(serviceRequestId: number) {
+  const db = await getDb();
+  if (!db) return null;
+
+  const result = await db
+    .select()
+    .from(leads)
+    .where(eq(leads.serviceRequestId, serviceRequestId))
+    .limit(1);
+  return result.length > 0 ? result[0] : null;
+}
+
+export async function createLead(data: InsertLead) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const result = await db.insert(leads).values(data);
+  return result[0].insertId;
+}
+
+export async function updateLead(id: number, data: Partial<InsertLead>) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.update(leads).set(data).where(eq(leads.id, id));
+  return getLeadById(id);
+}
+
+/**
+ * Lead rows as the staff screens read them: `service` is the requested
+ * service category's name (or null), and `preferredWindow` is the
+ * lead's preferred time window (alias of preferredTimeWindow — the
+ * column name is the DB field, the alias is what the screens show).
+ */
+export type LeadRow = Lead & { service: string | null; preferredWindow: string | null };
+
+export function toLeadRow(lead: Lead, categories: ServiceCategory[]): LeadRow {
+  const service = lead.serviceCategoryId
+    ? (categories.find((c) => c.id === lead.serviceCategoryId)?.name ?? null)
+    : null;
+  return { ...lead, service, preferredWindow: lead.preferredTimeWindow ?? null };
+}
+
+export async function getLeadRows(status?: string): Promise<LeadRow[]> {
+  const [rows, categories] = await Promise.all([getLeads(status), getServiceCategories()]);
+  return rows.map((lead) => toLeadRow(lead, categories));
+}
+
+export async function getLeadRowById(id: number): Promise<LeadRow | null> {
+  const lead = await getLeadById(id);
+  if (!lead) return null;
+  const categories = await getServiceCategories();
+  return toLeadRow(lead, categories);
+}
+
+/** Resolve a free-text service name to a category id (case-insensitive), or null. */
+export async function resolveServiceCategoryId(service: string): Promise<number | null> {
+  const categories = await getServiceCategories();
+  const wanted = service.trim().toLowerCase();
+  return categories.find((c) => c.name.toLowerCase() === wanted)?.id ?? null;
+}
+
+/** Generate a staff-set initial portal password (returned once, never stored raw). */
+export function generateInitialPortalPassword(): string {
+  return randomBytes(9).toString("base64url");
+}
+
+export interface ConvertLeadResult {
+  lead: Lead;
+  clientId: number;
+  /** The client row (created or linked). */
+  client: Client;
+  serviceRequestId: number;
+  /** The created service request row. */
+  job: ServiceRequest | null;
+  portalAccountCreated: boolean;
+  /** The staff-set initial portal password — returned ONCE; only its scrypt hash is stored. */
+  initialPassword: string | null;
+  /** Alias of initialPassword (same value, returned ONCE). */
+  portalPassword: string | null;
+}
+
+/**
+ * Convert a lead into a client + job (admin only, via leads.convert).
+ * Creates or links the client, creates a portal account for the client
+ * with a staff-set initial password when the client has an email and no
+ * account yet, creates a service request from the lead's requested
+ * service/window (status "new", scheduled per preferredDate/window when
+ * given), marks the lead "won", links clientId/serviceRequestId, and
+ * logs a communication. Throws when the lead (or a linked clientId)
+ * does not exist.
+ */
+export async function convertLead(
+  id: number,
+  opts?: { clientId?: number | null },
+): Promise<ConvertLeadResult> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const lead = await getLeadById(id);
+  if (!lead) throw new Error(`Lead ${id} not found`);
+  if (lead.status === "won") throw new Error(`Lead ${id} is already won`);
+
+  let clientId: number;
+  if (opts?.clientId) {
+    const linked = await getClientById(opts.clientId);
+    if (!linked) throw new Error(`Client ${opts.clientId} not found`);
+    clientId = linked.id;
+  } else {
+    clientId = await createClient({
+      name: lead.name,
+      email: lead.email ?? null,
+      phone: lead.phone ?? null,
+    });
+  }
+  const client = await getClientById(clientId);
+  if (!client) throw new Error(`Client ${clientId} not found`);
+
+  // Portal account with a staff-set initial password, when the client
+  // has an email and no account yet. Only the scrypt hash is stored.
+  let portalAccountCreated = false;
+  let initialPassword: string | null = null;
+  if (client.email) {
+    const existing = await db
+      .select()
+      .from(portalAccounts)
+      .where(eq(portalAccounts.clientId, clientId))
+      .limit(1);
+    if (existing.length === 0) {
+      initialPassword = generateInitialPortalPassword();
+      await db.insert(portalAccounts).values({
+        clientId,
+        email: client.email,
+        passwordHash: await hashPassword(initialPassword),
+      });
+      portalAccountCreated = true;
+    }
+  }
+
+  // Service request from the lead's requested service/window.
+  const categoryName = lead.serviceCategoryId
+    ? ((await getServiceCategories()).find((c) => c.id === lead.serviceCategoryId)?.name ?? null)
+    : null;
+  const window = parsePreferredWindow(lead.preferredTimeWindow);
+  const title = categoryName ? `${categoryName} — ${lead.name}` : `Service request — ${lead.name}`;
+  const notes = [
+    `From lead #${lead.id} (${lead.source}).`,
+    window.unparsed ? `Preferred time: ${window.unparsed}.` : null,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const serviceRequestId = await createServiceRequest({
+    clientId,
+    categoryId: lead.serviceCategoryId ?? null,
+    title,
+    description: lead.message ?? null,
+    status: "new",
+    priority: "medium",
+    technicianId: null,
+    scheduledDate: lead.preferredDate ?? null,
+    scheduledStartTime: window.startTime,
+    scheduledEndTime: window.endTime,
+    notes,
+  });
+
+  await db
+    .update(leads)
+    .set({ status: "won", clientId, serviceRequestId })
+    .where(eq(leads.id, id));
+  const updatedLead = (await getLeadById(id)) ?? lead;
+
+  await logCommunication({
+    clientId,
+    channel: "portal",
+    direction: "outbound",
+    subject: "Lead converted",
+    body: `Lead #${lead.id} converted: client created/linked and service request #${serviceRequestId} created.`,
+    relatedType: "lead",
+    relatedId: lead.id,
+    status: "queued",
+  });
+
+  const job = await getServiceRequestById(serviceRequestId);
+  return {
+    lead: updatedLead,
+    clientId,
+    client,
+    serviceRequestId,
+    job: job ?? null,
+    portalAccountCreated,
+    initialPassword,
+    portalPassword: initialPassword,
+  };
+}
+
+// --- Reviews ---
+export async function getClientReviews(clientId: number): Promise<ClientReview[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db
+    .select()
+    .from(clientReviews)
+    .where(eq(clientReviews.clientId, clientId))
+    .orderBy(desc(clientReviews.createdAt), desc(clientReviews.id));
+}
+
+export async function getReviewByServiceRequestId(serviceRequestId: number) {
+  const db = await getDb();
+  if (!db) return null;
+
+  const result = await db
+    .select()
+    .from(clientReviews)
+    .where(eq(clientReviews.serviceRequestId, serviceRequestId))
+    .limit(1);
+  return result.length > 0 ? result[0] : null;
+}
+
+export async function createClientReview(data: InsertClientReview) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const result = await db.insert(clientReviews).values(data);
+  return result[0].insertId;
+}
+
+/**
+ * Post-completion review follow-up: when a job transitions to
+ * "completed", create a review-request notification for the client
+ * (portal-visible) AND a clientCommunications row ("portal", outbound,
+ * "review request queued"). The portal submitReview flow is how the
+ * customer responds. Idempotent per job — a second completion (or a
+ * re-save) does not send a second request.
+ */
+export async function requestReviewForJob(serviceRequestId: number): Promise<void> {
+  const job = await getServiceRequestById(serviceRequestId);
+  if (!job || job.status !== "completed") return;
+  if (await getReviewByServiceRequestId(serviceRequestId)) return;
+  const db = await getDb();
+  if (!db) return;
+  const already = await db
+    .select()
+    .from(clientCommunications)
+    .where(
+      and(
+        eq(clientCommunications.relatedType, "serviceRequest"),
+        eq(clientCommunications.relatedId, serviceRequestId),
+        eq(clientCommunications.subject, "Review request queued"),
+      ),
+    )
+    .limit(1);
+  if (already.length > 0) return;
+
+  const message =
+    `Your job "${job.title}" is complete — how did we do? ` +
+    `Please leave a rating and feedback in the portal.`;
+  await createNotification({
+    recipientType: "client",
+    recipientId: job.clientId,
+    type: "status_update",
+    title: "How was your service?",
+    message,
+    relatedEntityType: "serviceRequest",
+    relatedEntityId: serviceRequestId,
+  });
+  await logCommunication({
+    clientId: job.clientId,
+    channel: "portal",
+    direction: "outbound",
+    subject: "Review request queued",
+    body: message,
+    relatedType: "serviceRequest",
+    relatedId: serviceRequestId,
+    status: "queued",
+  });
 }

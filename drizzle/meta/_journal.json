@@ -85,6 +85,20 @@
       "when": 1796010011156,
       "tag": "0011_milky_alex_wilder",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "5",
+      "when": 1796013524482,
+      "tag": "0012_loud_vengeance",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "5",
+      "when": 1796014456273,
+      "tag": "0013_thick_wendigo",
+      "breakpoints": true
     }
   ]
 }
