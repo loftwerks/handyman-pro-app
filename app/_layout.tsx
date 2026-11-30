@@ -30,14 +30,16 @@ export const unstable_settings = {
 
 /**
  * Staff login gate (Phase 0). Unauthenticated users are sent to /login,
- * except on the login screen itself, the OAuth callback, and /portal/*
- * (the customer portal has its own auth flow, owned by the portal engineer).
+ * except on the login screen itself, the OAuth callback, /portal/*
+ * (the customer portal has its own auth flow, owned by the portal engineer),
+ * and /book (the public online booking page, Phase 5 — it must load with
+ * no session at all; a public page that bounces to login is a fail).
  */
 function AuthGate({ children }: { children: ReactNode }) {
   const { user, loading, refresh } = useAuth();
   const segments = useSegments();
   const segment = segments[0] ?? "";
-  const isExempt = segment === "login" || segment === "portal" || segment === "oauth";
+  const isExempt = segment === "login" || segment === "portal" || segment === "oauth" || segment === "book";
 
   const prevSegmentRef = useRef(segment);
   useEffect(() => {
