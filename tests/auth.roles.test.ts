@@ -268,7 +268,8 @@ describe("auth roles — unauthenticated access", () => {
     // Public procedures that must stay open: auth.me, auth.logout, auth.login,
     // portal.login, portal.requestReset, portal.resetPassword (portal has its
     // own auth flow; the rest of the portal router requires a portal token),
-    // booking.services, booking.submit (public online booking form), and
+    // booking.services, booking.submit (public online booking form),
+    // instantQuotes.submit (public instant-quote form), and
     // system.health (a public liveness check).
     const publicPaths = new Set([
       "auth.me",
@@ -279,6 +280,7 @@ describe("auth roles — unauthenticated access", () => {
       "portal.resetPassword",
       "booking.services",
       "booking.submit",
+      "instantQuotes.submit",
       "system.health",
       "tenancy.signup",
       "tenancy.acceptInvite",

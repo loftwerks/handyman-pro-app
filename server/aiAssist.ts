@@ -143,7 +143,7 @@ export interface AiAssistStatus {
   model: string | null;
 }
 
-export function getAiAssistStatus(env: NodeJS.ProcessEnv = process.env): AiAssistStatus {
+export function getAiAssistStatus(env: Record<string, string | undefined> = process.env): AiAssistStatus {
   const missingVars: string[] = [];
   if (!env.AI_API_KEY || String(env.AI_API_KEY).trim() === "") missingVars.push("AI_API_KEY");
   const configured = missingVars.length === 0;
@@ -158,7 +158,7 @@ export function getAiAssistStatus(env: NodeJS.ProcessEnv = process.env): AiAssis
 
 export interface LlmGenerateOptions {
   fetchImpl?: typeof fetch;
-  env?: NodeJS.ProcessEnv;
+  env?: Record<string, string | undefined>;
   /** Timeout for the provider call (ms). Default 15000. */
   timeoutMs?: number;
 }

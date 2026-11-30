@@ -221,6 +221,9 @@ describe.skipIf(!hasDb)("phase9 — live (real db)", () => {
   it("review approve creates a draft estimate + client, lead goes quoted (not won); convert follows", async () => {
     expect(scratchQuoteId, "submit test must run first").toBeGreaterThan(0);
     const reviewed = await callerB1.instantQuotes.review({ id: scratchQuoteId, action: "approve" });
+    // The approve branch returns {...result, quote}; the dismiss branch
+    // returns {quote} only — narrow the union before touching result fields.
+    if (!("estimateId" in reviewed)) throw new Error("approve branch expected");
     expect(reviewed.estimateId).toBeGreaterThan(0);
     const estimate = await db.getEstimateById(1, reviewed.estimateId);
     expect(estimate?.estimateNumber).toMatch(/^EST-/);

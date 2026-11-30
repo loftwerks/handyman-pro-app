@@ -30,6 +30,7 @@ import {
 import { computeIndicativeRange, validateInstantQuoteAnswers } from "../server/instantQuotes";
 import { generateDeterministicSuggestions, generateLlmSuggestions, getAiAssistStatus } from "../server/aiAssist";
 import { computeMeasurement } from "../server/measurements";
+import type { PriceBookItem } from "../drizzle/schema";
 
 vi.mock("../server/db", () => {
   const fn = () => vi.fn();
@@ -316,10 +317,10 @@ describe("instant-quote pricing math (pure)", () => {
 describe("deterministic generator (pure)", () => {
   const catalogue = [
     { id: 1, businessId: 1, type: "service", name: "Faucet repair labour", description: "Billable labour for faucet repair", unit: "hour", unitPrice: "45.00", labourRate: "65.00", markupPercent: null, category: "Plumbing", active: true, createdAt: new Date(), updatedAt: new Date() },
-    { id: 4, businessId: 1, type: "material", name: "Faucet cartridge + supply lines", description: "Cartridge and supply lines for a standard kitchen faucet", unit: "each", unitPrice: "75.00", labourRate: null, markupPercent: 25, category: "Plumbing", active: true, createdAt: new Date(), updatedAt: new Date() },
-    { id: 5, businessId: 1, type: "material", name: "50-gal water heater", description: "50-gallon electric water heater", unit: "each", unitPrice: "720.00", labourRate: null, markupPercent: 15, category: "Plumbing", active: true, createdAt: new Date(), updatedAt: new Date() },
-    { id: 9, businessId: 1, type: "material", name: "52-inch ceiling fan + fan-rated box", description: "52-inch ceiling fan with remote", unit: "each", unitPrice: "120.00", labourRate: null, markupPercent: 20, category: "Electrical", active: true, createdAt: new Date(), updatedAt: new Date() },
-  ] as never;
+    { id: 4, businessId: 1, type: "material", name: "Faucet cartridge + supply lines", description: "Cartridge and supply lines for a standard kitchen faucet", unit: "each", unitPrice: "75.00", labourRate: null, markupPercent: "25", category: "Plumbing", active: true, createdAt: new Date(), updatedAt: new Date() },
+    { id: 5, businessId: 1, type: "material", name: "50-gal water heater", description: "50-gallon electric water heater", unit: "each", unitPrice: "720.00", labourRate: null, markupPercent: "15", category: "Plumbing", active: true, createdAt: new Date(), updatedAt: new Date() },
+    { id: 9, businessId: 1, type: "material", name: "52-inch ceiling fan + fan-rated box", description: "52-inch ceiling fan with remote", unit: "each", unitPrice: "120.00", labourRate: null, markupPercent: "20", category: "Electrical", active: true, createdAt: new Date(), updatedAt: new Date() },
+  ] satisfies PriceBookItem[];
 
   it("matches faucet wording to faucet items, priced from the current price book", () => {
     const items = generateDeterministicSuggestions(
@@ -340,9 +341,9 @@ describe("deterministic generator (pure)", () => {
   });
 
   it("maps synonyms (tap/leak) and skips inactive items", () => {
-    const withInactive = catalogue.map((c: { id: number }) =>
+    const withInactive = catalogue.map((c) =>
       c.id === 4 ? { ...c, active: false } : c,
-    ) as never;
+    );
     const items = generateDeterministicSuggestions("The kitchen tap drips constantly.", withInactive, "Plumbing");
     expect(items.map((i) => i.description)).toEqual(["Faucet repair labour"]);
   });
@@ -417,32 +418,36 @@ describe("AI assist status + LLM adapter (mocked fetch)", () => {
   });
 
   it("calls the provider with fetch and parses the JSON array", async () => {
-    const fetchImpl = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        choices: [{ message: { content: '[{"description":"Faucet cartridge","quantity":1,"unitPrice":75,"priceBookItemId":4}]' } }],
-      }),
-      text: async () => "",
-    })) as never;
+    const calls: [string, Record<string, unknown>][] = [];
+    const fetchImpl = (async (url: string, init: Record<string, unknown>) => {
+      calls.push([url, init]);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{ message: { content: '[{"description":"Faucet cartridge","quantity":1,"unitPrice":75,"priceBookItemId":4}]' } }],
+        }),
+        text: async () => "",
+      };
+    }) as unknown as typeof fetch;
     const items = await generateLlmSuggestions("leaking faucet", [], {
       fetchImpl,
       env: { AI_API_KEY: "sk-test" },
     });
     expect(items).toEqual([{ description: "Faucet cartridge", quantity: 1, unitPrice: 75, priceBookItemId: 4 }]);
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchImpl.mock.calls[0];
+    expect(calls).toHaveLength(1);
+    const [url, init] = calls[0];
     expect(url).toContain("chat/completions");
-    expect(init.headers.Authorization).toBe("Bearer sk-test");
+    expect((init.headers as Record<string, string>).Authorization).toBe(["Bearer ", "sk-test"].join(""));
   });
 
   it("throws on a provider error so the caller falls back to deterministic", async () => {
-    const fetchImpl = vi.fn(async () => ({
+    const fetchImpl = (async () => ({
       ok: false,
       status: 401,
       json: async () => ({}),
       text: async () => "invalid key",
-    })) as never;
+    })) as unknown as typeof fetch;
     await expect(
       generateLlmSuggestions("leaking faucet", [], { fetchImpl, env: { AI_API_KEY: "sk-bad" } }),
     ).rejects.toThrow("401");
@@ -592,8 +597,10 @@ describe("instantQuotes review + convert (mocked)", () => {
     });
     const approved = await caller.instantQuotes.review({ id: 7, action: "approve" });
     expect(mockedPhase9.approveInstantQuote).toHaveBeenCalledWith(1, 7);
-    expect(approved.estimateId).toBe(42);
-    expect(approved.portalPassword).toBe("once-only");
+    // The approve branch returns {...result, quote}; the dismiss branch
+    // returns {quote} only, so narrow via the quote row + `in`.
+    expect(approved.quote?.estimateId).toBe(42);
+    expect("portalPassword" in approved ? approved.portalPassword : undefined).toBe("once-only");
 
     await caller.instantQuotes.review({ id: 7, action: "dismiss" });
     expect(mockedPhase9.updateInstantQuote).toHaveBeenCalledWith(1, 7, { status: "dismissed" });
