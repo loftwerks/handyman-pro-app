@@ -76,11 +76,23 @@ describe("buildSeedData invariants", () => {
     expect(data.estimateTemplates.length).toBe(EXPECTED_COUNTS.estimateTemplates);
     // 1 owner + 4 technicians
     expect(1 + data.technicianUsers.length).toBe(EXPECTED_COUNTS.users);
-    // schedule slots: one per scheduled/in_progress request with a technician
-    const slotted = data.requests.filter(
-      (r) => (r.status === "scheduled" || r.status === "in_progress") && r.technicianIndex !== null,
-    ).length;
-    expect(slotted).toBe(EXPECTED_COUNTS.scheduleSlots);
+    // Phase 4: scheduleSlots holds NON-JOB blocks only — one per entry
+    // in nonJobSlots (1 break + 1 time_off). Jobs are the source of
+    // truth for job blocks; the old "one slot per scheduled job" mirror
+    // is gone (migration 0011).
+    expect(data.nonJobSlots.length).toBe(EXPECTED_COUNTS.scheduleSlots);
+    expect(data.nonJobSlots.map((s) => s.type).sort()).toEqual(["break", "time_off"]);
+    // No seeded job is double-booked against a non-job block: the break
+    // starts the minute its technician's job ends (touching, not overlapping).
+    for (const slot of data.nonJobSlots) {
+      const techJobs = data.requests.filter(
+        (r) => r.technicianIndex === slot.technicianIndex && r.dayOffset === slot.dayOffset,
+      );
+      for (const job of techJobs) {
+        if (!job.startTime || !job.endTime) continue;
+        expect(slot.startTime >= job.endTime || slot.endTime <= job.startTime).toBe(true);
+      }
+    }
     // notifications + prefs are built by the runner: 8 notifications, 1 owner + 4 tech + 2 client prefs
     expect(EXPECTED_COUNTS.notifications).toBe(8);
     expect(EXPECTED_COUNTS.notificationPreferences).toBe(1 + 4 + 2);

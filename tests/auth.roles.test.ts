@@ -33,6 +33,11 @@ vi.mock("../server/db", () => {
     getServiceRequests: fn(),
     getServiceRequestById: fn(),
     getServiceRequestsByDate: fn(),
+    // Phase 4 — scheduling (conflict check + reschedule notifications)
+    getServiceRequestsInRange: fn(),
+    getUnassignedServiceRequests: fn(),
+    getScheduleSlotById: fn(),
+    notifyJobRescheduled: fn(),
     createServiceRequest: fn(),
     updateServiceRequest: fn(),
     deleteServiceRequest: fn(),
@@ -202,6 +207,14 @@ beforeEach(() => {
     id === 10 ? (ownRequest as never) : (otherRequest as never),
   );
   vi.mocked(db.getServiceRequestsByDate).mockResolvedValue([ownRequest as never, otherRequest as never]);
+  // Phase 4 — conflict check defaults: empty calendar, business hours 08:00–18:00 ET.
+  vi.mocked(db.getServiceRequestsInRange).mockResolvedValue([]);
+  vi.mocked(db.getScheduleSlots).mockResolvedValue([]);
+  vi.mocked(db.getBusinessSettings).mockResolvedValue({
+    timezone: "America/New_York",
+    workingHoursStart: "08:00",
+    workingHoursEnd: "18:00",
+  } as never);
   vi.mocked(db.getTechnicianById).mockImplementation(async (id: number) =>
     id === 7 ? (techRow as never) : undefined,
   );
@@ -269,9 +282,10 @@ describe("auth roles — admin-only mutations", () => {
     { path: "invoices.delete", input: { id: 1 } },
     { path: "payments.create", input: { invoiceId: 1, clientId: 1, amount: "5.00", method: "cash" } },
     { path: "payments.update", input: { id: 1, status: "refunded" } },
-    { path: "schedule.create", input: { technicianId: 7, date: "2026-01-05", startTime: "09:00", endTime: "10:00" } },
+    { path: "schedule.create", input: { technicianId: 7, date: "2026-01-05", startTime: "09:00", endTime: "10:00", type: "break" } },
     { path: "schedule.update", input: { id: 1, startTime: "10:00" } },
     { path: "schedule.delete", input: { id: 1 } },
+    { path: "requests.reschedule", input: { id: 10, technicianId: 7 } },
     { path: "settings.update", input: { businessName: "New Name" } },
     {
       path: "notifications.send",

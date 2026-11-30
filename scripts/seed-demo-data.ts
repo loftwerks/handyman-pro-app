@@ -29,7 +29,7 @@ export const EXPECTED_COUNTS = {
   clients: 10,
   portalAccounts: 2,
   serviceRequests: 15,
-  scheduleSlots: 6,
+  scheduleSlots: 2, // Phase 4: non-job blocks only (1 break + 1 time_off); job-type slots removed (migration 0011)
   invoices: 10,
   payments: 4,
   recurringServices: 4,
@@ -215,6 +215,18 @@ export interface SeedData {
     dueDayOffset: number;
     paidDayOffset: number | null; // null = unpaid; 0 = paid today
     paidHourUTC: number;
+    notes: string;
+  }[];
+  /** Phase 4 non-job schedule blocks (break / time_off / meeting).
+   * Technician references are indexes into `technicians`. Times are
+   * wall-clock HH:MM on the technician's calendar day (dayOffset).
+   * No job-type slots: jobs are the source of truth for job blocks. */
+  nonJobSlots: {
+    technicianIndex: number;
+    dayOffset: number;
+    type: "break" | "time_off" | "meeting";
+    startTime: string;
+    endTime: string;
     notes: string;
   }[];
   /** One payment per paid invoice; method chosen per invoice below. */
@@ -412,6 +424,16 @@ export function buildSeedData(now: Date): SeedData {
       // --- cancelled (2) ---
       { clientIndex: 4, categoryIndex: 5, title: "Assemble backyard shed kit", description: "Assemble an 8x10 shed kit in the backyard.", status: "cancelled", priority: "low", technicianIndex: 2, dayOffset: -8, startTime: "09:00", endTime: "16:00", estimatedCost: "450.00", actualCost: null, notes: "Client cancelled — decided to return the kit.", completionNotes: null },
       { clientIndex: 7, categoryIndex: 3, title: "Paint basement stairwell", description: "Paint basement stairwell walls and steps.", status: "cancelled", priority: "low", technicianIndex: 1, dayOffset: -5, startTime: "09:00", endTime: "13:00", estimatedCost: "380.00", actualCost: null, notes: "Client cancelled — selling the house instead.", completionNotes: null },
+    ],
+
+    // Phase 4 non-job schedule blocks. Andre's lunch break starts the
+    // minute his water-heater job ends (12:00) — touching, not
+    // overlapping. Sofia takes tomorrow off; she has no job that day.
+    // (Unassigned jobs already exist: the three "new" requests above
+    // have technicianIndex null, so no extra unassigned job is seeded.)
+    nonJobSlots: [
+      { technicianIndex: 0, dayOffset: 0, type: "break", startTime: "12:00", endTime: "12:30", notes: "Lunch break" },
+      { technicianIndex: 1, dayOffset: 1, type: "time_off", startTime: "09:00", endTime: "17:00", notes: "Personal day — unavailable" },
     ],
 
     invoices: [

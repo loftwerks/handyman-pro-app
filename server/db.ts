@@ -1,4 +1,4 @@
-import { eq, desc, and, gte, lte, sql, like, or } from "drizzle-orm";
+import { eq, desc, and, gte, lte, sql, like, or, isNull, inArray } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import mysql from "mysql2";
 import { Expo } from "expo-server-sdk";
@@ -383,6 +383,50 @@ export async function getServiceRequestsByDate(date: Date) {
     .from(serviceRequests)
     .where(and(gte(serviceRequests.scheduledDate, startOfDay), lte(serviceRequests.scheduledDate, endOfDay)))
     .orderBy(serviceRequests.scheduledStartTime);
+}
+
+/**
+ * Phase 4 (schedule.range): jobs whose scheduledDate falls in
+ * [start, end). Callers pass business-timezone day bounds (see
+ * server/scheduling.ts dayWindowInZone) — never server-local midnight.
+ * Optionally scoped to one technician.
+ */
+export async function getServiceRequestsInRange(start: Date, end: Date, technicianId?: number) {
+  const db = await getDb();
+  if (!db) return [];
+
+  const conditions = [gte(serviceRequests.scheduledDate, start), lte(serviceRequests.scheduledDate, end)];
+  if (technicianId !== undefined) {
+    conditions.push(eq(serviceRequests.technicianId, technicianId));
+  }
+
+  return db
+    .select()
+    .from(serviceRequests)
+    .where(and(...conditions))
+    .orderBy(serviceRequests.scheduledDate, serviceRequests.scheduledStartTime);
+}
+
+/**
+ * Phase 4 (schedule.unassigned / dispatch board): jobs with no
+ * technician, still awaiting dispatch. Oldest first so the longest
+ * waiting job is at the top of the queue. Completed/cancelled jobs are
+ * never unassigned work — only "new" / "scheduled" qualify.
+ */
+export async function getUnassignedServiceRequests() {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db
+    .select()
+    .from(serviceRequests)
+    .where(
+      and(
+        isNull(serviceRequests.technicianId),
+        inArray(serviceRequests.status, ["new", "scheduled"]),
+      ),
+    )
+    .orderBy(serviceRequests.createdAt);
 }
 
 export async function createServiceRequest(data: InsertServiceRequest) {
@@ -1039,6 +1083,15 @@ export async function createScheduleSlot(data: InsertScheduleSlot) {
   return result[0].insertId;
 }
 
+/** Single-row slot getter — null on a miss (never undefined; see Phase 3 commit 01f6172). */
+export async function getScheduleSlotById(id: number) {
+  const db = await getDb();
+  if (!db) return null;
+
+  const result = await db.select().from(scheduleSlots).where(eq(scheduleSlots.id, id)).limit(1);
+  return result.length > 0 ? result[0] : null;
+}
+
 export async function updateScheduleSlot(id: number, data: Partial<InsertScheduleSlot>) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
@@ -1686,6 +1739,55 @@ export async function notifyStatusUpdate(serviceRequestId: number, newStatus: st
       type: "status_update",
       title: "Service Update",
       message: `${statusMessages[newStatus] || `Status updated to ${newStatus}`}: ${request.title}`,
+      relatedEntityType: "serviceRequest",
+      relatedEntityId: serviceRequestId,
+    });
+  }
+}
+
+/**
+ * Phase 4 (requests.reschedule): tell BOTH sides the job moved.
+ *
+ * Customer notification IS supported by the existing system — the
+ * notifications table has a "client" recipientType and both
+ * notifyAppointmentReminder and notifyStatusUpdate already send to it
+ * (in-app notification + Expo push when the client has a registered
+ * token). No new channel was invented: the client gets a status_update
+ * and the technician an appointment_reminder. Note the honest limit —
+ * there is still no email/SMS provider (Phase 7), so a client with no
+ * app/token only sees this inside the portal notifications list.
+ */
+export async function notifyJobRescheduled(serviceRequestId: number) {
+  const request = await getServiceRequestById(serviceRequestId);
+  if (!request) return;
+
+  const client = await getClientById(request.clientId);
+  const when = request.scheduledDate
+    ? new Date(request.scheduledDate).toLocaleDateString()
+    : "a new date";
+  const time = request.scheduledStartTime ? ` at ${request.scheduledStartTime}` : "";
+
+  // Notify client
+  if (client) {
+    await sendNotification({
+      recipientType: "client",
+      recipientId: request.clientId,
+      type: "status_update",
+      title: "Appointment Rescheduled",
+      message: `Your appointment "${request.title}" has been rescheduled to ${when}${time}.`,
+      relatedEntityType: "serviceRequest",
+      relatedEntityId: serviceRequestId,
+    });
+  }
+
+  // Notify technician
+  if (request.technicianId) {
+    await sendNotification({
+      recipientType: "technician",
+      recipientId: request.technicianId,
+      type: "appointment_reminder",
+      title: "Job Rescheduled",
+      message: `Job rescheduled: ${request.title}${client ? ` for ${client.name}` : ""} is now ${when}${time}.`,
       relatedEntityType: "serviceRequest",
       relatedEntityId: serviceRequestId,
     });

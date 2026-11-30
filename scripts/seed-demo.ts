@@ -207,7 +207,9 @@ async function main(): Promise<void> {
     });
   }
 
-  // --- 6. Service requests (+ schedule slots for scheduled/in-progress jobs). ---
+  // --- 6. Service requests. (Phase 4: no job-type schedule slots are
+  // created here any more — jobs are the source of truth for job blocks;
+  // non-job blocks are inserted in §6b below.) ---
   const requestIds: number[] = [];
   for (const req of data.requests) {
     const scheduledDate = req.dayOffset === null ? null : atDay(now, req.dayOffset, 14, 0);
@@ -235,19 +237,26 @@ async function main(): Promise<void> {
     });
     const requestId = result[0].insertId;
     requestIds.push(requestId);
-    if ((req.status === "scheduled" || req.status === "in_progress") && req.technicianIndex !== null && scheduledDate) {
-      await conn.insert(scheduleSlots).values({
-        technicianId: technicianIds[req.technicianIndex],
-        serviceRequestId: requestId,
-        date: scheduledDate,
-        startTime: req.startTime ?? "09:00",
-        endTime: req.endTime ?? "12:00",
-        type: "job",
-      });
-    }
   }
 
-  // --- 6b. Phase 3 field operations: time entries, checklists, signature.
+  // --- 6b. Phase 4 non-job schedule blocks (break / time_off / meeting).
+  // Job-type slots are GONE (migration 0011): jobs are the source of
+  // truth for job blocks, so the seed no longer mirrors scheduled jobs
+  // into scheduleSlots. The slot `date` is the day's 14:00 UTC instant
+  // (09:00 ET) so the row lands on the same calendar day in both zones.
+  for (const slot of data.nonJobSlots) {
+    await conn.insert(scheduleSlots).values({
+      technicianId: technicianIds[slot.technicianIndex],
+      serviceRequestId: null,
+      date: atDay(now, slot.dayOffset, 14, 0),
+      startTime: slot.startTime,
+      endTime: slot.endTime,
+      type: slot.type,
+      notes: slot.notes,
+    });
+  }
+
+  // --- 6c. Phase 3 field operations: time entries, checklists, signature.
   // No seeded photos: photo upload is verified live, not faked.
   // doneBy/doneAt for done checklist items come from the job's assigned
   // technician (staff user id) on the job's scheduled day.

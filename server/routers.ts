@@ -31,6 +31,15 @@ import {
   timeSegments,
   type ClockState,
 } from "./timeMath";
+import {
+  checkConflicts,
+  dateKeyInZone,
+  dayWindowInZone,
+  jobLateness,
+  parseTimeToMinutes,
+  zonedTimeToUtc,
+  type ScheduleWarning,
+} from "./scheduling";
 
 // ---------- Auth scoping helpers (Phase 0) ----------
 
@@ -198,6 +207,136 @@ async function assertCompletionReady(jobId: number): Promise<void> {
       message: "Cannot complete job: a customer signature is required before completion",
     });
   }
+}
+
+// ---------- Phase 4 — scheduling helpers ----------
+
+/** Business timezone + working hours, with the documented defaults. */
+async function getSchedulingSettings(): Promise<{ timezone: string; workingHoursStart: string; workingHoursEnd: string }> {
+  const settings = await db.getBusinessSettings();
+  return {
+    timezone: settings?.timezone ?? "America/New_York",
+    workingHoursStart: settings?.workingHoursStart ?? "08:00",
+    workingHoursEnd: settings?.workingHoursEnd ?? "18:00",
+  };
+}
+
+/**
+ * Store a "YYYY-MM-DD" date input as the UTC instant of local midnight
+ * on that date in the business timezone. That instant (a) keeps the
+ * existing app convention — the Schedule tab keys days by
+ * toISOString().split("T")[0], and ET midnight is 04:00/05:00 UTC on the
+ * same UTC date — and (b) falls inside dayWindowInZone for that date,
+ * so the job shows on the right business day in schedule.range /
+ * dispatchBoard. The old `new Date("YYYY-MM-DD")` (UTC midnight) fails
+ * (b): it lands on the previous ET day. Non-date strings (a full ISO
+ * timestamp) fall back to `new Date(value)` unchanged.
+ */
+function dateInputToStored(value: string, timezone: string): Date {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return zonedTimeToUtc(value, "00:00", timezone);
+  return new Date(value);
+}
+
+/** "HH:MM" validation shared by every scheduling mutation. */
+function assertValidTimeRange(startTime: string | null | undefined, endTime: string | null | undefined): void {
+  if (startTime === undefined || endTime === undefined) return;
+  if (startTime === null || endTime === null) return;
+  const start = parseTimeToMinutes(startTime);
+  const end = parseTimeToMinutes(endTime);
+  if (start === null || end === null) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "startTime and endTime must be HH:MM times" });
+  }
+  if (start >= end) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "startTime must be before endTime" });
+  }
+}
+
+function warningsMessage(warnings: ScheduleWarning[]): string {
+  return warnings.map((w) => w.message).join("; ");
+}
+
+/**
+ * Check-before-save for a placement (job or non-job slot) on a
+ * technician's calendar. No-op when the placement is unassigned or has
+ * no date/times — there is nothing to conflict with. When warnings
+ * exist and the caller has not acknowledged them, the save is REFUSED
+ * (BAD_REQUEST listing the warnings); the client shows the warnings and
+ * re-sends with acknowledgeWarnings:true after the user confirms.
+ */
+async function assertPlacementOk(args: {
+  technicianId: number | null | undefined;
+  date: string | null | undefined;
+  startTime: string | null | undefined;
+  endTime: string | null | undefined;
+  excludeJobId?: number;
+  excludeSlotId?: number;
+  acknowledgeWarnings?: boolean;
+}): Promise<void> {
+  const { technicianId, date, startTime, endTime } = args;
+  if (!technicianId || !date || !startTime || !endTime) return;
+  assertValidTimeRange(startTime, endTime);
+
+  const { timezone, workingHoursStart, workingHoursEnd } = await getSchedulingSettings();
+  const window = dayWindowInZone(date, timezone);
+  const [jobs, slots] = await Promise.all([
+    db.getServiceRequestsInRange(window.start, window.end, technicianId),
+    db.getScheduleSlots({ technicianId, startDate: window.start, endDate: window.end }),
+  ]);
+  const warnings = checkConflicts({
+    date,
+    startTime,
+    endTime,
+    jobs,
+    slots,
+    workingHoursStart,
+    workingHoursEnd,
+    excludeJobId: args.excludeJobId,
+    excludeSlotId: args.excludeSlotId,
+  });
+  if (warnings.length > 0 && !args.acknowledgeWarnings) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: `Cannot save: ${warnings.length} scheduling warning(s): ${warningsMessage(warnings)}. Pass acknowledgeWarnings:true to save anyway.`,
+    });
+  }
+}
+
+/** Business-day key ("YYYY-MM-DD") of a job's stored scheduledDate, or null when unscheduled. */
+function jobDateKey(job: { scheduledDate?: Date | string | null }, timezone: string): string | null {
+  if (!job.scheduledDate) return null;
+  return dateKeyInZone(new Date(job.scheduledDate), timezone);
+}
+
+/** Enrich a job row with its client (name/phone) for queue + board views. */
+async function withClient(job: {
+  id: number;
+  clientId: number;
+  title: string;
+  status: string;
+  priority: string;
+  technicianId: number | null;
+  scheduledDate: Date | null;
+  scheduledStartTime: string | null;
+  scheduledEndTime: string | null;
+  address: string | null;
+  createdAt: Date;
+}) {
+  const client = await db.getClientById(job.clientId);
+  return {
+    id: job.id,
+    clientId: job.clientId,
+    clientName: client?.name ?? null,
+    clientPhone: client?.phone ?? null,
+    title: job.title,
+    status: job.status,
+    priority: job.priority,
+    technicianId: job.technicianId,
+    scheduledDate: job.scheduledDate,
+    scheduledStartTime: job.scheduledStartTime,
+    scheduledEndTime: job.scheduledEndTime,
+    address: job.address,
+    createdAt: job.createdAt,
+  };
 }
 
 type TimeAction = "clock_in" | "pause" | "resume" | "clock_out";
@@ -529,10 +668,14 @@ export const appRouter = router({
           notes: z.string().optional().nullable(),
         })
       )
-      .mutation(({ input }) => {
+      .mutation(async ({ input }) => {
+        // Unassigned creation already works: technicianId is optional /
+        // nullable, and a job with no technician is a valid "new" job
+        // (it surfaces in schedule.unassigned). No fix needed here.
+        const { timezone } = await getSchedulingSettings();
         const data = {
           ...input,
-          scheduledDate: input.scheduledDate ? new Date(input.scheduledDate) : null,
+          scheduledDate: input.scheduledDate ? dateInputToStored(input.scheduledDate, timezone) : null,
         };
         return db.createServiceRequest(data);
       }),
@@ -559,10 +702,13 @@ export const appRouter = router({
           completionNotes: z.string().optional().nullable(),
           // Phase 3: free-form materials used, recorded on site.
           materialsUsed: z.string().optional().nullable(),
+          // Phase 4: confirm a save that produced scheduling warnings
+          // (see requests.reschedule / schedule.checkConflicts).
+          acknowledgeWarnings: z.boolean().optional(),
         })
       )
       .mutation(async ({ ctx, input }) => {
-        const { id, scheduledDate, actualStartTime, actualEndTime, ...rest } = input;
+        const { id, scheduledDate, actualStartTime, actualEndTime, acknowledgeWarnings, ...rest } = input;
 
         const toDate = (value: string | null | undefined) =>
           value !== undefined ? (value ? new Date(value) : null) : undefined;
@@ -602,9 +748,40 @@ export const appRouter = router({
           await assertCompletionReady(id);
         }
 
+        // Phase 4: any change to the scheduling fields runs the same
+        // check-before-save as requests.reschedule, so a job cannot be
+        // double-booked through the generic update path either. The
+        // check is skipped when the effective placement is unchanged
+        // (e.g. re-saving the same technician) or has no date/times.
+        const schedulingChanged =
+          input.technicianId !== undefined ||
+          input.scheduledDate !== undefined ||
+          input.scheduledStartTime !== undefined ||
+          input.scheduledEndTime !== undefined;
+        let timezone = "America/New_York";
+        if (schedulingChanged && currentRequest) {
+          timezone = (await getSchedulingSettings()).timezone;
+          await assertPlacementOk({
+            technicianId:
+              input.technicianId !== undefined ? input.technicianId : currentRequest.technicianId,
+            date:
+              input.scheduledDate !== undefined
+                ? input.scheduledDate
+                : jobDateKey(currentRequest, timezone),
+            startTime:
+              input.scheduledStartTime !== undefined
+                ? input.scheduledStartTime
+                : currentRequest.scheduledStartTime,
+            endTime:
+              input.scheduledEndTime !== undefined ? input.scheduledEndTime : currentRequest.scheduledEndTime,
+            excludeJobId: id,
+            acknowledgeWarnings,
+          });
+        }
+
         const data = {
           ...rest,
-          ...(scheduledDate !== undefined && { scheduledDate: scheduledDate ? new Date(scheduledDate) : null }),
+          ...(scheduledDate !== undefined && { scheduledDate: scheduledDate ? dateInputToStored(scheduledDate, timezone) : null }),
           ...(actualStartTime !== undefined && { actualStartTime: actualStartTime ? new Date(actualStartTime) : null }),
           ...(actualEndTime !== undefined && { actualEndTime: actualEndTime ? new Date(actualEndTime) : null }),
         };
@@ -616,12 +793,110 @@ export const appRouter = router({
           await db.notifyJobAssignment(id, input.technicianId);
         }
 
+        // Phase 4: a date/time move notifies the customer + technician
+        // (notifyJobRescheduled); an assignment change is covered above.
+        if (currentRequest && schedulingChanged) {
+          const dateChanged =
+            input.scheduledDate !== undefined && input.scheduledDate !== jobDateKey(currentRequest, timezone);
+          const startChanged =
+            input.scheduledStartTime !== undefined && input.scheduledStartTime !== currentRequest.scheduledStartTime;
+          const endChanged =
+            input.scheduledEndTime !== undefined && input.scheduledEndTime !== currentRequest.scheduledEndTime;
+          if (dateChanged || startChanged || endChanged) {
+            await db.notifyJobRescheduled(id);
+          }
+        }
+
         // Send notification for status change
         if (input.status && currentRequest && input.status !== currentRequest.status) {
           await db.notifyStatusUpdate(id, input.status);
         }
 
         return result;
+      }),
+
+    // Phase 4 — assign / reschedule in one call (the dispatch mutation).
+    // Changes technicianId / scheduledDate / scheduledStartTime /
+    // scheduledEndTime together, runs the conflict check before saving,
+    // and notifies the assigned technician (and the customer) on success.
+    // A save that produces warnings is refused unless the client passes
+    // acknowledgeWarnings:true after the user confirms — call
+    // schedule.checkConflicts first to show the warnings.
+    reschedule: adminProcedure
+      .input(
+        z.object({
+          id: z.number(),
+          technicianId: z.number().optional().nullable(),
+          scheduledDate: z.string().optional().nullable(),
+          scheduledStartTime: z.string().optional().nullable(),
+          scheduledEndTime: z.string().optional().nullable(),
+          acknowledgeWarnings: z.boolean().optional(),
+        })
+      )
+      .mutation(async ({ input }) => {
+        const job = await getJobOrThrow(input.id);
+        const { timezone } = await getSchedulingSettings();
+
+        const effectiveTechnicianId =
+          input.technicianId !== undefined ? input.technicianId : job.technicianId;
+        const effectiveDate =
+          input.scheduledDate !== undefined ? input.scheduledDate : jobDateKey(job, timezone);
+        const effectiveStart =
+          input.scheduledStartTime !== undefined ? input.scheduledStartTime : job.scheduledStartTime;
+        const effectiveEnd =
+          input.scheduledEndTime !== undefined ? input.scheduledEndTime : job.scheduledEndTime;
+
+        await assertPlacementOk({
+          technicianId: effectiveTechnicianId,
+          date: effectiveDate,
+          startTime: effectiveStart,
+          endTime: effectiveEnd,
+          excludeJobId: input.id,
+          acknowledgeWarnings: input.acknowledgeWarnings,
+        });
+
+        const technicianChanged =
+          input.technicianId !== undefined && input.technicianId !== job.technicianId;
+        const dateChanged = input.scheduledDate !== undefined && input.scheduledDate !== jobDateKey(job, timezone);
+        const startChanged =
+          input.scheduledStartTime !== undefined && input.scheduledStartTime !== job.scheduledStartTime;
+        const endChanged =
+          input.scheduledEndTime !== undefined && input.scheduledEndTime !== job.scheduledEndTime;
+
+        const data: {
+          technicianId?: number | null;
+          scheduledDate?: Date | null;
+          scheduledStartTime?: string | null;
+          scheduledEndTime?: string | null;
+          status?: "new" | "scheduled" | "in_progress" | "completed" | "cancelled";
+        } = {};
+        if (input.technicianId !== undefined) data.technicianId = input.technicianId;
+        if (input.scheduledDate !== undefined)
+          data.scheduledDate = input.scheduledDate ? dateInputToStored(input.scheduledDate, timezone) : null;
+        if (input.scheduledStartTime !== undefined) data.scheduledStartTime = input.scheduledStartTime;
+        if (input.scheduledEndTime !== undefined) data.scheduledEndTime = input.scheduledEndTime;
+        // A "new" job that gains a technician + a date is now scheduled.
+        if (
+          job.status === "new" &&
+          effectiveTechnicianId !== null &&
+          effectiveTechnicianId !== undefined &&
+          effectiveDate
+        ) {
+          data.status = "scheduled";
+        }
+
+        await db.updateServiceRequest(input.id, data);
+
+        if (technicianChanged && effectiveTechnicianId) {
+          await db.notifyJobAssignment(input.id, effectiveTechnicianId);
+        }
+        if (dateChanged || startChanged || endChanged) {
+          await db.notifyJobRescheduled(input.id);
+        }
+
+        // Never resolve undefined (TanStack Query throws) — null when the
+        // row cannot be re-read.
+        return (await db.getServiceRequestById(input.id)) ?? null;
       }),
 
     delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteServiceRequest(input.id)),
@@ -863,8 +1138,16 @@ export const appRouter = router({
       }),
   }),
 
-  // Schedule
+  // Schedule (Phase 4 — unified model).
+  //
+  // ONE SYSTEM: jobs (serviceRequests) are the source of truth for job
+  // blocks; scheduleSlots holds only NON-JOB blocks (break, time_off,
+  // meeting) on the same calendar. The old "job" slot type is gone
+  // (migration 0011) — it mirrored jobs and no app code ever read it.
+  // schedule.range is the unified read that feeds every calendar view.
   schedule: router({
+    // Raw non-job slots only (the legacy list). Calendar views should
+    // use `range`, which returns jobs + slots together.
     list: protectedProcedure
       .input(
         z
@@ -897,22 +1180,163 @@ export const appRouter = router({
         return db.getScheduleSlots(filters);
       }),
 
+    // Unified read: jobs + non-job slots for a date range, in business
+    // timezone. One call feeds the week / month / day calendar views.
+    // Jobs carry clientName for display. Technicians are forced to
+    // their own calendar.
+    range: protectedProcedure
+      .input(
+        z.object({
+          startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "startDate must be YYYY-MM-DD"),
+          endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "endDate must be YYYY-MM-DD"),
+          technicianId: z.number().optional(),
+        })
+      )
+      .query(async ({ ctx, input }) => {
+        const { timezone } = await getSchedulingSettings();
+        let technicianId = input.technicianId;
+        if (ctx.user.role === "technician") {
+          const ownId = await getOwnTechnicianId(ctx.user);
+          if (ownId === null) return { timezone, startDate: input.startDate, endDate: input.endDate, jobs: [], slots: [] };
+          technicianId = ownId;
+        }
+        const start = dayWindowInZone(input.startDate, timezone).start;
+        const end = dayWindowInZone(input.endDate, timezone).end;
+        const [jobs, slots] = await Promise.all([
+          db.getServiceRequestsInRange(start, end, technicianId),
+          db.getScheduleSlots({ technicianId, startDate: start, endDate: end }),
+        ]);
+        const enriched = await Promise.all(jobs.map((job) => withClient(job)));
+        return { timezone, startDate: input.startDate, endDate: input.endDate, jobs: enriched, slots };
+      }),
+
+    // Pure check-before-save: warnings for a proposed placement, without
+    // saving anything. The app calls this before reschedule/assign and
+    // shows the warnings; the save then passes acknowledgeWarnings:true.
+    checkConflicts: protectedProcedure
+      .input(
+        z.object({
+          technicianId: z.number(),
+          date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "date must be YYYY-MM-DD"),
+          startTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "startTime must be HH:MM"),
+          endTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "endTime must be HH:MM"),
+          excludeJobId: z.number().optional(),
+        })
+      )
+      .query(async ({ ctx, input }) => {
+        const { timezone, workingHoursStart, workingHoursEnd } = await getSchedulingSettings();
+        let technicianId = input.technicianId;
+        if (ctx.user.role === "technician") {
+          const ownId = await getOwnTechnicianId(ctx.user);
+          if (ownId === null) return { timezone, workingHoursStart, workingHoursEnd, warnings: [] };
+          technicianId = ownId;
+        }
+        const window = dayWindowInZone(input.date, timezone);
+        const [jobs, slots] = await Promise.all([
+          db.getServiceRequestsInRange(window.start, window.end, technicianId),
+          db.getScheduleSlots({ technicianId, startDate: window.start, endDate: window.end }),
+        ]);
+        const warnings = checkConflicts({
+          date: input.date,
+          startTime: input.startTime,
+          endTime: input.endTime,
+          jobs,
+          slots,
+          workingHoursStart,
+          workingHoursEnd,
+          excludeJobId: input.excludeJobId,
+        });
+        return { timezone, workingHoursStart, workingHoursEnd, warnings };
+      }),
+
+    // Unassigned queue: jobs with no technician (status new/scheduled),
+    // oldest first, with client + address + scheduled date.
+    unassigned: adminProcedure.query(async () => {
+      const jobs = await db.getUnassignedServiceRequests();
+      return Promise.all(jobs.map((job) => withClient(job)));
+    }),
+
+    // Dispatch board for one business day: per technician their jobs
+    // (with lateness), their live location from Phase 3
+    // (currentLatitude/currentLongitude/lastLocationUpdate), plus the
+    // unassigned queue. Technicians see only their own row.
+    dispatchBoard: protectedProcedure
+      .input(z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "date must be YYYY-MM-DD") }))
+      .query(async ({ ctx, input }) => {
+        const { timezone } = await getSchedulingSettings();
+        const window = dayWindowInZone(input.date, timezone);
+        const now = new Date();
+        let technicians = await db.getTechnicians();
+        if (ctx.user.role === "technician") {
+          const ownId = await getOwnTechnicianId(ctx.user);
+          technicians = ownId === null ? [] : technicians.filter((t) => t.id === ownId);
+        }
+        const unassignedJobs =
+          ctx.user.role === "technician" ? [] : await db.getUnassignedServiceRequests();
+        const rows = await Promise.all(
+          technicians.map(async (tech) => {
+            const jobs = await db.getServiceRequestsInRange(window.start, window.end, tech.id);
+            const enriched = await Promise.all(
+              jobs.map(async (job) => {
+                const base = await withClient(job);
+                const { late, minutesLate } = jobLateness(job, input.date, timezone, now);
+                return { ...base, late, minutesLate };
+              }),
+            );
+            return {
+              technicianId: tech.id,
+              technicianName: tech.name,
+              technicianStatus: tech.status,
+              currentLatitude: tech.currentLatitude,
+              currentLongitude: tech.currentLongitude,
+              lastLocationUpdate: tech.lastLocationUpdate,
+              jobs: enriched,
+            };
+          }),
+        );
+        return {
+          date: input.date,
+          timezone,
+          technicians: rows,
+          unassigned: await Promise.all(unassignedJobs.map((job) => withClient(job))),
+        };
+      }),
+
+    // Create a NON-JOB block (break / time_off / meeting). Job blocks
+    // are serviceRequests — create them via requests.create, not here.
+    // Runs the conflict check: a break over a job, or time off that
+    // collides with work, is refused unless acknowledged.
     create: adminProcedure
       .input(
         z.object({
           technicianId: z.number(),
-          serviceRequestId: z.number().optional().nullable(),
           date: z.string(),
-          startTime: z.string(),
-          endTime: z.string(),
-          type: z.enum(["job", "break", "time_off", "meeting"]).optional(),
+          startTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "startTime must be HH:MM"),
+          endTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "endTime must be HH:MM"),
+          type: z.enum(["break", "time_off", "meeting"]),
           notes: z.string().optional().nullable(),
+          acknowledgeWarnings: z.boolean().optional(),
         })
       )
-      .mutation(({ input }) => {
+      .mutation(async ({ input }) => {
+        const { timezone } = await getSchedulingSettings();
+        await assertPlacementOk({
+          technicianId: input.technicianId,
+          date: /^\d{4}-\d{2}-\d{2}$/.test(input.date)
+            ? input.date
+            : dateKeyInZone(new Date(input.date), timezone),
+          startTime: input.startTime,
+          endTime: input.endTime,
+          acknowledgeWarnings: input.acknowledgeWarnings,
+        });
         const data = {
-          ...input,
-          date: new Date(input.date),
+          technicianId: input.technicianId,
+          serviceRequestId: null,
+          date: dateInputToStored(input.date, timezone),
+          startTime: input.startTime,
+          endTime: input.endTime,
+          type: input.type,
+          notes: input.notes ?? null,
         };
         return db.createScheduleSlot(data);
       }),
@@ -922,24 +1346,57 @@ export const appRouter = router({
         z.object({
           id: z.number(),
           technicianId: z.number().optional(),
-          serviceRequestId: z.number().optional().nullable(),
           date: z.string().optional(),
-          startTime: z.string().optional(),
-          endTime: z.string().optional(),
-          type: z.enum(["job", "break", "time_off", "meeting"]).optional(),
+          startTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "startTime must be HH:MM").optional(),
+          endTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "endTime must be HH:MM").optional(),
+          type: z.enum(["break", "time_off", "meeting"]).optional(),
           notes: z.string().optional().nullable(),
+          acknowledgeWarnings: z.boolean().optional(),
         })
       )
-      .mutation(({ input }) => {
-        const { id, date, ...rest } = input;
-        const data = {
-          ...rest,
-          ...(date && { date: new Date(date) }),
-        };
-        return db.updateScheduleSlot(id, data);
+      .mutation(async ({ input }) => {
+        const slot = await db.getScheduleSlotById(input.id);
+        if (!slot) throw new TRPCError({ code: "NOT_FOUND", message: "Schedule slot not found" });
+        const { timezone } = await getSchedulingSettings();
+        const effectiveTechnicianId = input.technicianId ?? slot.technicianId;
+        const effectiveDate =
+          input.date !== undefined
+            ? /^\d{4}-\d{2}-\d{2}$/.test(input.date)
+              ? input.date
+              : dateKeyInZone(new Date(input.date), timezone)
+            : dateKeyInZone(new Date(slot.date), timezone);
+        const effectiveStart = input.startTime ?? slot.startTime;
+        const effectiveEnd = input.endTime ?? slot.endTime;
+        await assertPlacementOk({
+          technicianId: effectiveTechnicianId,
+          date: effectiveDate,
+          startTime: effectiveStart,
+          endTime: effectiveEnd,
+          excludeSlotId: input.id,
+          acknowledgeWarnings: input.acknowledgeWarnings,
+        });
+        const data: {
+          technicianId?: number;
+          date?: Date;
+          startTime?: string;
+          endTime?: string;
+          type?: "break" | "time_off" | "meeting";
+          notes?: string | null;
+        } = {};
+        if (input.technicianId !== undefined) data.technicianId = input.technicianId;
+        if (input.date !== undefined) data.date = dateInputToStored(input.date, timezone);
+        if (input.startTime !== undefined) data.startTime = input.startTime;
+        if (input.endTime !== undefined) data.endTime = input.endTime;
+        if (input.type !== undefined) data.type = input.type;
+        if (input.notes !== undefined) data.notes = input.notes;
+        return db.updateScheduleSlot(input.id, data);
       }),
 
-    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteScheduleSlot(input.id)),
+    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
+      const slot = await db.getScheduleSlotById(input.id);
+      if (!slot) throw new TRPCError({ code: "NOT_FOUND", message: "Schedule slot not found" });
+      return db.deleteScheduleSlot(input.id);
+    }),
   }),
 
   // Business Settings

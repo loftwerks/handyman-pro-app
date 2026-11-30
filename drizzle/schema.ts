@@ -360,7 +360,18 @@ export type StripeWebhookEvent = typeof stripeWebhookEvents.$inferSelect;
 export type InsertStripeWebhookEvent = typeof stripeWebhookEvents.$inferInsert;
 
 /**
- * Schedule/Jobs table - for calendar scheduling
+ * Schedule slots — NON-JOB blocks on a technician's calendar (Phase 4).
+ *
+ * UNIFIED MODEL: jobs (serviceRequests with scheduledDate + start/end
+ * time + technicianId) are the source of truth for job blocks; this
+ * table holds only the non-job blocks layered on the same calendar:
+ * break, time_off, meeting. The old "job" slot type is REMOVED — the
+ * seed used to mirror every scheduled job into a job-type slot here,
+ * which duplicated serviceRequests and drifted from it; no app code ever
+ * read those rows. schedule.range returns jobs + these slots together.
+ * `serviceRequestId` stays as a nullable legacy column (always null for
+ * non-job blocks) so existing rows need no data migration beyond the
+ * enum change; the router no longer accepts or writes it.
  */
 export const scheduleSlots = mysqlTable("scheduleSlots", {
   id: int("id").autoincrement().primaryKey(),
@@ -369,7 +380,7 @@ export const scheduleSlots = mysqlTable("scheduleSlots", {
   date: timestamp("date").notNull(),
   startTime: varchar("startTime", { length: 10 }).notNull(),
   endTime: varchar("endTime", { length: 10 }).notNull(),
-  type: mysqlEnum("type", ["job", "break", "time_off", "meeting"]).default("job").notNull(),
+  type: mysqlEnum("type", ["break", "time_off", "meeting"]).default("break").notNull(),
   notes: text("notes"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),

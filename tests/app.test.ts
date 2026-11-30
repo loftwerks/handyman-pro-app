@@ -171,7 +171,7 @@ describe("Handyman Pro App - Business Logic", () => {
         startTime: "09:00",
         endTime: "11:00",
         technicianId: 1,
-        type: "job" as const,
+        type: "break" as const,
       };
 
       // Start time should be before end time
@@ -181,9 +181,13 @@ describe("Handyman Pro App - Business Logic", () => {
     });
 
     it("should validate schedule types", () => {
-      const validTypes = ["job", "break", "time_off", "meeting"];
-      const testType = "job";
+      // Phase 4: scheduleSlots holds NON-JOB blocks only — jobs are
+      // serviceRequests. The old "job" slot type was removed (migration
+      // 0011); it mirrored jobs and no app code ever read it.
+      const validTypes = ["break", "time_off", "meeting"];
+      const testType = "break";
       expect(validTypes).toContain(testType);
+      expect(validTypes).not.toContain("job");
     });
   });
 
