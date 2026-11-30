@@ -269,7 +269,10 @@ describe("auth roles — unauthenticated access", () => {
     // portal.login, portal.requestReset, portal.resetPassword (portal has its
     // own auth flow; the rest of the portal router requires a portal token),
     // booking.services, booking.submit (public online booking form),
-    // instantQuotes.submit (public instant-quote form), and
+    // instantQuotes.submit (public instant-quote form),
+    // instantQuoteFlows.publicList (public instant-quote flow picker —
+    // added by the Phase 9 app worker; the form cannot work without it),
+    // and
     // system.health (a public liveness check).
     const publicPaths = new Set([
       "auth.me",
@@ -281,6 +284,7 @@ describe("auth roles — unauthenticated access", () => {
       "booking.services",
       "booking.submit",
       "instantQuotes.submit",
+      "instantQuoteFlows.publicList",
       "system.health",
       "tenancy.signup",
       "tenancy.acceptInvite",

@@ -203,6 +203,28 @@ export const featureFlagsRouter = router({
 // ---------- instantQuoteFlows ----------
 
 export const instantQuoteFlowsRouter = router({
+  /**
+   * Public flow list for the instant-quote page (`/quote/<slug>`).
+   * Added by the Phase 9 APP worker: the landed backend had no public
+   * way to read flows, so a public visitor could not pick a flow or
+   * answer its questions — only staff (protected `list`/`get`) could.
+   * Returns ACTIVE flows only (questions included — they are the
+   * public questionnaire by design), plus the feature state. Unknown
+   * slug -> NOT_FOUND, same as `instantQuotes.submit`. When the
+   * feature is OFF the list is empty and the page shows the honest
+   * disabled state instead of a form.
+   */
+  publicList: publicProcedure
+    .input(z.object({ businessSlug: z.string().min(1).max(255) }))
+    .query(async ({ input }) => {
+      const business = await db.getBusinessBySlug(input.businessSlug);
+      if (!business) throw new TRPCError({ code: "NOT_FOUND", message: "Business not found" });
+      const featureEnabled = await phase9.isFeatureEnabled(business.id, "instant_quotes");
+      if (!featureEnabled) return { flows: [], featureEnabled: false };
+      const flows = (await phase9.getInstantQuoteFlows(business.id)).filter((f) => f.active);
+      return { flows, featureEnabled: true };
+    }),
+
   list: protectedProcedure.query(async ({ ctx }) => {
     const businessId = ctxBusinessId(ctx);
     const [flows, featureEnabled] = await Promise.all([

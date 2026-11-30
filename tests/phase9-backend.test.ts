@@ -969,6 +969,40 @@ describe("finance router (mocked)", () => {
   });
 });
 
+describe("instantQuoteFlows.publicList (public — added by the Phase 9 app worker)", () => {
+  it("returns active flows only, with questions, for a known slug", async () => {
+    const { ctx } = makeCtx(null);
+    const caller = phase9AppRouter.createCaller(ctx);
+    mockedDb.getBusinessBySlug.mockResolvedValue({ id: 1, slug: "handypro-demo-co" } as never);
+    mockedPhase9.isFeatureEnabled.mockResolvedValue(true);
+    mockedPhase9.getInstantQuoteFlows.mockResolvedValue([
+      FAUCET_FLOW,
+      { ...FAUCET_FLOW, id: 11, name: "Old flow", active: false },
+    ] as never);
+    const result = await caller.instantQuoteFlows.publicList({ businessSlug: "handypro-demo-co" });
+    expect(result.featureEnabled).toBe(true);
+    expect(result.flows).toHaveLength(1);
+    expect(result.flows[0].id).toBe(10);
+    expect(mockedPhase9.getInstantQuoteFlows).toHaveBeenCalledWith(1);
+  });
+
+  it("unknown slug -> NOT_FOUND; feature off -> empty list, never the flows", async () => {
+    const { ctx } = makeCtx(null);
+    const caller = phase9AppRouter.createCaller(ctx);
+    mockedDb.getBusinessBySlug.mockResolvedValue(null);
+    await expectCode(
+      caller.instantQuoteFlows.publicList({ businessSlug: "no-such-business" }),
+      "NOT_FOUND",
+    );
+
+    mockedDb.getBusinessBySlug.mockResolvedValue({ id: 1, slug: "handypro-demo-co" } as never);
+    mockedPhase9.isFeatureEnabled.mockResolvedValue(false);
+    const off = await caller.instantQuoteFlows.publicList({ businessSlug: "handypro-demo-co" });
+    expect(off).toEqual({ flows: [], featureEnabled: false });
+    expect(mockedPhase9.getInstantQuoteFlows).not.toHaveBeenCalled();
+  });
+});
+
 describe("cross-tenant reads return NOT_FOUND on every new router (mocked)", () => {
   it("b2 owner sees nothing of b1 rows", async () => {
     const { ctx } = makeCtx(b2OwnerUser);
