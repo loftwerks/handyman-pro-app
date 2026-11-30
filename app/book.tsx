@@ -1,5 +1,13 @@
 /**
- * Public online booking page (Phase 5) — route `/book`.
+ * Public online booking page (Phase 5, Phase 8) — routes `/book` and
+ * `/book/<business-slug>`.
+ *
+ * Phase 8: booking is scoped by business slug — `booking.services` /
+ * `booking.submit` REQUIRE `businessSlug` (server/routers.ts). The slug
+ * comes from the URL: the path segment (`/book/handypro-demo-co`) or
+ * the `?slug=` query param. There is NO fallback business: a link
+ * without a slug shows an honest "link incomplete" state instead of
+ * silently booking into the demo business.
  *
  * Reachable WITHOUT logging in: the root layout exempts the "book"
  * segment from the staff login redirect, and `booking.services` /
@@ -9,7 +17,7 @@
  * route on mobile too, and as a centred narrow form on web.
  */
 import { ScrollView, Text, View, Pressable, TextInput, ActivityIndicator } from "react-native";
-import { useRouter } from "expo-router";
+import { useRouter, useLocalSearchParams } from "expo-router";
 import { useState } from "react";
 
 import { ScreenContainer } from "@/components/screen-container";
@@ -17,6 +25,7 @@ import { IconSymbol } from "@/components/ui/icon-symbol";
 import { useColors } from "@/hooks/use-colors";
 import { trpc } from "@/lib/trpc";
 import { BOOKING_TIME_WINDOWS, DATE_INPUT_RE } from "@/lib/phase5";
+import { isValidBusinessSlug } from "@/lib/phase8-utils";
 
 function FormField({
   label,
@@ -62,6 +71,10 @@ function FormField({
 export default function BookScreen() {
   const router = useRouter();
   const colors = useColors();
+  // Slug from the path (/book/<slug>) or the query string (?slug=<slug>).
+  const { slug } = useLocalSearchParams<{ slug?: string }>();
+  const businessSlug = Array.isArray(slug) ? slug[0] : slug;
+  const slugValid = isValidBusinessSlug(businessSlug);
 
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -73,7 +86,10 @@ export default function BookScreen() {
   const [error, setError] = useState<string | null>(null);
   const [reference, setReference] = useState<number | null>(null);
 
-  const { data: services, isLoading: servicesLoading } = trpc.booking.services.useQuery();
+  const { data: services, isLoading: servicesLoading } = trpc.booking.services.useQuery(
+    { businessSlug: businessSlug ?? "" },
+    { enabled: slugValid, retry: false },
+  );
 
   const submitMutation = trpc.booking.submit.useMutation({
     onSuccess: (result) => {
@@ -104,6 +120,7 @@ export default function BookScreen() {
     }
     setError(null);
     submitMutation.mutate({
+      businessSlug: businessSlug as string,
       name: name.trim(),
       email: email.trim(),
       phone: phone.trim() || undefined,
@@ -113,6 +130,25 @@ export default function BookScreen() {
       preferredTimeWindow,
     });
   };
+
+  // No slug, no booking: never guess a business. The visitor needs a
+  // link from the business (e.g. /book/handypro-demo-co).
+  if (!slugValid) {
+    return (
+      <ScreenContainer edges={["top", "left", "right", "bottom"]}>
+        <ScrollView contentContainerStyle={{ flexGrow: 1 }} showsVerticalScrollIndicator={false}>
+          <View className="flex-1 items-center justify-center px-6 py-10 max-w-[560px] w-full self-center">
+            <Text className="text-2xl font-bold text-foreground text-center">Booking link incomplete</Text>
+            <Text className="text-base text-muted mt-3 text-center">
+              This booking link doesn&apos;t name a business. Please use the booking link
+              from the business you want to book with — it looks like
+              /book/your-business-name.
+            </Text>
+          </View>
+        </ScrollView>
+      </ScreenContainer>
+    );
+  }
 
   // Success state: plain confirmation + reference only. No internal data.
   if (reference !== null) {
