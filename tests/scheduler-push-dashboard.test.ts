@@ -231,16 +231,19 @@ describe("Expo push delivery (mocked Expo API)", () => {
 
 describe("appointment reminder dedupe (real dev DB)", () => {
   it("second tick on the same day sends nothing new", async () => {
-    const tomorrow = startOfDay(new Date());
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    tomorrow.setHours(10, 0, 0, 0);
+    // The reminder window is (0, 24] hours before the job (default
+    // reminderHoursBefore = 24). "Tomorrow 10:00" is more than 24h away
+    // when this test runs before 10:00, so the first tick would send
+    // nothing. Schedule ~2h out instead — in-window at any time of day.
+    const soon = new Date(Date.now() + 2 * 60 * 60 * 1000);
+    const hhmm = `${soon.getHours()}:${String(soon.getMinutes()).padStart(2, "0")}`;
 
     const requestId = await db.createServiceRequest({
       clientId,
       title: "Phase0 Test Reminder Job",
       status: "scheduled",
-      scheduledDate: tomorrow,
-      scheduledStartTime: "10:00",
+      scheduledDate: soon,
+      scheduledStartTime: hhmm,
     });
     createdRequestIds.push(requestId);
 
@@ -394,20 +397,48 @@ describe("dashboard stats periods (real dev DB)", () => {
     const before = await db.getDashboardStats();
     const add = (base: string, delta: number) => (parseFloat(base) + delta).toFixed(2);
 
-    // Today: $100.00 paid today + $25.00 paid with null paidAt (falls back to createdAt = today).
+    // Fixtures: $100.00 paid today + $25.00 paid with null paidAt
+    // (falls back to createdAt = today); $50.00 paid 3 days ago;
+    // $200.00 paid 10 days ago; $999.00 sent (unpaid, counts nowhere).
+    // Bucket boundaries mirror server/db.ts getDashboardStats: today
+    // [startOfToday, startOfTomorrow], week [startOfWeek (Mon),
+    // startOfTomorrow], month [startOfMonth, startOfNextMonth].
+    // Fixed offsets are NOT always in the expected bucket — "3 days
+    // ago" is last week on a Monday, "10 days ago" is last month early
+    // in a month — so expectations are computed from each fixture's
+    // actual bucket membership instead of hard-coded.
     await mkInvoice("INV-P0-TODAY", "100.00", "paid", today);
     await mkInvoice("INV-P0-NOPAIDAT", "25.00", "paid", null);
-    // This week (but not today): $50.00 paid 3 days ago.
     await mkInvoice("INV-P0-WEEK", "50.00", "paid", threeDaysAgo);
-    // This month (but not this week): $200.00 paid 10 days ago.
     await mkInvoice("INV-P0-MONTH", "200.00", "paid", tenDaysAgo);
-    // Unpaid: $999.00 sent invoice must not count anywhere.
     await mkInvoice("INV-P0-UNPAID", "999.00", "sent", null);
+
+    const startOfWeek = new Date(today);
+    startOfWeek.setDate(startOfWeek.getDate() - ((startOfWeek.getDay() + 6) % 7));
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const startOfNextMonth = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+    const startOfTomorrow = new Date(today);
+    startOfTomorrow.setDate(startOfTomorrow.getDate() + 1);
+    const inRange = (d: Date, from: Date, to: Date) => d >= from && d <= to;
+    const fixtures: Array<{ amount: number; date: Date }> = [
+      { amount: 100, date: today },
+      { amount: 25, date: now }, // null paidAt -> createdAt ≈ now
+      { amount: 50, date: threeDaysAgo },
+      { amount: 200, date: tenDaysAgo },
+    ];
+    let expToday = 0;
+    let expWeek = 0;
+    let expMonth = 0;
+    for (const f of fixtures) {
+      if (inRange(f.date, today, startOfTomorrow)) expToday += f.amount;
+      if (inRange(f.date, startOfWeek, startOfTomorrow)) expWeek += f.amount;
+      if (inRange(f.date, startOfMonth, startOfNextMonth)) expMonth += f.amount;
+    }
 
     const stats = await db.getDashboardStats();
 
-    expect(stats.revenueToday).toBe(add(before.revenueToday, 125));
-    expect(stats.revenueThisWeek).toBe(add(before.revenueThisWeek, 175));
-    expect(stats.revenueThisMonth).toBe(add(before.revenueThisMonth, 375));
+    expect(stats.revenueToday).toBe(add(before.revenueToday, expToday));
+    expect(stats.revenueThisWeek).toBe(add(before.revenueThisWeek, expWeek));
+    expect(stats.revenueThisMonth).toBe(add(before.revenueThisMonth, expMonth));
   });
 });
