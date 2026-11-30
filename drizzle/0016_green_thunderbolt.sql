@@ -59,7 +59,6 @@ ALTER TABLE `counters` DROP PRIMARY KEY;
 --> statement-breakpoint
 ALTER TABLE `users` MODIFY COLUMN `role` enum('user','admin','technician','customer','owner','office','platform_admin') NOT NULL DEFAULT 'user';
 --> statement-breakpoint
---> statement-breakpoint
 ALTER TABLE `businessSettings` ADD `businessId` int;
 --> statement-breakpoint
 ALTER TABLE `clientCommunications` ADD `businessId` int;

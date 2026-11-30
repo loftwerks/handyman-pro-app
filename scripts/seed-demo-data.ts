@@ -22,24 +22,31 @@ export const TAX_RATE_PCT = 6;
 
 /** Expected row counts after a successful seed (before the scheduler ticks). */
 export const EXPECTED_COUNTS = {
-  businessSettings: 1,
-  serviceCategories: 6,
-  users: 5, // 1 owner admin + 4 technicians
-  technicians: 4,
-  clients: 10,
-  portalAccounts: 2,
-  serviceRequests: 15,
+  // Phase 8: two businesses. Business 1 = the original demo data (unchanged);
+  // business 2 = Harbor City Handyman (owner2 + 1 tech, 3 clients, 3 jobs,
+  // 2 invoices, 1 estimate, 1 portal account). Counts below are GLOBAL
+  // (both businesses summed); per-business counts are asserted live.
+  businesses: 2,
+  invitations: 0,
+  auditLog: 0,
+  businessSettings: 2,
+  serviceCategories: 12,
+  users: 7, // b1: 1 owner admin + 4 technicians; b2: 1 owner + 1 technician
+  technicians: 5,
+  clients: 13,
+  portalAccounts: 3,
+  serviceRequests: 18,
   scheduleSlots: 2, // Phase 4: non-job blocks only (1 break + 1 time_off); job-type slots removed (migration 0011)
-  invoices: 10,
-  payments: 4,
+  invoices: 12,
+  payments: 5,
   recurringServices: 4,
   recurringServiceInstances: 0,
-  notifications: 8,
-  notificationPreferences: 7,
+  notifications: 9,
+  notificationPreferences: 8,
   pushTokens: 0,
-  estimates: 7,
+  estimates: 8,
   estimateTemplates: 3,
-  counters: 2, // `estimate` counter row + `invoice` counter row (Phase 5)
+  counters: 4, // per-business `estimate` + `invoice` counter rows (Phase 5/8)
   // Phase 3 field operations (no seeded photos — upload is verified live)
   jobTimeEntries: 5,
   jobChecklistItems: 9,
@@ -728,3 +735,94 @@ export function recurringNextServiceDate(now: Date, r: SeedData["recurring"][num
   if (r.nextServiceDayOffset === "today-start") return startOfToday(now);
   return atDay(now, r.nextServiceDayOffset, 9, 0);
 }
+
+/**
+ * Phase 8 — business 2: "Harbor City Handyman" (Grand Rapids).
+ * Small on purpose: 1 owner + 1 tech, 3 clients, 3 jobs, 2 invoices,
+ * 1 estimate, 1 portal account. The seed runner inserts it with
+ * businessId 2 after the business-1 data. Field shapes mirror SeedData
+ * (client/request/invoice/estimate entries) but are a standalone literal
+ * so business 1 stays untouched.
+ */
+export const BUSINESS_2 = {
+  business: {
+    name: "Harbor City Handyman",
+    slug: "harbor-city-handyman",
+    timezone: "America/New_York",
+    plan: "trial" as const,
+    status: "trialing" as const,
+  },
+  businessSettings: {
+    businessName: "Harbor City Handyman",
+    phone: "(616) 555-0200",
+    email: "hello@harborcity.handyman",
+    address: "250 Monroe Ave NW, Grand Rapids, MI 49503",
+    taxRate: "6.00",
+    currency: "USD",
+    timezone: "America/New_York",
+    workingHoursStart: "08:00",
+    workingHoursEnd: "18:00",
+    defaultLabourRate: "60.00",
+  },
+  categories: [
+    { name: "Plumbing", description: "Leaks, fixtures, drains and water heaters", icon: "wrench", color: "#2563EB" },
+    { name: "Electrical", description: "Panels, outlets, lighting and wiring", icon: "zap", color: "#F59E0B" },
+    { name: "Carpentry", description: "Decks, trim, doors and wood repair", icon: "hammer", color: "#92400E" },
+    { name: "Painting", description: "Interior and exterior painting", icon: "paintbrush", color: "#7C3AED" },
+    { name: "Drywall", description: "Drywall repair, patching and finishing", icon: "layers", color: "#64748B" },
+    { name: "General Repairs", description: "Yard work, handyman jobs and odd repairs", icon: "tool", color: "#059669" },
+  ],
+  owner: { openId: "demo-owner-2", name: "Harbor City Owner", email: "owner2@demo.handyman", role: "owner" as const },
+  technicianUser: { openId: "demo-tech-2-1", name: "Miguel Santos", email: "tech2-1@demo.handyman", role: "technician" as const },
+  technician: {
+    name: "Miguel Santos",
+    email: "tech2-1@demo.handyman",
+    phone: "(616) 555-0211",
+    skills: ["Plumbing", "General Repairs"],
+    certifications: [] as string[],
+    status: "available" as const,
+    hourlyRate: "60.00",
+    rating: "4.80",
+  },
+  clients: [
+    { name: "Maya Chen", email: "maya.chen@example.com", phone: "(616) 555-0221", address: "12 Fulton St E", city: "Grand Rapids", state: "MI", zipCode: "49503", notes: "Harbor City client" },
+    { name: "Dan Whitaker", email: "dan.whitaker@example.com", phone: "(616) 555-0222", address: "88 Wealthy St SE", city: "Grand Rapids", state: "MI", zipCode: "49506", notes: "" },
+    { name: "Rosa Delgado", email: "rosa.delgado@example.com", phone: "(616) 555-0223", address: "301 Cherry St SE", city: "Grand Rapids", state: "MI", zipCode: "49503", notes: "" },
+  ],
+  /** Portal accounts reference clients by index into `clients`. */
+  portalClientIndexes: [0],
+  requests: [
+    { clientIndex: 0, categoryIndex: 0, title: "Fix leaking kitchen faucet", description: "Kitchen faucet drips constantly", status: "completed" as const, priority: "medium" as const, technicianIndex: 0, dayOffset: -2, startTime: "09:00", endTime: "10:30", estimatedCost: "180.00", actualCost: "180.00", notes: null as string | null, completionNotes: "Replaced cartridge." },
+    { clientIndex: 1, categoryIndex: 1, title: "Install ceiling fan in bedroom", description: "Replace light fixture with ceiling fan", status: "scheduled" as const, priority: "medium" as const, technicianIndex: 0, dayOffset: 1, startTime: "10:00", endTime: "12:00", estimatedCost: "220.00", actualCost: null as string | null, notes: null as string | null, completionNotes: null as string | null },
+    { clientIndex: 2, categoryIndex: 5, title: "Repair back deck boards", description: "Three deck boards rotted", status: "new" as const, priority: "low" as const, technicianIndex: null as number | null, dayOffset: null as number | null, startTime: null as string | null, endTime: null as string | null, estimatedCost: "350.00", actualCost: null as string | null, notes: null as string | null, completionNotes: null as string | null },
+  ],
+  invoices: [
+    { invoiceNumber: "INV-HC-0001", clientIndex: 0, requestIndex: 0, items: [{ description: "Faucet cartridge + labour", quantity: 1, unitPrice: 180, total: 180 }], status: "paid" as const, dueDayOffset: 7, paidDayOffset: -1, paidHourUTC: 15, notes: "Harbor City demo invoice." },
+    { invoiceNumber: "INV-HC-0002", clientIndex: 1, requestIndex: 1, items: [{ description: "Ceiling fan install", quantity: 1, unitPrice: 220, total: 220 }], status: "sent" as const, dueDayOffset: 14, paidDayOffset: null as number | null, paidHourUTC: 15, notes: "" },
+  ],
+  /** One payment per paid invoice. */
+  paymentMethods: ["credit_card" as const],
+  estimate: {
+    estimateNumber: "EST-HC-0001",
+    clientIndex: 2,
+    categoryIndex: 5,
+    title: "Deck board repair",
+    propertyType: "residential" as const,
+    propertyAddress: null as string | null,
+    poNumber: null as string | null,
+    billingContact: null as string | null,
+    items: [{ description: "Replace 3 deck boards", quantity: 3, unitPrice: 85 }],
+    discountAmount: 0,
+    taxRatePct: 6,
+    depositAmount: 0,
+    status: "sent" as const,
+    sentDayOffset: 0,
+    viewedDayOffset: null as number | null,
+    respondedDayOffset: null as number | null,
+    expiryDayOffset: 14,
+    convertedRequestIndex: null as number | null,
+    terms: "Net 14.",
+    internalNotes: null as string | null,
+    customerNotes: null as string | null,
+  },
+};

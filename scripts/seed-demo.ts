@@ -23,6 +23,8 @@
 import "dotenv/config";
 import { eq, sql } from "drizzle-orm";
 import {
+  auditLog,
+  businesses,
   businessSettings,
   clientCommunications,
   clientNotes,
@@ -54,6 +56,7 @@ import {
   serviceRequests,
   stripeWebhookEvents,
   technicians,
+  invitations,
   users,
 } from "../drizzle/schema";
 import { getDb } from "../server/db";
@@ -62,6 +65,7 @@ import { hashPassword } from "../server/_core/passwords";
 import {
   atDay,
   buildSeedData,
+  BUSINESS_2,
   EXPECTED_COUNTS,
   invoiceTotals,
   isDevDatabaseUrl,
@@ -107,6 +111,9 @@ const TABLES_TO_CLEAR: { table: any; sqlName: string }[] = [
   { table: users, sqlName: "users" },
   { table: serviceCategories, sqlName: "serviceCategories" },
   { table: businessSettings, sqlName: "businessSettings" },
+  { table: invitations, sqlName: "invitations" },
+  { table: auditLog, sqlName: "auditLog" },
+  { table: businesses, sqlName: "businesses" },
 ] as const;
 
 type Db = NonNullable<Awaited<ReturnType<typeof getDb>>>;
@@ -145,8 +152,31 @@ async function main(): Promise<void> {
   }
   console.log("[seed] Cleared demo tables (users table cleared — throwaway admin removed).");
 
+  // --- 1b. Businesses (Phase 8): business 1 = the original demo data,
+  // business 2 = Harbor City Handyman. AUTO_INCREMENT was reset above,
+  // so these get ids 1 and 2 — captured here, never assumed.
+  const business1Result = await conn.insert(businesses).values({
+    name: "HandyPro Demo Co.",
+    slug: "handypro-demo-co",
+    timezone: "America/New_York",
+    plan: "pro",
+    status: "active",
+  });
+  const business1Id = business1Result[0].insertId;
+  const business2Result = await conn.insert(businesses).values({
+    name: BUSINESS_2.business.name,
+    slug: BUSINESS_2.business.slug,
+    timezone: BUSINESS_2.business.timezone,
+    plan: BUSINESS_2.business.plan,
+    status: BUSINESS_2.business.status,
+    trialEndsAt: new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000),
+  });
+  const business2Id = business2Result[0].insertId;
+  console.log(`[seed] Businesses: 1 = HandyPro Demo Co. (id ${business1Id}), 2 = Harbor City Handyman (id ${business2Id}).`);
+
   // --- 2. Business settings + categories. ---
   await conn.insert(businessSettings).values({
+      businessId: 1,
     businessName: data.businessSettings.businessName,
     phone: data.businessSettings.phone,
     email: data.businessSettings.email,
@@ -160,7 +190,7 @@ async function main(): Promise<void> {
   });
   const categoryIds: number[] = [];
   for (const category of data.categories) {
-    const result = await conn.insert(serviceCategories).values(category);
+    const result = await conn.insert(serviceCategories).values({ ...category, businessId: 1 });
     categoryIds.push(result[0].insertId);
   }
 
@@ -169,6 +199,7 @@ async function main(): Promise<void> {
   const priceBookIdByKey = new Map<string, number>();
   for (const item of data.priceBookItems) {
     const result = await conn.insert(priceBookItems).values({
+      businessId: 1,
       type: item.type,
       name: item.name,
       description: item.description,
@@ -185,6 +216,7 @@ async function main(): Promise<void> {
   // --- 3. Staff users: owner admin + 4 technicians (scrypt passwords). ---
   const staffPasswordHash = await hashPassword(STAFF_PASSWORD);
   const ownerResult = await conn.insert(users).values({
+      businessId: 1,
     openId: data.owner.openId,
     name: data.owner.name,
     email: data.owner.email,
@@ -197,6 +229,7 @@ async function main(): Promise<void> {
   const technicianUserIds: number[] = [];
   for (const techUser of data.technicianUsers) {
     const result = await conn.insert(users).values({
+      businessId: 1,
       openId: techUser.openId,
       name: techUser.name,
       email: techUser.email,
@@ -212,6 +245,7 @@ async function main(): Promise<void> {
   for (let i = 0; i < data.technicians.length; i++) {
     const tech = data.technicians[i];
     const result = await conn.insert(technicians).values({
+      businessId: 1,
       userId: technicianUserIds[i],
       name: tech.name,
       email: tech.email,
@@ -228,12 +262,13 @@ async function main(): Promise<void> {
   // --- 5. Clients + portal accounts for 2 of them. ---
   const clientIds: number[] = [];
   for (const client of data.clients) {
-    const result = await conn.insert(clients).values(client);
+    const result = await conn.insert(clients).values({ ...client, businessId: 1 });
     clientIds.push(result[0].insertId);
   }
   const portalPasswordHash = await hashPassword(PORTAL_PASSWORD);
   for (const clientIndex of data.portalClientIndexes) {
     await conn.insert(portalAccounts).values({
+      businessId: 1,
       clientId: clientIds[clientIndex],
       email: data.clients[clientIndex].email,
       passwordHash: portalPasswordHash,
@@ -247,6 +282,7 @@ async function main(): Promise<void> {
   for (const req of data.requests) {
     const scheduledDate = req.dayOffset === null ? null : atDay(now, req.dayOffset, 14, 0);
     const result = await conn.insert(serviceRequests).values({
+      businessId: 1,
       clientId: clientIds[req.clientIndex],
       categoryId: categoryIds[req.categoryIndex],
       title: req.title,
@@ -279,6 +315,7 @@ async function main(): Promise<void> {
   // (09:00 ET) so the row lands on the same calendar day in both zones.
   for (const slot of data.nonJobSlots) {
     await conn.insert(scheduleSlots).values({
+      businessId: 1,
       technicianId: technicianIds[slot.technicianIndex],
       serviceRequestId: null,
       date: atDay(now, slot.dayOffset, 14, 0),
@@ -295,6 +332,7 @@ async function main(): Promise<void> {
   // technician (staff user id) on the job's scheduled day.
   for (const entry of data.timeEntries) {
     await conn.insert(jobTimeEntries).values({
+      businessId: 1,
       jobId: requestIds[entry.requestIndex],
       technicianId: technicianIds[entry.technicianIndex],
       type: entry.type,
@@ -308,6 +346,7 @@ async function main(): Promise<void> {
   for (const item of data.checklistItems) {
     const req = data.requests[item.requestIndex];
     await conn.insert(jobChecklistItems).values({
+      businessId: 1,
       jobId: requestIds[item.requestIndex],
       label: item.label,
       required: item.required,
@@ -321,6 +360,7 @@ async function main(): Promise<void> {
   }
   for (const sig of data.signatures) {
     await conn.insert(jobSignatures).values({
+      businessId: 1,
       jobId: requestIds[sig.requestIndex],
       signerName: sig.signerName,
       signatureData: sig.signatureData,
@@ -330,6 +370,7 @@ async function main(): Promise<void> {
 
   for (const entry of data.jobCostEntries) {
     await conn.insert(jobCostEntries).values({
+      businessId: 1,
       jobId: requestIds[entry.requestIndex],
       kind: entry.kind,
       description: entry.description,
@@ -343,6 +384,7 @@ async function main(): Promise<void> {
   // --- 6d. Phase 5 (CRM): properties, notes, leads, reviews, communications.
   for (const prop of data.clientProperties) {
     await conn.insert(clientProperties).values({
+      businessId: 1,
       clientId: clientIds[prop.clientIndex],
       label: prop.label,
       address: prop.address,
@@ -355,6 +397,7 @@ async function main(): Promise<void> {
   }
   for (const note of data.clientNotes) {
     await conn.insert(clientNotes).values({
+      businessId: 1,
       clientId: clientIds[note.clientIndex],
       authorUserId: ownerUserId,
       body: note.body,
@@ -362,6 +405,7 @@ async function main(): Promise<void> {
   }
   for (const lead of data.leads) {
     await conn.insert(leads).values({
+      businessId: 1,
       source: lead.source,
       name: lead.name,
       email: lead.email,
@@ -376,6 +420,7 @@ async function main(): Promise<void> {
   for (const review of data.reviews) {
     const req = data.requests[review.requestIndex];
     await conn.insert(clientReviews).values({
+      businessId: 1,
       clientId: clientIds[req.clientIndex],
       serviceRequestId: requestIds[review.requestIndex],
       rating: review.rating,
@@ -384,6 +429,7 @@ async function main(): Promise<void> {
   }
   for (const comm of data.communications) {
     await conn.insert(clientCommunications).values({
+      businessId: 1,
       clientId: clientIds[comm.clientIndex],
       channel: comm.channel,
       direction: comm.direction,
@@ -400,9 +446,10 @@ async function main(): Promise<void> {
   const paidInvoiceIndexes: number[] = [];
   for (let i = 0; i < data.invoices.length; i++) {
     const inv = data.invoices[i];
-    const totals = invoiceTotals(inv.items, TAX_RATE_PCT);
+    const totals = invoiceTotals([...inv.items], TAX_RATE_PCT);
     const paidAt = inv.paidDayOffset === null ? null : atDay(now, inv.paidDayOffset, inv.paidHourUTC, 30);
     const result = await conn.insert(invoices).values({
+      businessId: 1,
       invoiceNumber: inv.invoiceNumber,
       clientId: clientIds[inv.clientIndex],
       serviceRequestId: inv.requestIndex === null ? null : requestIds[inv.requestIndex],
@@ -427,6 +474,7 @@ async function main(): Promise<void> {
     const inv = data.invoices[invIndex];
     const totals = invoiceTotals(inv.items, TAX_RATE_PCT);
     await conn.insert(payments).values({
+      businessId: 1,
       invoiceId: invoiceIds[invIndex],
       clientId: clientIds[inv.clientIndex],
       amount: totals.total,
@@ -446,6 +494,7 @@ async function main(): Promise<void> {
   const recurringIds: number[] = [];
   for (const rec of data.recurring) {
     const result = await conn.insert(recurringServices).values({
+      businessId: 1,
       clientId: clientIds[rec.clientIndex],
       categoryId: categoryIds[rec.categoryIndex],
       title: rec.title,
@@ -471,6 +520,7 @@ async function main(): Promise<void> {
   // number continues the sequence (EST-000007 after this seed).
   for (const template of data.estimateTemplates) {
     await conn.insert(estimateTemplates).values({
+      businessId: 1,
       name: template.name,
       category: template.category,
       categoryId: categoryIds[template.categoryIndex],
@@ -491,12 +541,13 @@ async function main(): Promise<void> {
   }
   const estimateIds: number[] = [];
   for (const est of data.estimates) {
-    const totals = computeEstimateTotals(est.items, {
+    const totals = computeEstimateTotals([...est.items], {
       discountAmount: est.discountAmount,
       taxRatePct: est.taxRatePct,
       depositAmount: est.depositAmount,
     });
     const result = await conn.insert(estimates).values({
+      businessId: 1,
       estimateNumber: est.estimateNumber,
       clientId: clientIds[est.clientIndex],
       categoryId: categoryIds[est.categoryIndex],
@@ -505,7 +556,7 @@ async function main(): Promise<void> {
       propertyType: est.propertyType,
       poNumber: est.poNumber,
       billingContact: est.billingContact,
-      lineItems: est.items,
+      lineItems: [...est.items],
       subtotal: totals.subtotal,
       discountAmount: totals.discountAmount,
       taxRate: est.taxRatePct.toFixed(2),
@@ -527,12 +578,14 @@ async function main(): Promise<void> {
     });
     estimateIds.push(result[0].insertId);
   }
-  await conn.insert(counters).values({ name: "estimate", value: data.estimates.length });
+  await conn.insert(counters).values({
+      businessId: 1, name: "estimate", value: data.estimates.length });
   // Phase 5: the `invoice` counter must exist after a seed, or the first
   // parallel generateInvoiceNumber call races on creating the row (see
   // server/db.ts). Seeded invoices use INV-DEMO-*, so 0 is correct — the
   // first live number is INV-000001.
-  await conn.insert(counters).values({ name: "invoice", value: 0 });
+  await conn.insert(counters).values({
+      businessId: 1, name: "invoice", value: 0 });
 
   // --- 9. Notifications + notification preferences. ---
   const todayJob = requestIds[6]; // "Install new water heater", scheduled today
@@ -541,18 +594,19 @@ async function main(): Promise<void> {
   const completedRequest = requestIds[0];
   const cancelledRequest = requestIds[13];
   await conn.insert(notifications).values([
-    { recipientType: "technician", recipientId: technicianIds[0], type: "job_assignment", title: "New Job Assignment", message: "You have been assigned to: Install new water heater for Tom Becker", relatedEntityType: "serviceRequest", relatedEntityId: todayJob },
-    { recipientType: "technician", recipientId: technicianIds[3], type: "job_assignment", title: "New Job Assignment", message: "You have been assigned to: Install ceiling fan in living room for Latoya Brown", relatedEntityType: "serviceRequest", relatedEntityId: tomorrowJob },
-    { recipientType: "client", recipientId: clientIds[7], type: "appointment_reminder", title: "Upcoming Appointment", message: "Reminder: Install ceiling fan in living room is scheduled for tomorrow at 10:00", relatedEntityType: "serviceRequest", relatedEntityId: tomorrowJob },
-    { recipientType: "client", recipientId: clientIds[0], type: "payment_confirmation", title: "Payment Received", message: "Thank you! Your payment for invoice INV-DEMO-0001 has been received.", relatedEntityType: "invoice", relatedEntityId: paidTodayInvoice },
-    { recipientType: "admin", recipientId: ownerUserId, type: "payment_confirmation", title: "Payment Received", message: "Payment received from Marcus Johnson for invoice INV-DEMO-0001", relatedEntityType: "invoice", relatedEntityId: paidTodayInvoice },
-    { recipientType: "client", recipientId: clientIds[3], type: "status_update", title: "Service Update", message: "Your service request has been completed: Repaint master bedroom", relatedEntityType: "serviceRequest", relatedEntityId: completedRequest },
-    { recipientType: "client", recipientId: clientIds[4], type: "status_update", title: "Service Update", message: "Your service request has been cancelled: Assemble backyard shed kit", relatedEntityType: "serviceRequest", relatedEntityId: cancelledRequest },
-    { recipientType: "admin", recipientId: ownerUserId, type: "general", title: "Welcome to HandyPro Demo Co.", message: "Demo data seeded. Owner login: owner@demo.handyman.", relatedEntityType: null, relatedEntityId: null },
+    { businessId: 1, recipientType: "technician", recipientId: technicianIds[0], type: "job_assignment", title: "New Job Assignment", message: "You have been assigned to: Install new water heater for Tom Becker", relatedEntityType: "serviceRequest", relatedEntityId: todayJob },
+    { businessId: 1, recipientType: "technician", recipientId: technicianIds[3], type: "job_assignment", title: "New Job Assignment", message: "You have been assigned to: Install ceiling fan in living room for Latoya Brown", relatedEntityType: "serviceRequest", relatedEntityId: tomorrowJob },
+    { businessId: 1, recipientType: "client", recipientId: clientIds[7], type: "appointment_reminder", title: "Upcoming Appointment", message: "Reminder: Install ceiling fan in living room is scheduled for tomorrow at 10:00", relatedEntityType: "serviceRequest", relatedEntityId: tomorrowJob },
+    { businessId: 1, recipientType: "client", recipientId: clientIds[0], type: "payment_confirmation", title: "Payment Received", message: "Thank you! Your payment for invoice INV-DEMO-0001 has been received.", relatedEntityType: "invoice", relatedEntityId: paidTodayInvoice },
+    { businessId: 1, recipientType: "admin", recipientId: ownerUserId, type: "payment_confirmation", title: "Payment Received", message: "Payment received from Marcus Johnson for invoice INV-DEMO-0001", relatedEntityType: "invoice", relatedEntityId: paidTodayInvoice },
+    { businessId: 1, recipientType: "client", recipientId: clientIds[3], type: "status_update", title: "Service Update", message: "Your service request has been completed: Repaint master bedroom", relatedEntityType: "serviceRequest", relatedEntityId: completedRequest },
+    { businessId: 1, recipientType: "client", recipientId: clientIds[4], type: "status_update", title: "Service Update", message: "Your service request has been cancelled: Assemble backyard shed kit", relatedEntityType: "serviceRequest", relatedEntityId: cancelledRequest },
+    { businessId: 1, recipientType: "admin", recipientId: ownerUserId, type: "general", title: "Welcome to HandyPro Demo Co.", message: "Demo data seeded. Owner login: owner@demo.handyman.", relatedEntityType: null, relatedEntityId: null },
   ]);
   await conn.insert(notificationPreferences).values([
-    { recipientType: "admin", recipientId: ownerUserId, jobAssignments: true, appointmentReminders: true, paymentConfirmations: true, statusUpdates: true, reminderHoursBefore: 24 },
+    { businessId: 1, recipientType: "admin", recipientId: ownerUserId, jobAssignments: true, appointmentReminders: true, paymentConfirmations: true, statusUpdates: true, reminderHoursBefore: 24 },
     ...technicianIds.map((techId, i) => ({
+      businessId: 1,
       recipientType: "technician" as const,
       recipientId: techId,
       jobAssignments: true,
@@ -562,6 +616,7 @@ async function main(): Promise<void> {
       reminderHoursBefore: i === 1 ? 48 : 24,
     })),
     ...data.portalClientIndexes.map((clientIndex) => ({
+      businessId: 1,
       recipientType: "client" as const,
       recipientId: clientIds[clientIndex],
       jobAssignments: false,
@@ -584,8 +639,200 @@ async function main(): Promise<void> {
       .where(eq(clients.id, clientIds[i]));
   }
 
+
+  // --- 10b. Phase 8 business 2: Harbor City Handyman (businessId 2).
+  // Small by design: 1 owner + 1 tech, 3 clients, 3 jobs, 2 invoices,
+  // 1 estimate, 1 portal account. Mirrors the business-1 inserts above.
+  await conn.insert(businessSettings).values({
+    businessId: business2Id,
+    businessName: BUSINESS_2.businessSettings.businessName,
+    phone: BUSINESS_2.businessSettings.phone,
+    email: BUSINESS_2.businessSettings.email,
+    address: BUSINESS_2.businessSettings.address,
+    taxRate: BUSINESS_2.businessSettings.taxRate,
+    currency: BUSINESS_2.businessSettings.currency,
+    timezone: BUSINESS_2.businessSettings.timezone,
+    workingHoursStart: BUSINESS_2.businessSettings.workingHoursStart,
+    workingHoursEnd: BUSINESS_2.businessSettings.workingHoursEnd,
+    defaultLabourRate: BUSINESS_2.businessSettings.defaultLabourRate,
+  });
+  const b2CategoryIds: number[] = [];
+  for (const category of BUSINESS_2.categories) {
+    const result = await conn.insert(serviceCategories).values({ ...category, businessId: business2Id, isActive: true });
+    b2CategoryIds.push(result[0].insertId);
+  }
+  const b2OwnerResult = await conn.insert(users).values({
+    businessId: business2Id,
+    openId: BUSINESS_2.owner.openId,
+    name: BUSINESS_2.owner.name,
+    email: BUSINESS_2.owner.email,
+    role: BUSINESS_2.owner.role,
+    loginMethod: "password",
+    passwordHash: staffPasswordHash,
+  });
+  const b2OwnerUserId = b2OwnerResult[0].insertId;
+  const b2TechUserResult = await conn.insert(users).values({
+    businessId: business2Id,
+    openId: BUSINESS_2.technicianUser.openId,
+    name: BUSINESS_2.technicianUser.name,
+    email: BUSINESS_2.technicianUser.email,
+    role: BUSINESS_2.technicianUser.role,
+    loginMethod: "password",
+    passwordHash: staffPasswordHash,
+  });
+  const b2TechUserId = b2TechUserResult[0].insertId;
+  const b2TechResult = await conn.insert(technicians).values({
+    businessId: business2Id,
+    userId: b2TechUserId,
+    name: BUSINESS_2.technician.name,
+    email: BUSINESS_2.technician.email,
+    phone: BUSINESS_2.technician.phone,
+    skills: BUSINESS_2.technician.skills,
+    certifications: BUSINESS_2.technician.certifications,
+    status: BUSINESS_2.technician.status,
+    hourlyRate: BUSINESS_2.technician.hourlyRate,
+    rating: BUSINESS_2.technician.rating,
+  });
+  const b2TechnicianId = b2TechResult[0].insertId;
+  const b2ClientIds: number[] = [];
+  for (const client of BUSINESS_2.clients) {
+    const result = await conn.insert(clients).values({ ...client, businessId: business2Id });
+    b2ClientIds.push(result[0].insertId);
+  }
+  for (const clientIndex of BUSINESS_2.portalClientIndexes) {
+    await conn.insert(portalAccounts).values({
+      businessId: business2Id,
+      clientId: b2ClientIds[clientIndex],
+      email: BUSINESS_2.clients[clientIndex].email,
+      passwordHash: portalPasswordHash,
+    });
+  }
+  const b2RequestIds: number[] = [];
+  for (const req of BUSINESS_2.requests) {
+    const scheduledDate = req.dayOffset === null ? null : atDay(now, req.dayOffset, 14, 0);
+    const result = await conn.insert(serviceRequests).values({
+      businessId: business2Id,
+      clientId: b2ClientIds[req.clientIndex],
+      categoryId: b2CategoryIds[req.categoryIndex],
+      title: req.title,
+      description: req.description,
+      status: req.status,
+      priority: req.priority,
+      technicianId: req.technicianIndex === null ? null : b2TechnicianId,
+      scheduledDate,
+      scheduledStartTime: req.startTime,
+      scheduledEndTime: req.endTime,
+      actualStartTime:
+        req.status === "completed" ? atDay(now, req.dayOffset ?? 0, 14, 0) : null,
+      actualEndTime: req.status === "completed" ? atDay(now, req.dayOffset ?? 0, 17, 0) : null,
+      estimatedCost: req.estimatedCost,
+      actualCost: req.actualCost,
+      address: BUSINESS_2.clients[req.clientIndex].address,
+      notes: req.notes,
+      completionNotes: req.completionNotes,
+    });
+    b2RequestIds.push(result[0].insertId);
+  }
+  const b2InvoiceIds: number[] = [];
+  for (let i = 0; i < BUSINESS_2.invoices.length; i++) {
+    const inv = BUSINESS_2.invoices[i];
+    const totals = invoiceTotals([...inv.items], TAX_RATE_PCT);
+    const paidAt = inv.paidDayOffset === null ? null : atDay(now, inv.paidDayOffset, inv.paidHourUTC, 30);
+    const result = await conn.insert(invoices).values({
+      businessId: business2Id,
+      invoiceNumber: inv.invoiceNumber,
+      clientId: b2ClientIds[inv.clientIndex],
+      serviceRequestId: inv.requestIndex === null ? null : b2RequestIds[inv.requestIndex],
+      items: [...inv.items],
+      subtotal: totals.subtotal,
+      taxRate: TAX_RATE_PCT.toFixed(2),
+      taxAmount: totals.taxAmount,
+      total: totals.total,
+      status: inv.status,
+      amountPaid: inv.status === "paid" ? totals.total : "0.00",
+      dueDate: atDay(now, inv.dueDayOffset, 17, 0),
+      paidAt,
+      notes: inv.notes,
+    });
+    b2InvoiceIds.push(result[0].insertId);
+    if (inv.status === "paid") {
+      await conn.insert(payments).values({
+        businessId: business2Id,
+        invoiceId: result[0].insertId,
+        clientId: b2ClientIds[inv.clientIndex],
+        amount: totals.total,
+        method: BUSINESS_2.paymentMethods[0],
+        transactionId: `DEMO-TXN-HC-${String(i + 1).padStart(4, "0")}`,
+        status: "completed",
+        source: "manual",
+        notes: "Demo payment.",
+        recordedBy: b2OwnerUserId,
+        recordedAt: atDay(now, inv.paidDayOffset ?? 0, inv.paidHourUTC, 30),
+        processedAt: atDay(now, inv.paidDayOffset ?? 0, inv.paidHourUTC, 30),
+      });
+    }
+  }
+  {
+    const est = BUSINESS_2.estimate;
+    const totals = computeEstimateTotals([...est.items], {
+      discountAmount: est.discountAmount,
+      taxRatePct: est.taxRatePct,
+      depositAmount: est.depositAmount,
+    });
+    await conn.insert(estimates).values({
+      businessId: business2Id,
+      estimateNumber: est.estimateNumber,
+      clientId: b2ClientIds[est.clientIndex],
+      categoryId: b2CategoryIds[est.categoryIndex],
+      title: est.title,
+      propertyAddress: est.propertyAddress ?? BUSINESS_2.clients[est.clientIndex].address,
+      propertyType: est.propertyType,
+      poNumber: est.poNumber,
+      billingContact: est.billingContact,
+      lineItems: [...est.items],
+      subtotal: totals.subtotal,
+      discountAmount: totals.discountAmount,
+      taxRate: est.taxRatePct.toFixed(2),
+      taxAmount: totals.taxAmount,
+      depositAmount: totals.depositAmount,
+      total: totals.total,
+      status: est.status,
+      expiryDate: atDay(now, est.expiryDayOffset, 17, 0),
+      terms: est.terms,
+      internalNotes: est.internalNotes,
+      customerNotes: est.customerNotes,
+      sentAt: est.sentDayOffset === null ? null : atDay(now, est.sentDayOffset, 14, 0),
+      viewedAt: est.viewedDayOffset === null ? null : atDay(now, est.viewedDayOffset, 15, 0),
+      respondedAt: est.respondedDayOffset === null ? null : atDay(now, est.respondedDayOffset, 16, 0),
+      convertedServiceRequestId: est.convertedRequestIndex === null ? null : b2RequestIds[est.convertedRequestIndex],
+      deliveryStatus: est.sentDayOffset === null ? null : "queued",
+      deliveryNote: est.sentDayOffset === null ? null : "queued — email provider pending Phase 2/7",
+    });
+  }
+  await conn.insert(counters).values({ businessId: business2Id, name: "estimate", value: 1 });
+  await conn.insert(counters).values({ businessId: business2Id, name: "invoice", value: 0 });
+  await conn.insert(notifications).values([
+    { businessId: business2Id, recipientType: "admin", recipientId: b2OwnerUserId, type: "general", title: "Welcome to Harbor City Handyman", message: "Demo data seeded. Owner login: owner2@demo.handyman.", relatedEntityType: null, relatedEntityId: null },
+  ]);
+  await conn.insert(notificationPreferences).values([
+    { businessId: business2Id, recipientType: "admin", recipientId: b2OwnerUserId, jobAssignments: true, appointmentReminders: true, paymentConfirmations: true, statusUpdates: true, reminderHoursBefore: 24 },
+  ]);
+  for (let i = 0; i < b2ClientIds.length; i++) {
+    const jobCount = BUSINESS_2.requests.filter((r) => r.clientIndex === i).length;
+    const spent = BUSINESS_2.invoices
+      .filter((inv) => inv.clientIndex === i && inv.status === "paid")
+      .reduce((sum, inv) => sum + Number(invoiceTotals([...inv.items], TAX_RATE_PCT).total), 0);
+    await conn
+      .update(clients)
+      .set({ totalJobs: jobCount, totalSpent: spent.toFixed(2) })
+      .where(eq(clients.id, b2ClientIds[i]));
+  }
+
   // --- 11. Verify + report counts. ---
   const tables: { label: string; table: any; sqlName: string }[] = [
+    { label: "businesses", table: businesses, sqlName: "businesses" },
+    { label: "invitations", table: invitations, sqlName: "invitations" },
+    { label: "auditLog", table: auditLog, sqlName: "auditLog" },
     { label: "businessSettings", table: businessSettings, sqlName: "businessSettings" },
     { label: "serviceCategories", table: serviceCategories, sqlName: "serviceCategories" },
     { label: "users", table: users, sqlName: "users" },
@@ -636,6 +883,9 @@ async function main(): Promise<void> {
   console.log("[seed]   scheduler will generate a job from it on the server's next tick.");
   console.log("[seed] Demo logins (DEV-ONLY — local dev database only):");
   console.log(`[seed]   Owner (admin):        owner@demo.handyman / ${STAFF_PASSWORD}`);
+  console.log(`[seed]   Owner (business 2):   owner2@demo.handyman / ${STAFF_PASSWORD} (Harbor City Handyman)`);
+  console.log(`[seed]   Technician (b2):      tech2-1@demo.handyman / ${STAFF_PASSWORD} (Miguel Santos)`);
+  console.log(`[seed]   Portal client (b2):   maya.chen@example.com / ${PORTAL_PASSWORD} (Maya Chen)`);
   for (let i = 0; i < data.technicianUsers.length; i++) {
     console.log(`[seed]   Technician ${i + 1}:        ${data.technicianUsers[i].email} / ${STAFF_PASSWORD} (${data.technicians[i].name})`);
   }
