@@ -36,6 +36,7 @@ import {
   invoiceReceipts,
   invoices,
   jobChecklistItems,
+  jobCostEntries,
   jobPhotos,
   jobSignatures,
   jobTimeEntries,
@@ -44,6 +45,7 @@ import {
   notifications,
   payments,
   portalAccounts,
+  priceBookItems,
   pushTokens,
   recurringServiceInstances,
   recurringServices,
@@ -89,6 +91,8 @@ const TABLES_TO_CLEAR: { table: any; sqlName: string }[] = [
   { table: jobSignatures, sqlName: "jobSignatures" },
   { table: jobChecklistItems, sqlName: "jobChecklistItems" },
   { table: jobTimeEntries, sqlName: "jobTimeEntries" },
+  { table: jobCostEntries, sqlName: "jobCostEntries" },
+  { table: priceBookItems, sqlName: "priceBookItems" },
   { table: clientReviews, sqlName: "clientReviews" },
   { table: clientCommunications, sqlName: "clientCommunications" },
   { table: leads, sqlName: "leads" },
@@ -152,11 +156,30 @@ async function main(): Promise<void> {
     timezone: data.businessSettings.timezone,
     workingHoursStart: data.businessSettings.workingHoursStart,
     workingHoursEnd: data.businessSettings.workingHoursEnd,
+    defaultLabourRate: data.businessSettings.defaultLabourRate,
   });
   const categoryIds: number[] = [];
   for (const category of data.categories) {
     const result = await conn.insert(serviceCategories).values(category);
     categoryIds.push(result[0].insertId);
+  }
+
+  // --- 2b. Phase 6 price book (before templates: template line items
+  // reference price book rows by key, resolved to ids here). ---
+  const priceBookIdByKey = new Map<string, number>();
+  for (const item of data.priceBookItems) {
+    const result = await conn.insert(priceBookItems).values({
+      type: item.type,
+      name: item.name,
+      description: item.description,
+      unit: item.unit,
+      unitPrice: item.unitPrice.toFixed(2),
+      labourRate: item.labourRate === null ? null : item.labourRate.toFixed(2),
+      markupPercent: item.markupPercent === null ? null : item.markupPercent.toFixed(2),
+      category: item.category,
+      active: true,
+    });
+    priceBookIdByKey.set(item.key, result[0].insertId);
   }
 
   // --- 3. Staff users: owner admin + 4 technicians (scrypt passwords). ---
@@ -305,6 +328,18 @@ async function main(): Promise<void> {
     });
   }
 
+  for (const entry of data.jobCostEntries) {
+    await conn.insert(jobCostEntries).values({
+      jobId: requestIds[entry.requestIndex],
+      kind: entry.kind,
+      description: entry.description,
+      quantity: entry.quantity.toFixed(2),
+      unitCost: entry.unitCost.toFixed(2),
+      totalCost: (entry.quantity * entry.unitCost).toFixed(2),
+      technicianId: entry.technicianIndex === null ? null : technicianIds[entry.technicianIndex],
+    });
+  }
+
   // --- 6d. Phase 5 (CRM): properties, notes, leads, reviews, communications.
   for (const prop of data.clientProperties) {
     await conn.insert(clientProperties).values({
@@ -439,7 +474,15 @@ async function main(): Promise<void> {
       name: template.name,
       category: template.category,
       categoryId: categoryIds[template.categoryIndex],
-      lineItems: template.items,
+      // Phase 6: template lines carrying a priceBookKey get the
+      // resolved priceBookItemId stored, so createFromTemplate can
+      // re-price them from the current price book.
+      lineItems: template.items.map((item) => {
+        const { priceBookKey, ...rest } = item as typeof item & { priceBookKey?: string };
+        return priceBookKey
+          ? { ...rest, priceBookItemId: priceBookIdByKey.get(priceBookKey) ?? null }
+          : rest;
+      }),
       taxRate: template.taxRatePct.toFixed(2),
       terms: template.terms,
       customerNotes: template.customerNotes,
@@ -567,6 +610,8 @@ async function main(): Promise<void> {
     { label: "leads", table: leads, sqlName: "leads" },
     { label: "clientReviews", table: clientReviews, sqlName: "clientReviews" },
     { label: "clientCommunications", table: clientCommunications, sqlName: "clientCommunications" },
+    { label: "priceBookItems", table: priceBookItems, sqlName: "priceBookItems" },
+    { label: "jobCostEntries", table: jobCostEntries, sqlName: "jobCostEntries" },
     { label: "notifications", table: notifications, sqlName: "notifications" },
     { label: "notificationPreferences", table: notificationPreferences, sqlName: "notificationPreferences" },
     { label: "pushTokens", table: pushTokens, sqlName: "pushTokens" },

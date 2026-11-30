@@ -52,6 +52,10 @@ export const EXPECTED_COUNTS = {
   leads: 2,
   clientReviews: 1,
   clientCommunications: 3,
+  // Phase 6 (price book + job costing): 19 price book items across
+  // the six categories, 5 material cost entries on completed jobs.
+  priceBookItems: 19,
+  jobCostEntries: 5,
 } as const;
 
 export const ESTIMATE_STATUSES = ["draft", "sent", "viewed", "approved", "declined", "expired", "converted"] as const;
@@ -171,6 +175,8 @@ export interface SeedData {
     timezone: string;
     workingHoursStart: string;
     workingHoursEnd: string;
+    /** Phase 6: default billable labour rate ($/hour) when a technician has no hourlyRate. */
+    defaultLabourRate: string;
   };
   categories: { name: string; description: string; icon: string; color: string }[];
   owner: { openId: string; name: string; email: string; role: "admin" };
@@ -281,11 +287,42 @@ export interface SeedData {
     name: string;
     category: string;
     categoryIndex: number;
-    items: { description: string; quantity: number; unitPrice: number; optional?: boolean }[];
+    items: { description: string; quantity: number; unitPrice: number; optional?: boolean; priceBookKey?: string }[];
     taxRatePct: number;
     terms: string;
     customerNotes: string | null;
     propertyType: "residential" | "commercial";
+  }[];
+  /** Phase 6 (price book). `key` is a stable handle the seed runner
+   * uses to link template line items to price book rows (the runner
+   * resolves key -> id); it is not stored in the DB. Service prices
+   * are the billable $/hour (unit "hour"); material prices carry the
+   * standard mark-up in markupPercent. */
+  priceBookItems: {
+    key: string;
+    type: "service" | "material";
+    name: string;
+    description: string;
+    unit: string;
+    unitPrice: number;
+    labourRate: number | null;
+    markupPercent: number | null;
+    category: string;
+  }[];
+  /** Phase 6 (job costing): material costs on completed jobs.
+   * Labour is NOT seeded here — it is derived from the Phase 3 time
+   * entries, so the faucet job's margin shows its 105 clocked minutes
+   * at Andre's $65/hr. Note the faucet job prices labour at $45/hr on
+   * the invoice but costs $65/hr: its seeded margin is deliberately
+   * negative (-$13.85), demonstrating that the report surfaces
+   * underpriced labour instead of hiding it. */
+  jobCostEntries: {
+    requestIndex: number;
+    technicianIndex: number | null;
+    kind: "material" | "other";
+    description: string;
+    quantity: number;
+    unitCost: number;
   }[];
   /** Phase 3 field operations. Request/technician references are indexes
    * into `requests` / `technicians`. Times are day offsets + UTC hours
@@ -367,6 +404,7 @@ export function buildSeedData(now: Date): SeedData {
       timezone: "America/New_York",
       workingHoursStart: "08:00",
       workingHoursEnd: "18:00",
+      defaultLabourRate: "65.00",
     },
 
     categories: [
@@ -572,7 +610,10 @@ export function buildSeedData(now: Date): SeedData {
 
     estimateTemplates: [
       { name: "Water Heater Replacement", category: "Plumbing", categoryIndex: 0,
-        items: [{ description: "50-gal water heater", quantity: 1, unitPrice: 720 }, { description: "Labor — install (3 hrs)", quantity: 3, unitPrice: 50 }],
+        items: [
+          { description: "50-gal water heater", quantity: 1, unitPrice: 720, priceBookKey: "water-heater-50gal" },
+          { description: "Labor — install (3 hrs)", quantity: 3, unitPrice: 50, priceBookKey: "water-heater-install-labour" },
+        ],
         taxRatePct: TAX_RATE_PCT, terms: "Valid 30 days. 50% deposit required to schedule.", customerNotes: null, propertyType: "residential" },
       { name: "Interior Room Painting", category: "Painting", categoryIndex: 3,
         items: [{ description: "Paint + primer", quantity: 1, unitPrice: 185 }, { description: "Labor — painting (12 hrs)", quantity: 12, unitPrice: 50 }, { description: "Supplies + drop cloths", quantity: 1, unitPrice: 40 }],
@@ -580,6 +621,43 @@ export function buildSeedData(now: Date): SeedData {
       { name: "Deck Board Repair", category: "Carpentry", categoryIndex: 2,
         items: [{ description: "Pressure-treated deck boards", quantity: 6, unitPrice: 28 }, { description: "Joists + hardware", quantity: 1, unitPrice: 92 }, { description: "Labor — deck repair (6 hrs)", quantity: 6, unitPrice: 50 }, { description: "Stain to match", quantity: 1, unitPrice: 50 }, { description: "Stain entire deck", quantity: 1, unitPrice: 150, optional: true }],
         taxRatePct: TAX_RATE_PCT, terms: "Valid 30 days.", customerNotes: null, propertyType: "residential" },
+    ],
+
+    // Phase 6 (price book): standard prices matching the seeded
+    // invoice/estimate line items, so a template priced from the book
+    // totals identically to its hand-written equivalent. The Water
+    // Heater template above references water-heater-50gal and
+    // water-heater-install-labour by key.
+    priceBookItems: [
+      { key: "faucet-repair-labour", type: "service", name: "Faucet repair labour", description: "Billable labour for faucet repair and replacement", unit: "hour", unitPrice: 45, labourRate: 65, markupPercent: null, category: "Plumbing" },
+      { key: "water-heater-install-labour", type: "service", name: "Water heater install labour", description: "Billable labour for water heater replacement", unit: "hour", unitPrice: 50, labourRate: 65, markupPercent: null, category: "Plumbing" },
+      { key: "drain-clearing", type: "service", name: "Drain clearing", description: "Clear a slow or blocked drain, including trap clean-out", unit: "each", unitPrice: 120, labourRate: 65, markupPercent: null, category: "Plumbing" },
+      { key: "faucet-cartridge-kit", type: "material", name: "Faucet cartridge + supply lines", description: "Cartridge and braided supply lines for a standard kitchen faucet", unit: "each", unitPrice: 75, labourRate: null, markupPercent: 25, category: "Plumbing" },
+      { key: "water-heater-50gal", type: "material", name: "50-gal water heater", description: "50-gallon electric water heater, 6-year warranty", unit: "each", unitPrice: 720, labourRate: null, markupPercent: 15, category: "Plumbing" },
+      { key: "panel-replacement-labour", type: "service", name: "Breaker panel replacement labour", description: "Billable labour for main panel replacement", unit: "hour", unitPrice: 50, labourRate: 65, markupPercent: null, category: "Electrical" },
+      { key: "breaker-panel-200a", type: "material", name: "200A breaker panel", description: "200-amp main breaker panel with breakers", unit: "each", unitPrice: 420, labourRate: null, markupPercent: 15, category: "Electrical" },
+      { key: "ceiling-fan-install-labour", type: "service", name: "Ceiling fan install labour", description: "Billable labour for ceiling fan install, including fan-rated box", unit: "hour", unitPrice: 50, labourRate: 65, markupPercent: null, category: "Electrical" },
+      { key: "ceiling-fan-52in", type: "material", name: "52-inch ceiling fan + fan-rated box", description: "52-inch ceiling fan with remote and fan-rated ceiling box", unit: "each", unitPrice: 120, labourRate: null, markupPercent: 20, category: "Electrical" },
+      { key: "outlet-install", type: "service", name: "GFCI outlet install", description: "Install a GFCI outlet, including wiring and box", unit: "each", unitPrice: 95, labourRate: 65, markupPercent: null, category: "Electrical" },
+      { key: "deck-repair-labour", type: "service", name: "Deck repair labour", description: "Billable labour for deck board and joist repair", unit: "hour", unitPrice: 50, labourRate: 60, markupPercent: null, category: "Carpentry" },
+      { key: "deck-boards", type: "material", name: "Pressure-treated deck boards", description: "Pressure-treated deck board, per board", unit: "each", unitPrice: 28, labourRate: null, markupPercent: 25, category: "Carpentry" },
+      { key: "joists-hardware", type: "material", name: "Joists + hardware", description: "Replacement joists, hangers and fasteners", unit: "each", unitPrice: 92, labourRate: null, markupPercent: 20, category: "Carpentry" },
+      { key: "painting-labour", type: "service", name: "Painting labour", description: "Billable labour for interior painting", unit: "hour", unitPrice: 50, labourRate: 55, markupPercent: null, category: "Painting" },
+      { key: "paint-primer", type: "material", name: "Paint + primer (White Dove)", description: "Benjamin Moore White Dove paint and primer, per room", unit: "each", unitPrice: 185, labourRate: null, markupPercent: 20, category: "Painting" },
+      { key: "drywall-labour", type: "service", name: "Drywall patch labour", description: "Billable labour for drywall patching and finishing", unit: "hour", unitPrice: 50, labourRate: 55, markupPercent: null, category: "Drywall" },
+      { key: "drywall-materials", type: "material", name: "Drywall sheets + mud", description: "Drywall sheets, joint compound and tape", unit: "each", unitPrice: 85, labourRate: null, markupPercent: 25, category: "Drywall" },
+      { key: "yard-cleanup-labour", type: "service", name: "Yard cleanup labour", description: "Billable labour for leaf removal and yard cleanup", unit: "hour", unitPrice: 45, labourRate: 55, markupPercent: null, category: "General Repairs" },
+      { key: "lawn-care-visit", type: "service", name: "Weekly lawn care visit", description: "Mow, trim edges and clear clippings, per visit", unit: "each", unitPrice: 85, labourRate: 55, markupPercent: null, category: "General Repairs" },
+    ],
+
+    // Phase 6 (job costing): material costs on the four completed jobs,
+    // matching the material lines on their invoices.
+    jobCostEntries: [
+      { requestIndex: 0, technicianIndex: 0, kind: "material", description: "Faucet cartridge + supply lines", quantity: 1, unitCost: 75 },
+      { requestIndex: 1, technicianIndex: 0, kind: "material", description: "200A breaker panel", quantity: 1, unitCost: 420 },
+      { requestIndex: 2, technicianIndex: 2, kind: "material", description: "Pressure-treated deck boards", quantity: 6, unitCost: 28 },
+      { requestIndex: 2, technicianIndex: 2, kind: "material", description: "Joists + hardware", quantity: 1, unitCost: 92 },
+      { requestIndex: 3, technicianIndex: 1, kind: "material", description: "Paint + primer (White Dove)", quantity: 1, unitCost: 185 },
     ],
 
     // Phase 3 field operations.
