@@ -4,6 +4,9 @@
  * react-native-maps MapView with markers for technicians (those with
  * lat/lng, coloured by status) and job sites (serviceRequests with
  * lat/lng). No Google Maps API key is needed inside Expo Go.
+ * The maps import is platform-guarded (native only): react-native-maps
+ * has no web implementation and its static import crashes the web SSR
+ * route validation. On web the screen shows the lists + a note.
  *
  * Device location is FOREGROUND ONLY, while this screen is open:
  * expo-location requests foreground permission, watches position, and
@@ -25,8 +28,23 @@ import {
   Alert,
 } from "react-native";
 import { useRouter } from "expo-router";
-import MapView, { Marker, type Region } from "react-native-maps";
+import { Platform } from "react-native";
+import type { Region } from "react-native-maps";
 import * as Location from "expo-location";
+
+// react-native-maps has no web implementation: its native codegen specs
+// crash the web SSR route validation (codegenNativeComponent is not a
+// function in react-native-web). Load it only on native; on web the
+// screen shows the lists + a note instead of a map. The `Region` type
+// import above is type-only and erased at compile time, so it is safe.
+declare const require: (id: string) => any;
+let MapView: any = null;
+let Marker: any = null;
+if (Platform.OS !== "web") {
+  const maps = require("react-native-maps");
+  MapView = maps.default;
+  Marker = maps.Marker;
+}
 
 import { ScreenContainer } from "@/components/screen-container";
 import { IconSymbol } from "@/components/ui/icon-symbol";
@@ -216,48 +234,58 @@ export default function GPSTrackingScreen() {
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.primary} />
         }
       >
-        {/* Real map */}
-        <View className="mx-4 mt-4 rounded-xl border border-border overflow-hidden" style={{ height: 320 }}>
-          <MapView
-            style={{ flex: 1 }}
-            initialRegion={initialRegion}
-            showsUserLocation={locationStatus === "granted"}
-            showsMyLocationButton
-          >
-            {techsWithLocation.map((tech) => (
-              <Marker
-                key={`tech-${tech.id}`}
-                coordinate={{
-                  latitude: parseFloat(tech.currentLatitude as string),
-                  longitude: parseFloat(tech.currentLongitude as string),
-                }}
-                title={tech.name}
-                description={`${STATUS_LABELS[tech.status] ?? tech.status}${tech.lastLocationUpdate ? ` · ${new Date(tech.lastLocationUpdate).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}`}
-                pinColor={STATUS_COLORS[tech.status] ?? "#1E3A5F"}
-                onCalloutPress={() => router.push(`/technicians/${tech.id}` as any)}
-              />
-            ))}
-            {jobsWithLocation.map((job) => (
-              <Marker
-                key={`job-${job.id}`}
-                coordinate={{
-                  latitude: parseFloat(job.latitude as string),
-                  longitude: parseFloat(job.longitude as string),
-                }}
-                title={job.title}
-                description={`${job.address ?? ""} — tap for directions`}
-                pinColor="#F59E0B"
-                onCalloutPress={() =>
-                  openDirections(
-                    parseFloat(job.latitude as string),
-                    parseFloat(job.longitude as string),
-                    job.title
-                  )
-                }
-              />
-            ))}
-          </MapView>
-        </View>
+        {/* Real map (native only — react-native-maps has no web build) */}
+        {MapView ? (
+          <View className="mx-4 mt-4 rounded-xl border border-border overflow-hidden" style={{ height: 320 }}>
+            <MapView
+              style={{ flex: 1 }}
+              initialRegion={initialRegion}
+              showsUserLocation={locationStatus === "granted"}
+              showsMyLocationButton
+            >
+              {techsWithLocation.map((tech) => (
+                <Marker
+                  key={`tech-${tech.id}`}
+                  coordinate={{
+                    latitude: parseFloat(tech.currentLatitude as string),
+                    longitude: parseFloat(tech.currentLongitude as string),
+                  }}
+                  title={tech.name}
+                  description={`${STATUS_LABELS[tech.status] ?? tech.status}${tech.lastLocationUpdate ? ` · ${new Date(tech.lastLocationUpdate).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}`}
+                  pinColor={STATUS_COLORS[tech.status] ?? "#1E3A5F"}
+                  onCalloutPress={() => router.push(`/technicians/${tech.id}` as any)}
+                />
+              ))}
+              {jobsWithLocation.map((job) => (
+                <Marker
+                  key={`job-${job.id}`}
+                  coordinate={{
+                    latitude: parseFloat(job.latitude as string),
+                    longitude: parseFloat(job.longitude as string),
+                  }}
+                  title={job.title}
+                  description={`${job.address ?? ""} — tap for directions`}
+                  pinColor="#F59E0B"
+                  onCalloutPress={() =>
+                    openDirections(
+                      parseFloat(job.latitude as string),
+                      parseFloat(job.longitude as string),
+                      job.title
+                    )
+                  }
+                />
+              ))}
+            </MapView>
+          </View>
+        ) : (
+          <View className="mx-4 mt-4 bg-surface rounded-xl p-4 border border-border">
+            <Text className="text-base font-semibold text-foreground">Map View</Text>
+            <Text className="text-sm text-muted mt-1">
+              The live map is available on the mobile app. Technician and job
+              locations are listed below.
+            </Text>
+          </View>
+        )}
 
         {locationStatus === "denied" && (
           <View className="mx-4 mt-3 bg-warning/10 rounded-xl p-4 border border-warning/30">
