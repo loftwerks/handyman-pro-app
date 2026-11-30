@@ -3,14 +3,23 @@ import { useState, useMemo } from "react";
 
 import { ScreenContainer } from "@/components/screen-container";
 import { IconSymbol } from "@/components/ui/icon-symbol";
+import { PriceBookPicker } from "@/components/price-book-picker";
 import { useColors } from "@/hooks/use-colors";
 import { trpc } from "@/lib/trpc";
+import { toNumber } from "@/lib/phase6";
 
 export interface LineItemDraft {
   description: string;
   quantity: number;
   unitPrice: number;
   optional: boolean;
+  /** Price-book provenance (Phase 6): the item this line was added from.
+      The estimate screens pass priceBookItemId through to the server,
+      which re-prices referenced lines from the CURRENT price book on
+      save (strict) — that is the DoD. priceBookName is display-only and
+      never sent. */
+  priceBookItemId?: number | null;
+  priceBookName?: string | null;
 }
 
 export interface EstimateFormValues {
@@ -280,6 +289,25 @@ export function EstimateBuilder({
 
       {/* Line items */}
       <Text className="text-base font-semibold text-foreground mb-3 mt-2">Line Items</Text>
+
+      {/* Phase 6: price-book picker — adds lines at the CURRENT price-book
+          price, so a price change is reflected in new quotes without
+          editing templates one by one. */}
+      <PriceBookPicker
+        onAdd={(item) =>
+          set("lineItems", [
+            ...form.lineItems,
+            {
+              description: item.name,
+              quantity: 1,
+              unitPrice: toNumber(item.unitPrice),
+              optional: false,
+              priceBookItemId: item.id,
+              priceBookName: item.name,
+            },
+          ])
+        }
+      />
       {form.lineItems.map((item, index) => (
         <View key={index} className="bg-surface rounded-xl p-4 border border-border mb-3">
           <View className="flex-row items-center justify-between mb-2">
@@ -310,6 +338,11 @@ export function EstimateBuilder({
             onChangeText={(v) => updateLineItem(index, "description", v)}
             placeholder="Description"
           />
+          {item.priceBookName ? (
+            <Text className="text-xs text-muted mt-1">
+              Price book: {item.priceBookName} · added at the current price-book price
+            </Text>
+          ) : null}
           <View className="flex-row gap-2 mt-2">
             <View className="flex-1">
               <Text className="text-xs text-muted mb-1">Qty</Text>

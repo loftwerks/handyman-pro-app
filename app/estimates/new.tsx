@@ -15,7 +15,9 @@ function toMutationInput(values: EstimateFormValues) {
     billingContact: values.billingContact.trim() || null,
     lineItems: values.lineItems
       .filter((item) => item.description.trim() !== "")
-      .map((item) => ({ description: item.description.trim(), quantity: item.quantity, unitPrice: item.unitPrice, optional: item.optional })),
+      // Phase 6: pass priceBookItemId through — the server re-prices
+      // referenced lines from the CURRENT price book on save (strict).
+      .map((item) => ({ description: item.description.trim(), quantity: item.quantity, unitPrice: item.unitPrice, optional: item.optional, priceBookItemId: item.priceBookItemId ?? null })),
     discountAmount: parseFloat(values.discountAmount) || 0,
     taxRate: parseFloat(values.taxRate) || 0,
     depositAmount: parseFloat(values.depositAmount) || 0,
