@@ -82,6 +82,13 @@ describe("buildSeedData invariants", () => {
     // is gone (migration 0011).
     expect(data.nonJobSlots.length).toBe(EXPECTED_COUNTS.scheduleSlots);
     expect(data.nonJobSlots.map((s) => s.type).sort()).toEqual(["break", "time_off"]);
+    // Phase 5 (CRM): 2 properties (Marcus home + rental), 1 note,
+    // 2 leads (1 new booking, 1 quoted), 1 review, 3 communications.
+    expect(data.clientProperties.length).toBe(EXPECTED_COUNTS.clientProperties);
+    expect(data.clientNotes.length).toBe(EXPECTED_COUNTS.clientNotes);
+    expect(data.leads.length).toBe(EXPECTED_COUNTS.leads);
+    expect(data.reviews.length).toBe(EXPECTED_COUNTS.clientReviews);
+    expect(data.communications.length).toBe(EXPECTED_COUNTS.clientCommunications);
     // No seeded job is double-booked against a non-job block: the break
     // starts the minute its technician's job ends (touching, not overlapping).
     for (const slot of data.nonJobSlots) {
@@ -244,6 +251,37 @@ describe("buildSeedData invariants", () => {
     }
     const deck = data.estimateTemplates.find((t) => t.name === "Deck Board Repair");
     expect(deck?.items.some((item) => item.optional === true)).toBe(true);
+  });
+
+  it("seeds Phase 5 CRM: Marcus second property, note, booking + quoted leads, review, communications", () => {
+    // Marcus Johnson (client 0) has two properties: home (primary) + rental.
+    const marcusProps = data.clientProperties.filter((p) => p.clientIndex === 0);
+    expect(marcusProps.length).toBe(2);
+    expect(marcusProps.filter((p) => p.isPrimary).length).toBe(1);
+    expect(marcusProps.some((p) => p.label.includes("Rental"))).toBe(true);
+    expect(marcusProps.every((p) => p.clientIndex < data.clients.length)).toBe(true);
+    // One staff note on a client.
+    expect(data.clientNotes.length).toBe(1);
+    expect(data.clientNotes[0].body.length).toBeGreaterThan(0);
+    // Leads: one new booking lead with a preferred window, one quoted manual lead.
+    const bookingLead = data.leads.find((l) => l.source === "booking");
+    expect(bookingLead?.status).toBe("new");
+    expect(bookingLead?.preferredTimeWindow).toBe("09:00-11:00");
+    expect(bookingLead?.preferredDayOffset).not.toBeNull();
+    const quotedLead = data.leads.find((l) => l.status === "quoted");
+    expect(quotedLead?.source).toBe("manual");
+    expect(new Set(data.leads.map((l) => l.email)).size).toBe(data.leads.length);
+    // One 5-star review on a completed job (request #0, the faucet job).
+    expect(data.reviews[0].rating).toBe(5);
+    expect(data.requests[data.reviews[0].requestIndex].status).toBe("completed");
+    expect(data.reviews[0].feedback.length).toBeGreaterThan(0);
+    // Communications: estimate + invoice outbound (queued), one inbound portal message.
+    expect(data.communications.filter((c) => c.direction === "outbound").length).toBe(2);
+    expect(data.communications.filter((c) => c.channel === "portal" && c.direction === "inbound").length).toBe(1);
+    for (const comm of data.communications) {
+      expect(comm.clientIndex).toBeLessThan(data.clients.length);
+      expect(comm.body.length).toBeGreaterThan(0);
+    }
   });
 
   it("seeds Phase 3 field ops: time history, checklists, one signature, no photos", () => {

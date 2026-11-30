@@ -24,6 +24,10 @@ import "dotenv/config";
 import { eq, sql } from "drizzle-orm";
 import {
   businessSettings,
+  clientCommunications,
+  clientNotes,
+  clientProperties,
+  clientReviews,
   clients,
   counters,
   estimates,
@@ -35,6 +39,7 @@ import {
   jobPhotos,
   jobSignatures,
   jobTimeEntries,
+  leads,
   notificationPreferences,
   notifications,
   payments,
@@ -84,6 +89,11 @@ const TABLES_TO_CLEAR: { table: any; sqlName: string }[] = [
   { table: jobSignatures, sqlName: "jobSignatures" },
   { table: jobChecklistItems, sqlName: "jobChecklistItems" },
   { table: jobTimeEntries, sqlName: "jobTimeEntries" },
+  { table: clientReviews, sqlName: "clientReviews" },
+  { table: clientCommunications, sqlName: "clientCommunications" },
+  { table: leads, sqlName: "leads" },
+  { table: clientNotes, sqlName: "clientNotes" },
+  { table: clientProperties, sqlName: "clientProperties" },
   { table: serviceRequests, sqlName: "serviceRequests" },
   { table: recurringServices, sqlName: "recurringServices" },
   { table: scheduleSlots, sqlName: "scheduleSlots" },
@@ -295,6 +305,61 @@ async function main(): Promise<void> {
     });
   }
 
+  // --- 6d. Phase 5 (CRM): properties, notes, leads, reviews, communications.
+  for (const prop of data.clientProperties) {
+    await conn.insert(clientProperties).values({
+      clientId: clientIds[prop.clientIndex],
+      label: prop.label,
+      address: prop.address,
+      city: prop.city,
+      state: prop.state,
+      zipCode: prop.zipCode,
+      propertyType: prop.propertyType,
+      isPrimary: prop.isPrimary,
+    });
+  }
+  for (const note of data.clientNotes) {
+    await conn.insert(clientNotes).values({
+      clientId: clientIds[note.clientIndex],
+      authorUserId: ownerUserId,
+      body: note.body,
+    });
+  }
+  for (const lead of data.leads) {
+    await conn.insert(leads).values({
+      source: lead.source,
+      name: lead.name,
+      email: lead.email,
+      phone: lead.phone,
+      serviceCategoryId: lead.categoryIndex === null ? null : categoryIds[lead.categoryIndex],
+      message: lead.message,
+      preferredDate: lead.preferredDayOffset === null ? null : atDay(now, lead.preferredDayOffset, 14, 0),
+      preferredTimeWindow: lead.preferredTimeWindow,
+      status: lead.status,
+    });
+  }
+  for (const review of data.reviews) {
+    const req = data.requests[review.requestIndex];
+    await conn.insert(clientReviews).values({
+      clientId: clientIds[req.clientIndex],
+      serviceRequestId: requestIds[review.requestIndex],
+      rating: review.rating,
+      feedback: review.feedback,
+    });
+  }
+  for (const comm of data.communications) {
+    await conn.insert(clientCommunications).values({
+      clientId: clientIds[comm.clientIndex],
+      channel: comm.channel,
+      direction: comm.direction,
+      subject: comm.subject,
+      body: comm.body,
+      relatedType: comm.relatedType,
+      relatedId: null,
+      status: comm.status,
+    });
+  }
+
   // --- 7. Invoices (6% tax math via invoiceTotals) + payments for paid ones. ---
   const invoiceIds: number[] = [];
   const paidInvoiceIndexes: number[] = [];
@@ -420,6 +485,11 @@ async function main(): Promise<void> {
     estimateIds.push(result[0].insertId);
   }
   await conn.insert(counters).values({ name: "estimate", value: data.estimates.length });
+  // Phase 5: the `invoice` counter must exist after a seed, or the first
+  // parallel generateInvoiceNumber call races on creating the row (see
+  // server/db.ts). Seeded invoices use INV-DEMO-*, so 0 is correct — the
+  // first live number is INV-000001.
+  await conn.insert(counters).values({ name: "invoice", value: 0 });
 
   // --- 9. Notifications + notification preferences. ---
   const todayJob = requestIds[6]; // "Install new water heater", scheduled today
@@ -492,6 +562,11 @@ async function main(): Promise<void> {
     { label: "estimates", table: estimates, sqlName: "estimates" },
     { label: "estimateTemplates", table: estimateTemplates, sqlName: "estimateTemplates" },
     { label: "counters", table: counters, sqlName: "counters" },
+    { label: "clientProperties", table: clientProperties, sqlName: "clientProperties" },
+    { label: "clientNotes", table: clientNotes, sqlName: "clientNotes" },
+    { label: "leads", table: leads, sqlName: "leads" },
+    { label: "clientReviews", table: clientReviews, sqlName: "clientReviews" },
+    { label: "clientCommunications", table: clientCommunications, sqlName: "clientCommunications" },
     { label: "notifications", table: notifications, sqlName: "notifications" },
     { label: "notificationPreferences", table: notificationPreferences, sqlName: "notificationPreferences" },
     { label: "pushTokens", table: pushTokens, sqlName: "pushTokens" },

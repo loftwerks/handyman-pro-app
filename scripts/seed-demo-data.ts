@@ -39,12 +39,19 @@ export const EXPECTED_COUNTS = {
   pushTokens: 0,
   estimates: 7,
   estimateTemplates: 3,
-  counters: 1, // the `estimate` counter row, set to the estimate count
+  counters: 2, // `estimate` counter row + `invoice` counter row (Phase 5)
   // Phase 3 field operations (no seeded photos — upload is verified live)
   jobTimeEntries: 5,
   jobChecklistItems: 9,
   jobPhotos: 0,
   jobSignatures: 1,
+  // Phase 5 (CRM): 2 properties for Marcus (home + rental), 1 note,
+  // 2 leads (1 new booking, 1 quoted), 1 review, 3 communications.
+  clientProperties: 2,
+  clientNotes: 1,
+  leads: 2,
+  clientReviews: 1,
+  clientCommunications: 3,
 } as const;
 
 export const ESTIMATE_STATUSES = ["draft", "sent", "viewed", "approved", "declined", "expired", "converted"] as const;
@@ -311,6 +318,41 @@ export interface SeedData {
     minuteUTC: number;
     signatureData: string; // SVG stroke markup, as captured on site
   }[];
+  /** Phase 5 (CRM). Client/request references are indexes into
+   * `clients` / `requests`. The second property is Marcus Johnson's
+   * rental; the review is on his completed faucet job (request #0). */
+  clientProperties: {
+    clientIndex: number;
+    label: string;
+    address: string;
+    city: string;
+    state: string;
+    zipCode: string;
+    propertyType: string | null;
+    isPrimary: boolean;
+  }[];
+  clientNotes: { clientIndex: number; body: string }[];
+  leads: {
+    name: string;
+    email: string;
+    phone: string;
+    categoryIndex: number | null;
+    message: string;
+    source: "booking" | "portal" | "manual";
+    status: "new" | "contacted" | "quoted" | "won" | "lost";
+    preferredDayOffset: number | null;
+    preferredTimeWindow: string | null;
+  }[];
+  reviews: { requestIndex: number; rating: number; feedback: string }[];
+  communications: {
+    clientIndex: number;
+    channel: "email" | "sms" | "push" | "portal" | "phone";
+    direction: "outbound" | "inbound";
+    subject: string | null;
+    body: string;
+    relatedType: string | null;
+    status: "queued" | "sent" | "delivered" | "failed";
+  }[];
 }
 
 export function buildSeedData(now: Date): SeedData {
@@ -575,6 +617,30 @@ export function buildSeedData(now: Date): SeedData {
     signatures: [
       { requestIndex: 0, signerName: "Marcus Johnson", dayOffset: -13, hourUTC: 16, minuteUTC: 5,
         signatureData: '<svg xmlns="http://www.w3.org/2000/svg" width="220" height="80" viewBox="0 0 220 80"><path d="M12 52 C 28 18, 38 20, 44 48 S 62 22, 74 44 S 96 30, 108 50 S 132 24, 146 46 S 172 34, 186 48 S 204 40, 212 44" fill="none" stroke="#111111" stroke-width="2.5" stroke-linecap="round"/></svg>' },
+    ],
+
+    // Phase 5 (CRM): Marcus has a second property (his rental); one
+    // staff note; one new booking lead + one quoted manual lead; one
+    // 5-star review on the completed faucet job; three communication
+    // rows (estimate sent, invoice delivered, portal message in).
+    clientProperties: [
+      { clientIndex: 0, label: "Home", address: "1420 W Grand Blvd", city: "Detroit", state: "MI", zipCode: "48208", propertyType: "house", isPrimary: true },
+      { clientIndex: 0, label: "Rental — 88 Oak St", address: "88 Oak St", city: "Detroit", state: "MI", zipCode: "48226", propertyType: "duplex", isPrimary: false },
+    ],
+    clientNotes: [
+      { clientIndex: 0, body: "Prefers text over calls. Dog on site — call on arrival." },
+    ],
+    leads: [
+      { name: "Jordan Ellis", email: "jordan.ellis@example.com", phone: "(313) 555-0110", categoryIndex: 0, message: "Kitchen tap leaking — need a plumber this week.", source: "booking", status: "new", preferredDayOffset: 2, preferredTimeWindow: "09:00-11:00" },
+      { name: "Priya Nair", email: "priya.nair@example.com", phone: "(248) 555-0144", categoryIndex: 3, message: "Repaint living room, approx 400 sq ft.", source: "manual", status: "quoted", preferredDayOffset: null, preferredTimeWindow: null },
+    ],
+    reviews: [
+      { requestIndex: 0, rating: 5, feedback: "Fixed the leak fast and left everything clean. Would book again." },
+    ],
+    communications: [
+      { clientIndex: 0, channel: "email", direction: "outbound", subject: "Estimate EST-DEMO-0006 sent", body: "Estimate EST-DEMO-0006 (Fix leaking kitchen faucet) sent — queued, email provider pending Phase 2/7.", relatedType: "estimate", status: "queued" },
+      { clientIndex: 0, channel: "email", direction: "outbound", subject: "Invoice INV-DEMO-0001 delivered", body: "No email provider configured — delivery queued only, not emailed. Awaiting provider decision (Phase 7).", relatedType: "invoice", status: "queued" },
+      { clientIndex: 1, channel: "portal", direction: "inbound", subject: null, body: "Hi, can we move the ceiling fan install to the afternoon?", relatedType: "serviceRequest", status: "sent" },
     ],
   };
 }
