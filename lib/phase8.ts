@@ -6,41 +6,32 @@
  * casts): `tenancy.signup`, `tenancy.acceptInvite`,
  * `businesses.profile` (mutation: {} reads, fields update),
  * `businesses.onboarding`, `team.list / invite / updateRole /
- * deactivate / reactivate / auditLog`. Types below are derived from
- * the landed router (`inferRouterOutputs<AppRouter>`), so `pnpm check`
- * fails here first if the backend changes a shape.
+ * deactivate / reactivate / auditLog`. Billing + platform also landed
+ * (billing worker, server/billingRouter.ts, commit 8ba1c46):
+ * `billing.plans / createCheckoutSession / cancelSubscription /
+ * subscriptionStatus`, `platform.businesses / businessSummary / setPlan
+ * / suspendBusiness / reactivateBusiness / auditLog`. Types below are
+ * derived from the landed router (`inferRouterOutputs<AppRouter>`), so
+ * `pnpm check` fails here first if the backend changes a shape.
  *
- * NOT LANDED YET (billing worker, design §4/§5): `billing.*` and
- * `platform.*`. Those go through the CONTRACT BRIDGE below — plain
- * non-batch tRPC HTTP calls against the design-note contract, with
- * tolerant normalisers from lib/phase8-utils.ts. Every billing /
- * platform hook reports `routerAvailable: false` (honest
- * "unavailable" state, never a fake plan or status) until the router
- * lands, and `forbidden: true` when the caller lacks the role. When
- * the billing worker lands, check its procedure names/shapes first
- * and replace the bridge calls with typed `trpc.billing.*` /
- * `trpc.platform.*` calls.
+ * Every billing / platform hook reports `routerAvailable: false`
+ * (honest "unavailable" state, never a fake plan or status) when the
+ * RUNNING server predates the router, and `forbidden: true` when the
+ * caller's role lacks access.
  *
  * Pure helpers live in lib/phase8-utils.ts (no imports) so vitest can
  * load them; re-exported here so screens import everything from one
  * place.
  */
 import { useCallback, useEffect, useState } from "react";
-import { useMutation, useQuery, type UseMutationResult } from "@tanstack/react-query";
+import type { UseMutationResult } from "@tanstack/react-query";
 import type { inferRouterOutputs } from "@trpc/server";
-import superjson from "superjson";
 
 import { trpc } from "@/lib/trpc";
 import * as Auth from "@/lib/_core/auth";
-import { getApiBaseUrl } from "@/constants/oauth";
 import { isNotImplementedError } from "@/lib/phase6-utils";
 import {
-  isContractUnavailable,
   isPlatformAdmin,
-  normalizeBillingPlans,
-  normalizePlatformBusiness,
-  normalizeSubscriptionStatus,
-  parseTrpcEnvelope,
   type BillingPlanInfo,
   type PlatformBusinessInfo,
   type SubscriptionStatusInfo,
@@ -68,6 +59,7 @@ export {
   ONBOARDING_STEPS,
   onboardingStepRoute,
   formatAuditDetails,
+  TEAM_ROLES,
   type StaffRole,
   type PlanId,
   type PlanMeta,
@@ -324,113 +316,29 @@ export async function storeSessionAndFetchMe(
 }
 
 // ---------------------------------------------------------------------------
-// CONTRACT BRIDGE — billing.* / platform.* (design §4/§5, not landed yet)
+// Billing + platform — TYPED tRPC against the LANDED router
+// (server/billingRouter.ts, commit 8ba1c46 — matches the design §4/§5
+// contract; the old non-batch HTTP contract bridge is gone).
+//
+// The RUNNING API server may predate the router: until the
+// coordinator-managed restart, these procedures answer NOT_FOUND and
+// every hook below reports `routerAvailable: false` (honest
+// "unavailable" state, never a fake plan or status — same stale-server
+// pattern as Phase 6/7). `forbidden: true` means the caller's role
+// lacks access (billing is owner/admin; platform is platform_admin).
 // ---------------------------------------------------------------------------
 
-class ContractError extends Error {
-  code: string | null;
-  constructor(message: string, code: string | null) {
-    super(message);
-    this.code = code;
-    (this as unknown as { data: { code: string | null } }).data = { code };
-  }
-}
-
-/**
- * One non-batch tRPC HTTP call. Queries use GET, mutations POST; the
- * payload is superjson-serialised exactly as the tRPC HTTP handler
- * expects. Throws ContractError (with `.code`) on any failure.
- */
-async function callContractProcedure(
-  path: string,
-  input?: unknown,
-  kind: "query" | "mutation" = "query",
-): Promise<unknown> {
-  const base = getApiBaseUrl();
-  const token = await Auth.getSessionToken();
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (token) headers["Authorization"] = `Bearer ${token}`;
-
-  let url = `${base}/api/trpc/${path}`;
-  let body: string | undefined;
-  if (kind === "query") {
-    if (input !== undefined) {
-      url += `?input=${encodeURIComponent(JSON.stringify(superjson.serialize(input)))}`;
-    }
-  } else {
-    body = JSON.stringify(superjson.serialize(input ?? undefined));
-  }
-
-  let res: Response;
-  try {
-    res = await fetch(url, {
-      method: kind === "query" ? "GET" : "POST",
-      headers,
-      body,
-      credentials: "include",
-    });
-  } catch (err) {
-    throw new ContractError(err instanceof Error ? err.message : "Network error", null);
-  }
-
-  let payload: unknown = null;
-  try {
-    payload = await res.json();
-  } catch {
-    throw new ContractError(`Server returned HTTP ${res.status}`, null);
-  }
-  const parsed = parseTrpcEnvelope(payload);
-  if (!parsed.ok) {
-    throw new ContractError(parsed.message, parsed.code);
-  }
-  // Envelope data is superjson {json, meta?} — deserialize Dates etc.
-  if (parsed.data !== null && typeof parsed.data === "object" && "json" in (parsed.data as Record<string, unknown>)) {
-    return superjson.deserialize(parsed.data as Parameters<typeof superjson.deserialize>[0]);
-  }
-  return parsed.data;
-}
-
-interface ContractQueryResult<T> {
-  data: T | null;
-  routerAvailable: boolean;
-  forbidden: boolean;
-  isLoading: boolean;
-  isError: boolean;
-  error: unknown;
-  refetch: () => Promise<unknown>;
-}
-
-function useContractQuery<T>(
-  key: string[],
-  path: string,
-  input?: unknown,
-  normalise?: (raw: unknown) => T | null,
-): ContractQueryResult<T> {
-  const query = useQuery({
-    queryKey: key,
-    queryFn: async () => {
-      const raw = await callContractProcedure(path, input, "query");
-      return normalise ? normalise(raw) : (raw as T);
-    },
-    retry: false,
-  });
-  const routerAvailable = !(
-    query.error !== null &&
-    (isContractUnavailable(errorCode(query.error), query.error instanceof Error ? query.error.message : "") ||
-      isRouterUnavailableError(query.error))
-  );
-  return {
-    data: query.data ?? null,
-    routerAvailable,
-    forbidden: errorCode(query.error) === "FORBIDDEN",
-    isLoading: query.isLoading,
-    isError: query.isError,
-    error: query.error,
-    refetch: query.refetch,
-  };
+/** Date | ISO string | null → ISO string | null. */
+function toIso(value: Date | string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) return value.toISOString();
+  return value;
 }
 
 // --- Billing (design §4) -------------------------------------------------
+
+export type LandedBillingPlans = RouterOutputs["billing"]["plans"];
+export type LandedSubscriptionStatus = RouterOutputs["billing"]["subscriptionStatus"];
 
 export interface BillingPlansQuery {
   plans: BillingPlanInfo[];
@@ -444,17 +352,22 @@ export interface BillingPlansQuery {
 }
 
 export function useBillingPlans(): BillingPlansQuery {
-  const query = useContractQuery<{ plans: BillingPlanInfo[]; currentPlan: string | null }>(
-    ["phase8", "billing.plans"],
-    "billing.plans",
-    undefined,
-    (raw) => normalizeBillingPlans(raw),
-  );
+  const query = trpc.billing.plans.useQuery(undefined, { retry: false });
+  const data = query.data ?? null;
+  const plans: BillingPlanInfo[] = (data?.plans ?? []).map((plan) => ({
+    id: plan.id,
+    name: plan.name,
+    priceMonthly: plan.priceUsdPerMonth,
+    technicianLimit: plan.limits.technicians,
+    clientLimit: plan.limits.clients,
+    current: data !== null && plan.id === data.currentPlan,
+  }));
+  const routerAvailable = !(query.error !== null && isRouterUnavailableError(query.error));
   return {
-    plans: query.data?.plans ?? [],
-    currentPlan: query.data?.currentPlan ?? null,
-    routerAvailable: query.routerAvailable,
-    forbidden: query.forbidden,
+    plans,
+    currentPlan: data?.currentPlan ?? null,
+    routerAvailable,
+    forbidden: errorCode(query.error) === "FORBIDDEN",
     isLoading: query.isLoading,
     isError: query.isError,
     error: query.error,
@@ -473,16 +386,25 @@ export interface SubscriptionStatusQuery {
 }
 
 export function useSubscriptionStatus(): SubscriptionStatusQuery {
-  const query = useContractQuery<SubscriptionStatusInfo>(
-    ["phase8", "billing.subscriptionStatus"],
-    "billing.subscriptionStatus",
-    undefined,
-    (raw) => normalizeSubscriptionStatus(raw),
-  );
+  const query = trpc.billing.subscriptionStatus.useQuery(undefined, { retry: false });
+  const data = query.data ?? null;
+  const status: SubscriptionStatusInfo | null = data
+    ? {
+        plan: data.plan,
+        status: data.status,
+        trialEndsAt: toIso(data.trialEndsAt),
+        graceEndsAt: toIso(data.graceEndsAt),
+        currentPeriodEnd: toIso(data.currentPeriodEnd),
+        cancelAtPeriodEnd: data.cancelAtPeriodEnd ?? false,
+        stripeCustomerId: data.stripeCustomerId,
+        stripeSubscriptionId: data.stripeSubscriptionId,
+      }
+    : null;
+  const routerAvailable = !(query.error !== null && isRouterUnavailableError(query.error));
   return {
-    status: query.data,
-    routerAvailable: query.routerAvailable,
-    forbidden: query.forbidden,
+    status,
+    routerAvailable,
+    forbidden: errorCode(query.error) === "FORBIDDEN",
     isLoading: query.isLoading,
     isError: query.isError,
     error: query.error,
@@ -490,46 +412,35 @@ export function useSubscriptionStatus(): SubscriptionStatusQuery {
   };
 }
 
-export interface CheckoutSessionResult {
-  url: string | null;
-  sessionId: string | null;
-}
-
 /** Create a Stripe Checkout session for a plan; returns its URL. */
 export function useCreateCheckoutSession() {
-  return useMutation({
-    mutationFn: async (input: { plan: string }): Promise<CheckoutSessionResult> => {
-      const raw = (await callContractProcedure("billing.createCheckoutSession", input, "mutation")) as Record<
-        string,
-        unknown
-      > | null;
-      if (raw === null || typeof raw !== "object") return { url: null, sessionId: null };
-      const url =
-        typeof raw["url"] === "string"
-          ? raw["url"]
-          : typeof raw["checkoutUrl"] === "string"
-            ? raw["checkoutUrl"]
-            : null;
-      const sessionId =
-        typeof raw["sessionId"] === "string"
-          ? raw["sessionId"]
-          : typeof raw["id"] === "string"
-            ? raw["id"]
-            : null;
-      return { url, sessionId };
-    },
-  });
+  return trpc.billing.createCheckoutSession.useMutation();
 }
 
 /** Cancel at period end (honest — access continues until then). */
 export function useCancelSubscription() {
-  return useMutation({
-    mutationFn: async (): Promise<unknown> =>
-      callContractProcedure("billing.cancelSubscription", undefined, "mutation"),
-  });
+  return trpc.billing.cancelSubscription.useMutation();
 }
 
 // --- Platform console (design §5 — platform_admin only) -------------------
+
+export type LandedPlatformBusiness = RouterOutputs["platform"]["businesses"][number];
+export type LandedPlatformBusinessSummary = RouterOutputs["platform"]["businessSummary"];
+
+function toPlatformBusinessInfo(row: LandedPlatformBusiness): PlatformBusinessInfo {
+  return {
+    id: row.id,
+    name: row.name,
+    slug: row.slug,
+    plan: row.plan,
+    status: row.status,
+    trialEndsAt: toIso(row.trialEndsAt),
+    createdAt: toIso(row.createdAt),
+    userCount: row.counts.users,
+    clientCount: row.counts.clients,
+    jobCount: row.counts.jobs,
+  };
+}
 
 export interface PlatformBusinessesQuery {
   businesses: PlatformBusinessInfo[];
@@ -542,21 +453,12 @@ export interface PlatformBusinessesQuery {
 }
 
 export function usePlatformBusinesses(): PlatformBusinessesQuery {
-  const query = useContractQuery<PlatformBusinessInfo[]>(
-    ["phase8", "platform.businesses"],
-    "platform.businesses",
-    undefined,
-    (raw) => {
-      const rows = Array.isArray(raw) ? raw : [];
-      return rows
-        .map((row) => normalizePlatformBusiness(row))
-        .filter((b): b is PlatformBusinessInfo => b !== null);
-    },
-  );
+  const query = trpc.platform.businesses.useQuery(undefined, { retry: false });
+  const routerAvailable = !(query.error !== null && isRouterUnavailableError(query.error));
   return {
-    businesses: query.data ?? [],
-    routerAvailable: query.routerAvailable,
-    forbidden: query.forbidden,
+    businesses: (query.data ?? []).map(toPlatformBusinessInfo),
+    routerAvailable,
+    forbidden: errorCode(query.error) === "FORBIDDEN",
     isLoading: query.isLoading,
     isError: query.isError,
     error: query.error,
@@ -565,7 +467,7 @@ export function usePlatformBusinesses(): PlatformBusinessesQuery {
 }
 
 export interface PlatformBusinessSummaryQuery {
-  business: PlatformBusinessInfo | null;
+  business: (PlatformBusinessInfo & { scheduler: LandedPlatformBusinessSummary["scheduler"] | null }) | null;
   routerAvailable: boolean;
   forbidden: boolean;
   isLoading: boolean;
@@ -573,44 +475,44 @@ export interface PlatformBusinessSummaryQuery {
 }
 
 export function usePlatformBusinessSummary(businessId: number | null): PlatformBusinessSummaryQuery {
-  const query = useContractQuery<PlatformBusinessInfo>(
-    ["phase8", "platform.businessSummary", String(businessId ?? "")],
-    "platform.businessSummary",
-    businessId === null ? undefined : { businessId },
-    (raw) => normalizePlatformBusiness(raw),
+  const query = trpc.platform.businessSummary.useQuery(
+    { businessId: businessId ?? 0 },
+    { retry: false, enabled: businessId !== null },
   );
+  const data = query.data ?? null;
+  const routerAvailable = !(query.error !== null && isRouterUnavailableError(query.error));
   return {
-    business: query.data,
-    routerAvailable: query.routerAvailable,
-    forbidden: query.forbidden,
+    business: data
+      ? {
+          ...toPlatformBusinessInfo(data),
+          userCount: data.counts.users,
+          clientCount: data.counts.clients,
+          jobCount: data.counts.jobs,
+          scheduler: data.scheduler,
+        }
+      : null,
+    routerAvailable,
+    forbidden: errorCode(query.error) === "FORBIDDEN",
     isLoading: query.isLoading,
     refetch: query.refetch,
   };
 }
 
 export function usePlatformSetPlan() {
-  return useMutation({
-    mutationFn: async (input: { businessId: number; plan: string }): Promise<unknown> =>
-      callContractProcedure("platform.setPlan", input, "mutation"),
-  });
+  return trpc.platform.setPlan.useMutation();
 }
 
 export function usePlatformSuspendBusiness() {
-  return useMutation({
-    mutationFn: async (input: { businessId: number }): Promise<unknown> =>
-      callContractProcedure("platform.suspendBusiness", input, "mutation"),
-  });
+  return trpc.platform.suspendBusiness.useMutation();
 }
 
 export function usePlatformReactivateBusiness() {
-  return useMutation({
-    mutationFn: async (input: { businessId: number }): Promise<unknown> =>
-      callContractProcedure("platform.reactivateBusiness", input, "mutation"),
-  });
+  return trpc.platform.reactivateBusiness.useMutation();
 }
 
 export interface PlatformAuditLogEntry {
   id: number;
+  businessId: number | null;
   actorUserId: number | null;
   action: string;
   entityType: string | null;
@@ -628,34 +530,21 @@ export interface PlatformAuditLogQuery {
 }
 
 export function usePlatformAuditLog(limit = 50): PlatformAuditLogQuery {
-  const query = useContractQuery<PlatformAuditLogEntry[]>(
-    ["phase8", "platform.auditLog"],
-    "platform.auditLog",
-    { limit },
-    (raw) => {
-      const rows = Array.isArray(raw) ? raw : [];
-      return rows
-        .map((row): PlatformAuditLogEntry | null => {
-          if (row === null || typeof row !== "object") return null;
-          const r = row as Record<string, unknown>;
-          if (typeof r["id"] !== "number" || typeof r["action"] !== "string") return null;
-          return {
-            id: r["id"],
-            actorUserId: typeof r["actorUserId"] === "number" ? r["actorUserId"] : null,
-            action: r["action"],
-            entityType: typeof r["entityType"] === "string" ? r["entityType"] : null,
-            entityId: typeof r["entityId"] === "number" ? r["entityId"] : null,
-            details: r["details"] ?? null,
-            createdAt: (r["createdAt"] as string | Date | null) ?? null,
-          };
-        })
-        .filter((e): e is PlatformAuditLogEntry => e !== null);
-    },
-  );
+  const query = trpc.platform.auditLog.useQuery({ limit }, { retry: false });
+  const routerAvailable = !(query.error !== null && isRouterUnavailableError(query.error));
   return {
-    entries: query.data ?? [],
-    routerAvailable: query.routerAvailable,
-    forbidden: query.forbidden,
+    entries: (query.data ?? []).map((row) => ({
+      id: row.id,
+      businessId: row.businessId,
+      actorUserId: row.actorUserId,
+      action: row.action,
+      entityType: row.entityType,
+      entityId: row.entityId,
+      details: row.details,
+      createdAt: row.createdAt,
+    })),
+    routerAvailable,
+    forbidden: errorCode(query.error) === "FORBIDDEN",
     isLoading: query.isLoading,
     refetch: query.refetch,
   };

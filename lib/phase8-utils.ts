@@ -11,11 +11,11 @@
  * has landed — `tenancy.*`, `businesses.*`, `team.*` shapes below are
  * taken from the LANDED server/tenancyRouter.ts, not the design note.
  * The billing (`billing.*`) and platform (`platform.*`) routers have
- * NOT landed yet (no commits from the billing worker as of this slice),
- * so the billing/platform shapes here are the DESIGN-NOTE contract
- * (phase8-design.md §4/§5) with tolerant normalisers that read the
- * common field spellings — when the billing worker lands, check its
- * procedure names/shapes first and tighten these to what it landed.
+ * ALSO landed (billing worker, server/billingRouter.ts, commit
+ * 8ba1c46) and lib/phase8.ts now calls them with typed tRPC. The
+ * billing/platform normalisers below are kept as tested adaptation
+ * helpers for the design-note contract shapes (plan price/limit field
+ * spellings); the live hooks map the landed rows directly.
  */
 
 // ---------------------------------------------------------------------------
