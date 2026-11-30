@@ -2,71 +2,65 @@
  * Phase 7 — Integrations (APP side): QuickBooks, Google Calendar,
  * Twilio SMS, SendGrid email, Google Maps routing.
  *
- * BACKEND STATUS (2026-11-30, Phase 7 app start): the backend worker
- * has landed the service layer — server/integrations/{config, delivery,
- * googleCalendar, maps, messages, quickbooks, sendgrid, twilio}.ts,
- * migration 0015 (integrationSettings / integrationTokens /
- * integrationSyncState / messageDeliveries) — but NOT the router or
- * service wiring yet: there is no `integrations` key in
- * server/routers.ts, so the procedures below are still NOT_FOUND on
- * the running server. This file therefore does NOT use the typed tRPC
- * client (`trpc.integrations.*` would fail `pnpm check`: the procedure
- * does not exist in AppRouter yet). Instead it calls the same tRPC
- * HTTP endpoint the typed client uses, through a small raw adapter
- * below (same base URL, same auth headers, same batch envelope,
- * superjson decode — envelope shape verified live against the running
- * server, see the probe note in phase7-app-notes.md).
+ * BACKEND STATUS (2026-11-30): the backend router HAS landed —
+ * server/integrations/router.ts, wired as `integrations` in
+ * server/routers.ts (service layer in server/integrations/service.ts,
+ * migration 0015). The RUNNING API server on :3000 predates it, so
+ * until the coordinator-managed restart the procedures answer
+ * NOT_FOUND — every hook below reports `routerAvailable: false` in
+ * that case and screens render an honest "unavailable" state, never
+ * a fake status. (Same stale-server pattern as Phase 6's
+ * dashboard.overview.)
  *
- * LANDED BACKEND VOCABULARY (aligned — read server/integrations/
- * config.ts + drizzle/schema.ts, do not re-invent):
+ * LANDED SHAPES (verified against server/integrations/router.ts +
+ * service.ts + config.ts + drizzle/schema.ts):
  * - Integration ids are the backend keys: "quickbooks" |
  *   "google_calendar" | "twilio" | "sendgrid" | "google_maps".
- * - Status is "not_configured" | "configured" | "error". "configured"
- *   means required env vars are present — it is NOT "connected".
- *   "Connected" is only claimed with a timestamped successful probe
- *   (integrationSettings.liveVerifiedAt). The app labels configured
- *   without liveVerifiedAt as "Configured — not verified".
- * - Per-record sync state lives in integrationSyncState (integration,
- *   entityType, entityId, providerId, status pending|synced|failed,
- *   lastError, lastSyncedAt) — the source for per-job calendar sync.
- * - Provider message attempts live in messageDeliveries (channel
- *   email|sms, status queued|sent|delivered|failed, providerMessageId,
- *   error); invoiceDeliveries stays the invoice-email history.
- *
- * ADAPTATION POINT: the moment the backend lands `integrations.*`,
- * swap the adapter's internals to typed `trpc.integrations.*` calls.
- * Screens only consume the hooks and types in this file, so no screen
- * changes. The contract below is what the backend router must
- * implement — procedure names, inputs and shapes are fixed here first.
- *
- * CONTRACT — procedures the backend router provides (all staff-only
- * unless noted; admin-only for testConnection):
- * - integrations.status (query, no input) ->
- *   { integrations: IntegrationStatusEntry[] } — one entry per
- *   integration id in the catalogue (lib/phase7-utils.ts). `detail`
- *   is a human-readable, non-secret detail (e.g. connected account /
- *   sender address). `lastSyncAt` / `lastError` carry sync state
- *   where applicable (QuickBooks last sync, last failure).
- *   `liveVerifiedAt` is the last successful probe timestamp, or
- *   null — the only basis for showing "Connected".
- * - integrations.testConnection (mutation, { integration }) ->
- *   { integration, ok, message?, checkedAt? } — a real probe against
- *   the provider (auth check / API ping), never a canned success.
- * - integrations.dayRoute (query, { date: "YYYY-MM-DD",
- *   technicianId? }) -> DayRouteResult — ordered stops for the
- *   technician's day with travel legs from the Maps provider
- *   (server/integrations/maps.ts orderStopsByMatrix: ungeocoded
- *   stops keep input order at the end with null travel legs).
- *   When Maps is not configured the backend still returns the day's
- *   stops in scheduled order with mapsConfigured: false and
- *   orderedBy: "schedule" — travel legs are null, never invented.
- * - integrations.settings (query, no input) -> provider settings
- *   summary WITHOUT secrets (sender address / number / calendar id
- *   only). Reserved: no screen consumes it yet.
- * - integrations.recentActivity (query, { limit? }) -> delivery /
- *   sync log rows { id, integration, kind, status, detail?, at }.
- *   Reserved: invoice/estimate screens read the landed
- *   invoices.deliveries + clients.detail communications rows instead.
+ * - integrations.statusAll (ADMIN ONLY, no input) ->
+ *   IntegrationStatus[] — one row per integration: { integration,
+ *   status: "not_configured"|"configured"|"error", configured,
+ *   missingEnvVars, enabled, oauthConnected, liveVerified,
+ *   liveVerifiedAt, lastTestAt, lastTestStatus, lastTestError,
+ *   senderName, senderEmail, senderPhone, reminderLeadHours,
+ *   config }. "configured" means required env vars are present —
+ *   it is NOT "connected". "Connected" is only claimed with
+ *   liveVerifiedAt (a timestamped successful probe). There is NO
+ *   lastSyncAt / syncTarget on the status row — QuickBooks sync
+ *   state comes from integrations.syncState (integrationSyncState
+ *   rows: providerId, status pending|synced|failed, lastError,
+ *   lastSyncedAt).
+ * - integrations.status (ADMIN ONLY, { integration }) -> one row.
+ * - integrations.testConnection (ADMIN ONLY, { integration }) ->
+ *   { ok, integration, status, detail, liveVerifiedAt } — a real
+ *   live probe; `detail` is the human-readable result. Persists the
+ *   probe (lastTestAt / lastTestStatus / liveVerifiedAt).
+ * - integrations.routeDay (STAFF, { technicianId (REQUIRED), date })
+ *   -> { notConfigured, date, timezone, startAddress, stops:
+ *   OrderedRouteStop[], totalSeconds, unknownLegs, geocodedCount,
+ *   ungeocodedCount }. A stop is { id (job id), label ("<title> —
+ *   <client>"), address, latitude, longitude,
+ *   travelSecondsFromPrevious, distanceMetersFromPrevious }. When
+ *   Maps is not configured the backend returns stops: [] — the app
+ *   falls back to the day's jobs in scheduled order from
+ *   schedule.range (travel legs absent, never invented). Jobs with
+ *   no usable address are appended last with null legs, never
+ *   dropped. Completed/cancelled jobs are excluded server-side.
+ * - integrations.syncState (ADMIN ONLY, { integration? }) ->
+ *   integrationSyncState rows. integrations.syncStateFor (ADMIN,
+ *   { integration, entityType, entityId }) -> one row | null.
+ * - integrations.getSettings / updateSettings (ADMIN) — non-secret
+ *   settings only (enabled, sender identity, reminder lead hours,
+ *   config). NOT consumed by any screen yet (see notes).
+ * - integrations.deliveries (ADMIN, filters) -> messageDeliveries
+ *   rows (provider-level log). NOT consumed by any screen yet:
+ *   invoice/estimate screens read the landed invoices.deliveries +
+ *   clients.detail communications rows instead.
+ * - integrations.geocode (STAFF, { address }) -> GeocodeResult |
+ *   null (null = Google found no match, not an error).
+ * - integrations.authUrl / disconnect, syncInvoice, syncPayment,
+ *   sendTestEmail, sendTestSms, resend* — exist; not consumed by
+ *   the app in this phase (OAuth + live sends need a browser /
+ *   provider credentials; see notes).
  *
  * CONTRACT — optional fields the backend MAY attach to schedule job
  * rows (schedule.range / dispatchBoard / requests.byDate) when the
@@ -81,21 +75,26 @@
  * Screens read these defensively (components/integration-status-badge.tsx)
  * and render nothing when the field is absent.
  *
- * HONESTY: every hook below reports `routerAvailable: false` when the
- * backend answers NOT_FOUND (router not landed / running server stale).
- * Screens show "status unavailable — integrations API not deployed
- * yet" in that case. No screen ever renders a connected badge from a
- * fallback, and no travel time / validation result is ever invented.
+ * HONESTY: status/testConnection/syncState are ADMIN ONLY on the
+ * backend. Non-admin callers get FORBIDDEN — the hooks surface
+ * `forbidden: true` and the status-line components render nothing
+ * for those roles (the delivery rows themselves stay visible to
+ * staff; only the provider-status line is admin-gated).
+ *
+ * Types below are derived directly from the real routers
+ * (`inferRouterOutputs<AppRouter>`), no casts — the same rule as
+ * lib/phase5.ts / lib/phase6.ts. If the backend changes a procedure
+ * name or shape, `pnpm check` fails here first.
  *
  * Single-row data is null, never undefined (TanStack Query throws on
  * undefined — Phase 3 lesson).
  */
-import { useMutation, useQuery, type UseQueryResult } from "@tanstack/react-query";
-import superjson from "superjson";
+import { useQuery } from "@tanstack/react-query";
+import type { inferRouterOutputs } from "@trpc/server";
 
-import { getApiBaseUrl } from "@/constants/oauth";
-import * as Auth from "@/lib/_core/auth";
-import * as PortalAuth from "@/lib/portal-auth";
+import { trpc } from "@/lib/trpc";
+import type { AppRouter } from "@/server/routers";
+import { isNotImplementedError } from "@/lib/phase6-utils";
 import type { ScheduleJob } from "@/lib/schedule";
 
 // Pure helpers live in lib/phase7-utils.ts (no imports) so vitest can
@@ -116,34 +115,37 @@ export {
   addressValidationLabel,
   formatTravelSeconds,
   formatRouteDistanceMeters,
-  normalizeWireValue,
-  parseIntegrationStatusPayload,
-  parseDayRoutePayload,
   type IntegrationId,
   type IntegrationStatusValue,
   type IntegrationMeta,
   type CalendarSyncValue,
   type AddressValidationValue,
 } from "./phase7-utils";
-import {
-  parseIntegrationStatusPayload,
-  parseDayRoutePayload,
-  normalizeWireValue,
-} from "./phase7-utils";
 import type { IntegrationId, IntegrationStatusValue } from "./phase7-utils";
 
+export type RouterOutputs = inferRouterOutputs<AppRouter>;
+
 // ---------------------------------------------------------------------------
-// Contract types (what the backend must return)
+// Contract types (derived from the landed router — see header)
 // ---------------------------------------------------------------------------
 
+/** One row of integrations.statusAll, mapped to the app's entry shape. */
+export type LandedIntegrationStatus = RouterOutputs["integrations"]["statusAll"][number];
+
+/**
+ * App-side status entry. `detail` is derived (sender identity, or the
+ * missing-env list) — the landed row carries no free-text detail.
+ * `lastSyncAt` is always null: the status row has no sync timestamp;
+ * QuickBooks sync state comes from integrations.syncState instead
+ * (see useSyncState). `syncTarget` is the non-secret provider target
+ * from configJson (QuickBooks realmId / Google calendarId).
+ */
 export interface IntegrationStatusEntry {
   id: IntegrationId;
   status: IntegrationStatusValue;
-  /** Non-secret detail, e.g. connected account / sender address. */
   detail: string | null;
   lastSyncAt: string | null;
   lastError: string | null;
-  /** QuickBooks: the company / realm the sync targets, when known. */
   syncTarget: string | null;
   /**
    * Last time a live probe SUCCEEDED (integrationSettings.liveVerifiedAt).
@@ -151,17 +153,33 @@ export interface IntegrationStatusEntry {
    * may be configured but has never been verified live.
    */
   liveVerifiedAt: string | null;
-}
-
-export interface IntegrationStatusResult {
-  integrations: IntegrationStatusEntry[];
+  /** Required env vars are present (NOT the same as live-verified). */
+  configured: boolean;
+  missingEnvVars: string[];
+  enabled: boolean;
+  oauthConnected: boolean;
+  lastTestAt: string | null;
+  lastTestStatus: string | null;
 }
 
 export interface TestConnectionResult {
   integration: IntegrationId;
   ok: boolean;
+  /** Landed `detail` — the human-readable probe result. */
   message: string | null;
   checkedAt: string | null;
+}
+
+/** Map the landed testConnection result to the app's result shape. */
+export function toTestConnectionResult(
+  result: RouterOutputs["integrations"]["testConnection"],
+): TestConnectionResult {
+  return {
+    integration: result.integration as IntegrationId,
+    ok: result.ok,
+    message: result.detail ?? null,
+    checkedAt: result.liveVerifiedAt,
+  };
 }
 
 export interface DayRouteStop {
@@ -189,6 +207,9 @@ export interface DayRouteResult {
   stops: DayRouteStop[];
 }
 
+/** One integrationSyncState row (integrations.syncState). */
+export type SyncStateRow = RouterOutputs["integrations"]["syncState"][number];
+
 /** Optional per-job calendar sync state (backend-attached field). */
 export interface CalendarSyncState {
   status: "synced" | "not_configured" | "failed" | "pending";
@@ -208,9 +229,7 @@ export interface AddressValidation {
 
 /**
  * Optional integration fields the backend may attach to a schedule
- * job row. A plain ScheduleJob is assignable here (the fields are
- * optional) — screens pass their rows straight through and the badge
- * components render nothing when a field is absent.
+ * job row. Both fields are optional, so any job row is assignable.
  */
 export interface JobIntegrationFields {
   calendarSync?: CalendarSyncState | null;
@@ -219,122 +238,21 @@ export interface JobIntegrationFields {
 
 export type ScheduleJobWithIntegrations = ScheduleJob & JobIntegrationFields;
 
-/** Reserved contract (no screen consumes yet): settings summary. */
-export interface IntegrationSettingsSummary {
-  integration: IntegrationId;
-  /** Non-secret settings only (sender, number, calendar id). */
-  settings: Record<string, string | null>;
-}
-
-/** Reserved contract (no screen consumes yet): delivery/sync log row. */
-export interface IntegrationLogRow {
-  id: number;
-  integration: IntegrationId;
-  kind: string;
-  status: string;
-  detail: string | null;
-  at: string | null;
-}
-
 // ---------------------------------------------------------------------------
-// Raw tRPC HTTP adapter (see header — swapped for typed calls once the
-// backend router lands; screens never touch this directly)
+// Error helpers
 // ---------------------------------------------------------------------------
 
-/** tRPC "procedure not found" — the router is not on the server yet. */
-export const INTEGRATIONS_ROUTER_UNAVAILABLE = "INTEGRATIONS_ROUTER_UNAVAILABLE";
-
-type AdapterResult<T> =
-  | { ok: true; data: T }
-  | { ok: false; code: string; message: string };
-
-async function callIntegrationProcedure<T>(
-  path: string,
-  input: unknown,
-  isMutation: boolean,
-): Promise<AdapterResult<T>> {
-  const base = getApiBaseUrl();
-  if (!base) {
-    return { ok: false, code: "NO_API_URL", message: "API base URL is not configured." };
-  }
-  const token = await Auth.getSessionToken();
-  const portalToken = await PortalAuth.getPortalToken();
-  const headers: Record<string, string> = {
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    ...(portalToken ? { "x-portal-token": portalToken } : {}),
-  };
-
-  let url = `${base}/api/trpc/${path}?batch=1`;
-  let init: RequestInit;
-  if (isMutation) {
-    headers["Content-Type"] = "application/json";
-    init = {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ "0": { json: input ?? undefined } }),
-      credentials: "include",
-    };
-  } else {
-    if (input !== undefined) {
-      url += `&input=${encodeURIComponent(JSON.stringify({ "0": { json: input } }))}`;
-    }
-    init = { method: "GET", headers, credentials: "include" };
-  }
-
-  let res: Response;
-  try {
-    res = await fetch(url, init);
-  } catch (error) {
-    return {
-      ok: false,
-      code: "NETWORK_ERROR",
-      message: error instanceof Error ? error.message : "Network request failed",
-    };
-  }
-
-  let body: unknown;
-  try {
-    body = await res.json();
-  } catch {
-    return { ok: false, code: "BAD_RESPONSE", message: "Server returned a non-JSON response." };
-  }
-  const item = Array.isArray(body) ? body[0] : null;
-  if (item === null || typeof item !== "object") {
-    return { ok: false, code: "BAD_RESPONSE", message: "Empty response from server." };
-  }
-  const itemRecord = item as Record<string, unknown>;
-  if (itemRecord["error"] !== undefined && itemRecord["error"] !== null) {
-    const errJson = (itemRecord["error"] as Record<string, unknown>)["json"] as
-      | Record<string, unknown>
-      | undefined;
-    const dataCode = (errJson?.["data"] as Record<string, unknown> | undefined)?.["code"];
-    const code =
-      typeof dataCode === "string"
-        ? dataCode
-        : typeof errJson?.["code"] === "string" || typeof errJson?.["code"] === "number"
-          ? String(errJson["code"])
-          : "ERROR";
-    return {
-      ok: false,
-      code,
-      message: typeof errJson?.["message"] === "string" ? errJson["message"] : "Request failed.",
-    };
-  }
-  const raw = (itemRecord["result"] as Record<string, unknown> | undefined)?.["data"];
-  if (raw === undefined) {
-    return { ok: false, code: "BAD_RESPONSE", message: "Missing result data." };
-  }
-  // The server serialises with superjson: { json, meta? }. Deserialise
-  // (handles plain JSON too), then normalise Dates to ISO strings.
-  const value = superjson.deserialize(
-    raw as Parameters<typeof superjson.deserialize>[0],
-  ) as T;
-  return { ok: true, data: normalizeWireValue(value) as T };
+/** tRPC error code, if the error carries one (NOT_FOUND / FORBIDDEN / …). */
+function errorCode(error: unknown): string | null {
+  const code = (error as { data?: { code?: unknown } } | null)?.data?.code;
+  return typeof code === "string" ? code : null;
 }
 
-/** True when the failure means "router not on this server yet". */
-export function isRouterUnavailable(code: string | undefined | null): boolean {
-  return code === "NOT_FOUND" || code === INTEGRATIONS_ROUTER_UNAVAILABLE;
+/** True when the error means "procedure not on the running server yet". */
+function isRouterUnavailableError(error: unknown): boolean {
+  return isNotImplementedError(
+    error as { message?: string; data?: { code?: string } | null } | null,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -342,50 +260,57 @@ export function isRouterUnavailable(code: string | undefined | null): boolean {
 // ---------------------------------------------------------------------------
 
 export interface IntegrationStatusQuery {
-  /** Entries in catalogue order; [] when the router is unavailable. */
+  /** Entries in catalogue order; [] when unavailable / forbidden. */
   entries: IntegrationStatusEntry[];
   /** False when the backend has no integrations router (NOT_FOUND). */
   routerAvailable: boolean;
+  /** True when the caller is not an admin (status is admin-only). */
+  forbidden: boolean;
   isLoading: boolean;
   isError: boolean;
-  error: Error | null;
-  refetch: UseQueryResult<IntegrationStatusResult, Error>["refetch"];
+  error: unknown;
+  refetch: () => Promise<unknown>;
+}
+
+function toEntry(row: LandedIntegrationStatus): IntegrationStatusEntry {
+  const sender = [row.senderName, row.senderEmail, row.senderPhone]
+    .filter(Boolean)
+    .join(" · ");
+  const detail = sender
+    ? sender
+    : row.missingEnvVars.length > 0
+      ? `Missing in server env: ${row.missingEnvVars.join(", ")}`
+      : null;
+  const config = (row.config ?? null) as Record<string, string> | null;
+  return {
+    id: row.integration as IntegrationId,
+    status: row.status,
+    detail,
+    lastSyncAt: null,
+    lastError: row.lastTestError,
+    syncTarget: config?.["realmId"] ?? config?.["calendarId"] ?? null,
+    liveVerifiedAt: row.liveVerifiedAt,
+    configured: row.configured,
+    missingEnvVars: row.missingEnvVars,
+    enabled: row.enabled,
+    oauthConnected: row.oauthConnected,
+    lastTestAt: row.lastTestAt,
+    lastTestStatus: row.lastTestStatus,
+  };
 }
 
 export function useIntegrationStatus(): IntegrationStatusQuery {
-  const query = useQuery<IntegrationStatusResult, Error>({
-    queryKey: ["phase7", "integrations", "status"],
+  const query = trpc.integrations.statusAll.useQuery(undefined, {
     retry: false,
-    staleTime: 60_000,
-    queryFn: async () => {
-      const result = await callIntegrationProcedure<unknown>(
-        "integrations.status",
-        undefined,
-        false,
-      );
-      if (!result.ok) {
-        if (result.code === "NOT_FOUND") {
-          const error = new Error(INTEGRATIONS_ROUTER_UNAVAILABLE);
-          (error as Error & { code?: string }).code = INTEGRATIONS_ROUTER_UNAVAILABLE;
-          throw error;
-        }
-        throw new Error(result.message);
-      }
-      const entries = parseIntegrationStatusPayload(result.data);
-      if (entries === null) {
-        throw new Error("Unexpected integrations.status response from server.");
-      }
-      return { integrations: entries };
-    },
   });
   const routerAvailable = !(
-    query.error !== null &&
-    (query.error as Error & { code?: string }).code ===
-      INTEGRATIONS_ROUTER_UNAVAILABLE
+    query.error !== null && isRouterUnavailableError(query.error)
   );
+  const forbidden = errorCode(query.error) === "FORBIDDEN";
   return {
-    entries: query.data?.integrations ?? [],
+    entries: (query.data ?? []).map(toEntry),
     routerAvailable,
+    forbidden,
     isLoading: query.isLoading,
     isError: query.isError,
     error: query.error,
@@ -402,31 +327,35 @@ export function integrationEntry(
 }
 
 export function useTestConnection() {
-  return useMutation<TestConnectionResult, Error, { integration: IntegrationId }>({
-    mutationFn: async ({ integration }) => {
-      const result = await callIntegrationProcedure<unknown>(
-        "integrations.testConnection",
-        { integration },
-        true,
-      );
-      if (!result.ok) {
-        if (result.code === "NOT_FOUND") {
-          throw new Error(
-            "Integrations API is not available on the running server yet — the backend router has not landed.",
-          );
-        }
-        throw new Error(result.message);
-      }
-      const row = result.data as Record<string, unknown>;
-      const ok = row["ok"] === true;
-      return {
-        integration,
-        ok,
-        message: typeof row["message"] === "string" ? row["message"] : null,
-        checkedAt: typeof row["checkedAt"] === "string" ? row["checkedAt"] : null,
-      };
-    },
-  });
+  // The React proxy exposes hooks only (no vanilla .mutate()) — the
+  // screen maps the landed result with toTestConnectionResult.
+  return trpc.integrations.testConnection.useMutation();
+}
+
+export interface SyncStateQuery {
+  rows: SyncStateRow[];
+  routerAvailable: boolean;
+  forbidden: boolean;
+  isLoading: boolean;
+  refetch: () => Promise<unknown>;
+}
+
+/** Sync-state rows for one integration (admin-only). Empty when none. */
+export function useSyncState(integration: IntegrationId): SyncStateQuery {
+  const query = trpc.integrations.syncState.useQuery(
+    { integration },
+    { retry: false },
+  );
+  const routerAvailable = !(
+    query.error !== null && isRouterUnavailableError(query.error)
+  );
+  return {
+    rows: query.data ?? [],
+    routerAvailable,
+    forbidden: errorCode(query.error) === "FORBIDDEN",
+    isLoading: query.isLoading,
+    refetch: query.refetch,
+  };
 }
 
 export interface DayRouteQuery {
@@ -435,46 +364,64 @@ export interface DayRouteQuery {
   routerAvailable: boolean;
   isLoading: boolean;
   isError: boolean;
-  error: Error | null;
-  refetch: UseQueryResult<DayRouteResult, Error>["refetch"];
+  error: unknown;
+  refetch: () => Promise<unknown>;
 }
 
+/**
+ * Day route for one technician. technicianId is REQUIRED by the
+ * backend (routeDay); pass null to skip the route call entirely —
+ * the screen then falls back to scheduled order from schedule.range.
+ */
 export function useDayRoute(
   date: string,
   technicianId?: number | null,
 ): DayRouteQuery {
-  const query = useQuery<DayRouteResult, Error>({
-    queryKey: ["phase7", "integrations", "dayRoute", date, technicianId ?? null],
-    retry: false,
-    staleTime: 60_000,
-    queryFn: async () => {
-      const result = await callIntegrationProcedure<unknown>(
-        "integrations.dayRoute",
-        { date, technicianId: technicianId ?? undefined },
-        false,
-      );
-      if (!result.ok) {
-        if (result.code === "NOT_FOUND") {
-          const error = new Error(INTEGRATIONS_ROUTER_UNAVAILABLE);
-          (error as Error & { code?: string }).code = INTEGRATIONS_ROUTER_UNAVAILABLE;
-          throw error;
-        }
-        throw new Error(result.message);
-      }
-      const route = parseDayRoutePayload(result.data);
-      if (route === null) {
-        throw new Error("Unexpected integrations.dayRoute response from server.");
-      }
-      return route;
-    },
-  });
-  const routerAvailable = !(
-    query.error !== null &&
-    (query.error as Error & { code?: string }).code ===
-      INTEGRATIONS_ROUTER_UNAVAILABLE
+  const enabled = technicianId !== null && technicianId !== undefined;
+  const query = trpc.integrations.routeDay.useQuery(
+    { technicianId: technicianId ?? 0, date },
+    { retry: false, enabled },
   );
+  const routerAvailable = !(
+    query.error !== null && isRouterUnavailableError(query.error)
+  );
+
+  let route: DayRouteResult | null = null;
+  if (query.data) {
+    const data = query.data;
+    const totalDistance = data.stops.reduce(
+      (sum, s) => sum + (s.distanceMetersFromPrevious ?? 0),
+      0,
+    );
+    route = {
+      date: data.date,
+      technicianId: technicianId ?? null,
+      mapsConfigured: !data.notConfigured,
+      orderedBy: data.notConfigured ? "schedule" : "route",
+      totalTravelSeconds: data.totalSeconds,
+      totalDistanceMeters: totalDistance > 0 ? totalDistance : null,
+      note:
+        data.ungeocodedCount > 0
+          ? `${data.ungeocodedCount} stop${data.ungeocodedCount === 1 ? "" : "s"} could not be located — shown last in scheduled order.`
+          : null,
+      stops: data.stops.map((stop, i) => ({
+        jobId: stop.id,
+        order: i + 1,
+        // label is "<title> — <client>"; the screen merges the real
+        // title/client from schedule.range and falls back to the label.
+        title: stop.label,
+        address: stop.address,
+        clientName: null,
+        scheduledStartTime: null,
+        scheduledEndTime: null,
+        travelSecondsFromPrevious: stop.travelSecondsFromPrevious,
+        distanceMetersFromPrevious: stop.distanceMetersFromPrevious,
+      })),
+    };
+  }
+
   return {
-    route: query.data ?? null,
+    route,
     routerAvailable,
     isLoading: query.isLoading,
     isError: query.isError,

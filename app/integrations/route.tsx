@@ -85,8 +85,21 @@ export default function DayRouteScreen() {
 
   // Stops: the backend route when it exists, else the day's jobs in
   // scheduled order (the honest fallback — never an invented order).
+  // Route stops carry a combined "title — client" label; merge the
+  // real title / client / times from schedule.range when available.
   const stops: DayRouteStop[] = useMemo(() => {
-    if (route && route.stops.length > 0) return route.stops;
+    if (route && route.stops.length > 0) {
+      return route.stops.map((stop) => {
+        const job = jobsById.get(stop.jobId);
+        return {
+          ...stop,
+          title: job?.title ?? stop.title,
+          clientName: job?.clientName ?? stop.clientName,
+          scheduledStartTime: job?.scheduledStartTime ?? stop.scheduledStartTime,
+          scheduledEndTime: job?.scheduledEndTime ?? stop.scheduledEndTime,
+        };
+      });
+    }
     return [...jobs]
       .sort((a, b) =>
         (a.scheduledStartTime ?? "").localeCompare(b.scheduledStartTime ?? ""),
@@ -102,7 +115,7 @@ export default function DayRouteScreen() {
         travelSecondsFromPrevious: null,
         distanceMetersFromPrevious: null,
       }));
-  }, [route, jobs]);
+  }, [route, jobs, jobsById]);
 
   const mapsConfigured = route?.mapsConfigured ?? false;
   const orderedByRoute = route !== null && route.orderedBy === "route" && mapsConfigured;
@@ -145,7 +158,18 @@ export default function DayRouteScreen() {
             {totalDistance ? ` · ${totalDistance}` : ""}
           </Text>
 
-          {!routerAvailable ? (
+          {techId === null ? (
+            <View className="bg-warning/10 border border-warning/30 rounded-xl p-4 mt-4">
+              <Text className="text-sm font-semibold" style={{ color: colors.warning }}>
+                No technician selected
+              </Text>
+              <Text className="text-sm text-foreground mt-1">
+                Route ordering is per technician. Stops below are in scheduled
+                order — open the route from the dispatch board or My Day for
+                driving order and travel times.
+              </Text>
+            </View>
+          ) : !routerAvailable ? (
             <View className="bg-warning/10 border border-warning/30 rounded-xl p-4 mt-4">
               <Text className="text-sm font-semibold" style={{ color: colors.warning }}>
                 Route API not deployed yet

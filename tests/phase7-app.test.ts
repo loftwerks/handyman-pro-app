@@ -19,9 +19,6 @@ import {
   addressValidationLabel,
   formatTravelSeconds,
   formatRouteDistanceMeters,
-  normalizeWireValue,
-  parseIntegrationStatusPayload,
-  parseDayRoutePayload,
   isIntegrationId,
   isIntegrationStatusValue,
 } from "../lib/phase7-utils";
@@ -110,91 +107,5 @@ describe("route formatting", () => {
     expect(formatRouteDistanceMeters(1609)).toBe("1.0 mi");
     expect(formatRouteDistanceMeters(null)).toBeNull();
     expect(formatRouteDistanceMeters(-1)).toBeNull();
-  });
-});
-
-describe("normalizeWireValue", () => {
-  it("converts Dates to ISO strings, keeps nulls as null", () => {
-    const d = new Date("2026-11-30T10:00:00.000Z");
-    expect(normalizeWireValue(d)).toBe("2026-11-30T10:00:00.000Z");
-    expect(normalizeWireValue(null)).toBeNull();
-    expect(normalizeWireValue(undefined)).toBeUndefined();
-    expect(
-      normalizeWireValue({ at: d, list: [d, null, "x"], n: 3 }),
-    ).toEqual({
-      at: "2026-11-30T10:00:00.000Z",
-      list: ["2026-11-30T10:00:00.000Z", null, "x"],
-      n: 3,
-    });
-  });
-});
-
-describe("parseIntegrationStatusPayload", () => {
-  it("accepts a well-formed payload and orders by catalogue", () => {
-    const parsed = parseIntegrationStatusPayload({
-      integrations: [
-        { id: "sendgrid", status: "not_configured", detail: null, lastSyncAt: null, lastError: null, syncTarget: null, liveVerifiedAt: null },
-        { id: "quickbooks", status: "configured", detail: "QB Online", lastSyncAt: "2026-11-29T00:00:00.000Z", lastError: null, syncTarget: "HandyPro Demo Co.", liveVerifiedAt: "2026-11-29T12:00:00.000Z" },
-      ],
-    });
-    expect(parsed).not.toBeNull();
-    expect(parsed?.map((e) => e.id)).toEqual(["quickbooks", "sendgrid"]);
-    expect(parsed?.[0]?.status).toBe("configured");
-    expect(parsed?.[0]?.liveVerifiedAt).toBe("2026-11-29T12:00:00.000Z");
-    expect(integrationStatusLabel(parsed![0]!.status, parsed![0]!.liveVerifiedAt)).toBe("Connected");
-  });
-
-  it("rejects wrong shapes and unknown ids/statuses", () => {
-    expect(parseIntegrationStatusPayload(null)).toBeNull();
-    expect(parseIntegrationStatusPayload({})).toBeNull();
-    expect(parseIntegrationStatusPayload({ integrations: "no" })).toBeNull();
-    expect(
-      parseIntegrationStatusPayload({ integrations: [{ id: "stripe", status: "configured" }] }),
-    ).toBeNull();
-    expect(
-      parseIntegrationStatusPayload({ integrations: [{ id: "sendgrid", status: "connected" }] }),
-    ).toBeNull();
-  });
-});
-
-describe("parseDayRoutePayload", () => {
-  it("accepts a route payload, sorts stops by order", () => {
-    const parsed = parseDayRoutePayload({
-      date: "2026-11-30",
-      technicianId: 2,
-      mapsConfigured: true,
-      orderedBy: "route",
-      totalTravelSeconds: 1800,
-      totalDistanceMeters: 12000,
-      note: null,
-      stops: [
-        { jobId: 5, order: 2, title: "Drywall", address: "1 Main St", clientName: "Angela", scheduledStartTime: "10:00", scheduledEndTime: "11:00", travelSecondsFromPrevious: 900, distanceMetersFromPrevious: 6000 },
-        { jobId: 3, order: 1, title: "Faucet", address: "2 Oak Ave", clientName: "Marcus", scheduledStartTime: "08:00", scheduledEndTime: "09:00", travelSecondsFromPrevious: null, distanceMetersFromPrevious: null },
-      ],
-    });
-    expect(parsed?.orderedBy).toBe("route");
-    expect(parsed?.mapsConfigured).toBe(true);
-    expect(parsed?.stops.map((s) => s.jobId)).toEqual([3, 5]);
-    expect(parsed?.stops[1]?.travelSecondsFromPrevious).toBe(900);
-    expect(parsed?.totalTravelSeconds).toBe(1800);
-  });
-
-  it("drops stops with a bad jobId, rejects payloads without stops", () => {
-    const parsed = parseDayRoutePayload({
-      date: "2026-11-30",
-      technicianId: null,
-      mapsConfigured: false,
-      orderedBy: "schedule",
-      totalTravelSeconds: null,
-      totalDistanceMeters: null,
-      note: "Maps not connected",
-      stops: [
-        { jobId: "x", order: 1, title: "Bad" },
-        { jobId: 3, order: 2, title: "Good", address: null, clientName: null, scheduledStartTime: null, scheduledEndTime: null, travelSecondsFromPrevious: null, distanceMetersFromPrevious: null },
-      ],
-    });
-    expect(parsed?.stops.map((s) => s.jobId)).toEqual([3]);
-    expect(parseDayRoutePayload({ date: "2026-11-30" })).toBeNull();
-    expect(parseDayRoutePayload(null)).toBeNull();
   });
 });

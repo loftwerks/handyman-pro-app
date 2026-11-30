@@ -27,7 +27,7 @@ import {
   type CalendarSyncState,
   type IntegrationId,
   type IntegrationStatusEntry,
-  type ScheduleJobWithIntegrations,
+  type JobIntegrationFields,
 } from "@/lib/phase7";
 
 type Tone = "muted" | "success" | "error";
@@ -81,10 +81,14 @@ export function IntegrationStatusLine({
   whenNotConfigured: string;
 }) {
   const colors = useColors();
-  const { entries, routerAvailable, isLoading } = useIntegrationStatus();
+  const { entries, routerAvailable, forbidden, isLoading } = useIntegrationStatus();
   const meta = integrationMeta(integrationId);
   const name = meta?.name ?? integrationId;
 
+  // Status is admin-only on the backend: non-admins get FORBIDDEN and
+  // see no provider line at all (the delivery rows themselves are
+  // still visible to staff).
+  if (forbidden) return null;
   if (isLoading) {
     return <Text className="text-sm text-muted">Checking {name} status…</Text>;
   }
@@ -161,12 +165,19 @@ export function AddressValidationBadge({
 }
 
 /**
- * Both optional per-job integration badges in one row. A plain
- * ScheduleJob is assignable (the fields are optional) — pass the row
- * straight through. Returns null when the backend attached neither
- * field, so screens with no integration data show no extra UI.
+ * Both optional per-job integration badges in one row. The prop type
+ * is the two optional fields plus the job id (every job row has one —
+ * the id also keeps this from being a weak type, which TS rejects).
+ * The component only ever reads calendarSync / addressValidation, so
+ * ANY job row shape is assignable (ScheduleJob, dispatch-board job,
+ * requests.byDate row). Returns null when the backend attached
+ * neither field, so screens with no integration data show no extra UI.
  */
-export function JobIntegrationBadges({ job }: { job: ScheduleJobWithIntegrations }) {
+export function JobIntegrationBadges({
+  job,
+}: {
+  job: { id: number } & JobIntegrationFields;
+}) {
   const calendarSync = job.calendarSync ?? null;
   const addressValidation = job.addressValidation ?? null;
   if (!calendarSync && !addressValidation) return null;

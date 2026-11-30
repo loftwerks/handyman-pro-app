@@ -185,8 +185,10 @@ export default function ScheduleScreen() {
 
   // Phase 7: Google Calendar sync state for the schedule header. The
   // per-job badges live in DayTimeline (calendarSync field on the job
-  // row, rendered only when the backend attaches it).
-  const { entries: integrationEntries, routerAvailable } = useIntegrationStatus();
+  // row, rendered only when the backend attaches it). Status is
+  // admin-only on the backend — technicians see no line (forbidden).
+  const { entries: integrationEntries, routerAvailable, forbidden: calendarForbidden } =
+    useIntegrationStatus();
   const calendarEntry = integrationEntry(integrationEntries, "google_calendar");
 
   const weekDatesList = useMemo(() => weekDates(weekStart), [weekStart]);
@@ -404,14 +406,17 @@ export default function ScheduleScreen() {
 
         {/* Phase 7: calendar sync state. "Not connected" is the honest
             state until Google Calendar is configured; per-job badges
-            appear on the day view only when the backend reports them. */}
-        <Text className="text-xs text-muted px-1 mb-3">
-          {!routerAvailable
-            ? "Google Calendar status unavailable — integrations API not deployed yet."
-            : calendarEntry
-              ? `Google Calendar: ${integrationStatusLabel(calendarEntry.status, calendarEntry.liveVerifiedAt)}${calendarEntry.status === "not_configured" ? " — jobs are not synced to calendars" : ""}`
-              : "Google Calendar: status unknown."}
-        </Text>
+            appear on the day view only when the backend reports them.
+            Hidden for non-admins (status is admin-only server-side). */}
+        {!calendarForbidden && (
+          <Text className="text-xs text-muted px-1 mb-3">
+            {!routerAvailable
+              ? "Google Calendar status unavailable — integrations API not deployed yet."
+              : calendarEntry
+                ? `Google Calendar: ${integrationStatusLabel(calendarEntry.status, calendarEntry.liveVerifiedAt)}${calendarEntry.status === "not_configured" ? " — jobs are not synced to calendars" : ""}`
+                : "Google Calendar: status unknown."}
+          </Text>
+        )}
 
         {/* Week navigation (week view only — month/day have their own) */}
         {view === "week" && (

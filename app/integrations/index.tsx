@@ -21,19 +21,53 @@ import { ScreenContainer } from "@/components/screen-container";
 import { IconSymbol } from "@/components/ui/icon-symbol";
 import { useColors } from "@/hooks/use-colors";
 import { trpc } from "@/lib/trpc";
+import { isNotImplementedError } from "@/lib/phase6-utils";
 import {
   INTEGRATIONS,
   integrationEntry,
+  toTestConnectionResult,
   useIntegrationStatus,
+  useSyncState,
   useTestConnection,
   type IntegrationId,
   type TestConnectionResult,
 } from "@/lib/phase7";
 import { IntegrationStatusBadge } from "@/components/integration-status-badge";
 
-function formatDateTime(value: string | null | undefined): string {
+function formatDateTime(value: Date | string | null | undefined): string {
   if (!value) return "—";
   return new Date(value).toLocaleString();
+}
+
+/**
+ * One-line sync summary for the integrations that sync records
+ * (QuickBooks invoices/payments, Google Calendar events). Counts come
+ * from the landed integrations.syncState rows; "last synced" is the
+ * newest lastSyncedAt across rows. No rows yet = no attempts recorded.
+ */
+function SyncSummary({ integration }: { integration: IntegrationId }) {
+  const { rows, isLoading } = useSyncState(integration);
+  if (isLoading) return null;
+  if (rows.length === 0) {
+    return (
+      <Text className="text-sm text-muted mt-1">No sync attempts recorded yet.</Text>
+    );
+  }
+  const synced = rows.filter((r) => r.status === "synced").length;
+  const failed = rows.filter((r) => r.status === "failed").length;
+  const pending = rows.length - synced - failed;
+  const lastSynced = rows
+    .map((r) => r.lastSyncedAt)
+    .filter((v): v is Date => v instanceof Date)
+    .map((v) => v.getTime())
+    .filter((t) => !Number.isNaN(t));
+  const last = lastSynced.length > 0 ? new Date(Math.max(...lastSynced)) : null;
+  return (
+    <Text className="text-sm text-muted mt-1">
+      Sync: {synced} synced · {failed} failed · {pending} pending
+      {last ? ` · last synced ${formatDateTime(last)}` : ""}
+    </Text>
+  );
 }
 
 export default function IntegrationsScreen() {
@@ -51,11 +85,16 @@ export default function IntegrationsScreen() {
       { integration },
       {
         onSuccess: (result) => {
-          setTestResults((prev) => ({ ...prev, [integration]: result }));
+          setTestResults((prev) => ({ ...prev, [integration]: toTestConnectionResult(result) }));
           void refetch();
         },
         onError: (error) => {
-          Alert.alert("Test Failed", error.message || "Could not run the connection test.");
+          Alert.alert(
+            "Test Failed",
+            isNotImplementedError(error as { message?: string; data?: { code?: string } | null })
+              ? "Integrations API is not available on the running server yet — the backend router has not landed."
+              : error.message || "Could not run the connection test.",
+          );
         },
       },
     );
@@ -164,9 +203,10 @@ export default function IntegrationsScreen() {
                     Sync target: {entry.syncTarget}
                   </Text>
                 ) : null}
-                {entry?.lastSyncAt ? (
+                {entry?.lastTestAt ? (
                   <Text className="text-sm text-muted mt-1">
-                    Last sync: {formatDateTime(entry.lastSyncAt)}
+                    Last test: {formatDateTime(entry.lastTestAt)}
+                    {entry.lastTestStatus ? ` — ${entry.lastTestStatus}` : ""}
                   </Text>
                 ) : null}
                 {entry?.liveVerifiedAt ? (
@@ -179,6 +219,19 @@ export default function IntegrationsScreen() {
                     Last error: {entry.lastError}
                   </Text>
                 ) : null}
+                {entry && !entry.enabled ? (
+                  <Text className="text-sm mt-1" style={{ color: colors.warning }}>
+                    Disabled in integration settings.
+                  </Text>
+                ) : null}
+                {entry?.oauthConnected ? (
+                  <Text className="text-sm text-muted mt-1">
+                    OAuth account connected.
+                  </Text>
+                ) : null}
+                {(meta.id === "quickbooks" || meta.id === "google_calendar") && (
+                  <SyncSummary integration={meta.id} />
+                )}
 
                 <Text className="text-sm text-muted mt-3">
                   <Text className="font-semibold text-foreground">To connect: </Text>
