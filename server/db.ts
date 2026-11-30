@@ -101,6 +101,18 @@ import {
   jobCostEntries,
   InsertJobCostEntry,
   JobCostEntry,
+  integrationSettings,
+  InsertIntegrationSettings,
+  IntegrationSettings,
+  integrationTokens,
+  InsertIntegrationToken,
+  IntegrationToken,
+  integrationSyncState,
+  InsertIntegrationSyncState,
+  IntegrationSyncState,
+  messageDeliveries,
+  InsertMessageDelivery,
+  MessageDelivery,
 } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 import {
@@ -3423,4 +3435,245 @@ export async function getAllClientReviews(): Promise<ClientReview[]> {
   if (!db) return [];
 
   return db.select().from(clientReviews).orderBy(desc(clientReviews.createdAt), desc(clientReviews.id));
+}
+
+// ============ PHASE 7 — INTEGRATIONS (settings / tokens / sync state / message log) ============
+// Secrets live in env only. These functions persist ONLY non-secret admin
+// choices (integrationSettings), OAuth tokens (integrationTokens — DB-only,
+// never returned by a router), per-record sync state, and the provider
+// message-delivery log. Single-row getters return null, never undefined.
+
+export async function getIntegrationSettings(integration: string): Promise<IntegrationSettings | null> {
+  const db = await getDb();
+  if (!db) return null;
+
+  const rows = await db.select().from(integrationSettings).where(eq(integrationSettings.integration, integration)).limit(1);
+  return rows.length > 0 ? rows[0] : null;
+}
+
+export async function getAllIntegrationSettings(): Promise<IntegrationSettings[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db.select().from(integrationSettings).orderBy(integrationSettings.integration);
+}
+
+/** Upsert the non-secret settings for one integration. Never accepts secrets — see server/integrations/config.ts. */
+export async function upsertIntegrationSettings(
+  integration: string,
+  data: Omit<InsertIntegrationSettings, "integration">,
+): Promise<IntegrationSettings | null> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const existing = await getIntegrationSettings(integration);
+  if (existing) {
+    await db.update(integrationSettings).set(data).where(eq(integrationSettings.id, existing.id));
+  } else {
+    await db.insert(integrationSettings).values({ integration, ...data });
+  }
+  return getIntegrationSettings(integration);
+}
+
+export async function getIntegrationToken(integration: string): Promise<IntegrationToken | null> {
+  const db = await getDb();
+  if (!db) return null;
+
+  const rows = await db.select().from(integrationTokens).where(eq(integrationTokens.integration, integration)).limit(1);
+  return rows.length > 0 ? rows[0] : null;
+}
+
+export async function upsertIntegrationToken(
+  integration: string,
+  data: Omit<InsertIntegrationToken, "integration">,
+): Promise<void> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const existing = await getIntegrationToken(integration);
+  if (existing) {
+    await db.update(integrationTokens).set(data).where(eq(integrationTokens.id, existing.id));
+  } else {
+    await db.insert(integrationTokens).values({ integration, ...data });
+  }
+}
+
+export async function deleteIntegrationToken(integration: string): Promise<void> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.delete(integrationTokens).where(eq(integrationTokens.integration, integration));
+}
+
+export async function getSyncState(
+  integration: string,
+  entityType: string,
+  entityId: number,
+): Promise<IntegrationSyncState | null> {
+  const db = await getDb();
+  if (!db) return null;
+
+  const rows = await db
+    .select()
+    .from(integrationSyncState)
+    .where(
+      and(
+        eq(integrationSyncState.integration, integration),
+        eq(integrationSyncState.entityType, entityType),
+        eq(integrationSyncState.entityId, entityId),
+      ),
+    )
+    .limit(1);
+  return rows.length > 0 ? rows[0] : null;
+}
+
+export async function listSyncStates(integration?: string): Promise<IntegrationSyncState[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  if (integration) {
+    return db
+      .select()
+      .from(integrationSyncState)
+      .where(eq(integrationSyncState.integration, integration))
+      .orderBy(desc(integrationSyncState.updatedAt));
+  }
+  return db.select().from(integrationSyncState).orderBy(desc(integrationSyncState.updatedAt));
+}
+
+/** Upsert one sync-state row, bumping attempts and stamping lastSyncedAt only on a successful sync. */
+export async function upsertSyncState(
+  integration: string,
+  entityType: string,
+  entityId: number,
+  patch: { providerId?: string | null; status: "pending" | "synced" | "failed"; lastError?: string | null },
+): Promise<IntegrationSyncState | null> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const existing = await getSyncState(integration, entityType, entityId);
+  const attempts = (existing?.attempts ?? 0) + 1;
+  if (existing) {
+    await db
+      .update(integrationSyncState)
+      .set({
+        ...patch,
+        attempts,
+        ...(patch.status === "synced" ? { lastSyncedAt: new Date() } : {}),
+      })
+      .where(eq(integrationSyncState.id, existing.id));
+  } else {
+    await db.insert(integrationSyncState).values({
+      integration,
+      entityType,
+      entityId,
+      providerId: patch.providerId ?? null,
+      status: patch.status,
+      lastError: patch.lastError ?? null,
+      attempts,
+      ...(patch.status === "synced" ? { lastSyncedAt: new Date() } : {}),
+    });
+  }
+  return getSyncState(integration, entityType, entityId);
+}
+
+export async function createMessageDelivery(data: InsertMessageDelivery): Promise<number> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const result = await db.insert(messageDeliveries).values(data);
+  return result[0].insertId;
+}
+
+export async function getMessageDeliveryById(id: number): Promise<MessageDelivery | null> {
+  const db = await getDb();
+  if (!db) return null;
+
+  const rows = await db.select().from(messageDeliveries).where(eq(messageDeliveries.id, id)).limit(1);
+  return rows.length > 0 ? rows[0] : null;
+}
+
+export async function getMessageDeliveryByProviderId(providerMessageId: string): Promise<MessageDelivery | null> {
+  const db = await getDb();
+  if (!db) return null;
+
+  const rows = await db
+    .select()
+    .from(messageDeliveries)
+    .where(eq(messageDeliveries.providerMessageId, providerMessageId))
+    .limit(1);
+  return rows.length > 0 ? rows[0] : null;
+}
+
+export async function listMessageDeliveries(filter?: {
+  channel?: "email" | "sms";
+  clientId?: number;
+  relatedType?: string;
+  relatedId?: number;
+}): Promise<MessageDelivery[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  const conditions = [];
+  if (filter?.channel) conditions.push(eq(messageDeliveries.channel, filter.channel));
+  if (filter?.clientId !== undefined) conditions.push(eq(messageDeliveries.clientId, filter.clientId));
+  if (filter?.relatedType) conditions.push(eq(messageDeliveries.relatedType, filter.relatedType));
+  if (filter?.relatedId !== undefined) conditions.push(eq(messageDeliveries.relatedId, filter.relatedId));
+  const query = db.select().from(messageDeliveries);
+  if (conditions.length > 0) {
+    return query.where(and(...conditions)).orderBy(desc(messageDeliveries.createdAt), desc(messageDeliveries.id));
+  }
+  return query.orderBy(desc(messageDeliveries.createdAt), desc(messageDeliveries.id));
+}
+
+export async function updateMessageDeliveryStatus(
+  id: number,
+  patch: { status: "queued" | "sent" | "delivered" | "failed"; providerMessageId?: string | null; error?: string | null },
+): Promise<MessageDelivery | null> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.update(messageDeliveries).set(patch).where(eq(messageDeliveries.id, id));
+  return getMessageDeliveryById(id);
+}
+
+/** Queued invoice-reminder deliveries that have never been sent (for the scheduler's provider pass). */
+export async function getQueuedReminderDeliveries(): Promise<import("../drizzle/schema").InvoiceDelivery[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db
+    .select()
+    .from(invoiceDeliveries)
+    .where(and(eq(invoiceDeliveries.type, "reminder"), eq(invoiceDeliveries.status, "queued")))
+    .orderBy(invoiceDeliveries.createdAt);
+}
+
+/** Mark one invoice delivery sent/failed (Phase 7 provider pass). Never overwrites a sent row with queued. */
+export async function updateInvoiceDeliveryStatus(
+  id: number,
+  patch: { status: "queued" | "sent" | "failed"; sentAt?: Date | null; error?: string | null; note?: string | null },
+): Promise<void> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.update(invoiceDeliveries).set(patch).where(eq(invoiceDeliveries.id, id));
+}
+
+/** Find a client by phone number (digits-only match, for inbound SMS). Returns null when no match. */
+export async function getClientByPhone(phone: string): Promise<import("../drizzle/schema").Client | null> {
+  const db = await getDb();
+  if (!db) return null;
+
+  const digits = phone.replace(/\D/g, "");
+  const needle = digits.length === 11 && digits.startsWith("1") ? digits.slice(1) : digits;
+  if (needle.length < 10) return null;
+  const all = await db.select().from(clients);
+  for (const client of all) {
+    if (!client.phone) continue;
+    const c = client.phone.replace(/\D/g, "");
+    const cNorm = c.length === 11 && c.startsWith("1") ? c.slice(1) : c;
+    if (cNorm === needle) return client;
+  }
+  return null;
 }

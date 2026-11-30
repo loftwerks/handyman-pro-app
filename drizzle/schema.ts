@@ -809,3 +809,117 @@ export const estimateTemplates = mysqlTable("estimateTemplates", {
 
 export type EstimateTemplate = typeof estimateTemplates.$inferSelect;
 export type InsertEstimateTemplate = typeof estimateTemplates.$inferInsert;
+
+/**
+ * Phase 7 — integrations.
+ *
+ * Secrets (API keys, OAuth client secrets, tokens) live ONLY in process
+ * env or, for OAuth refresh tokens, in `integrationTokens` — never in
+ * `integrationSettings` and never committed. `integrationSettings` holds
+ * the non-secret admin choices (enabled, sender identity, reminder lead
+ * times, calendar id). Status is DERIVED, never stored as a claim:
+ * "connected" is only ever reported after a successful live probe
+ * (see server/integrations/service.ts); the stored lastTest* fields are
+ * the audit trail of the most recent probe.
+ */
+export const integrationSettings = mysqlTable("integrationSettings", {
+  id: int("id").autoincrement().primaryKey(),
+  /** One row per integration: quickbooks | google_calendar | twilio | sendgrid | google_maps. */
+  integration: varchar("integration", { length: 50 }).notNull().unique(),
+  enabled: boolean("enabled").default(true).notNull(),
+  senderName: varchar("senderName", { length: 255 }),
+  senderEmail: varchar("senderEmail", { length: 320 }),
+  senderPhone: varchar("senderPhone", { length: 20 }),
+  /** Hours before an appointment the reminder goes out (default 24). */
+  reminderLeadHours: int("reminderLeadHours"),
+  /** Non-secret provider config as JSON, e.g. { calendarId, realmId }. */
+  configJson: json("configJson").$type<Record<string, string>>(),
+  lastTestAt: timestamp("lastTestAt"),
+  /** "ok" | "failed" | null (never probed). */
+  lastTestStatus: varchar("lastTestStatus", { length: 20 }),
+  lastTestError: text("lastTestError"),
+  /** Last time a live probe SUCCEEDED (the only basis for "live verified"). */
+  liveVerifiedAt: timestamp("liveVerifiedAt"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type IntegrationSettings = typeof integrationSettings.$inferSelect;
+export type InsertIntegrationSettings = typeof integrationSettings.$inferInsert;
+
+/** OAuth tokens for QuickBooks / Google. Refresh tokens are secrets: DB-only, never logged or returned by any router. */
+export const integrationTokens = mysqlTable("integrationTokens", {
+  id: int("id").autoincrement().primaryKey(),
+  integration: varchar("integration", { length: 50 }).notNull().unique(),
+  accessToken: text("accessToken").notNull(),
+  refreshToken: text("refreshToken"),
+  tokenType: varchar("tokenType", { length: 50 }),
+  expiresAt: timestamp("expiresAt"),
+  scope: text("scope"),
+  /** QuickBooks company (realm) id, when known. */
+  realmId: varchar("realmId", { length: 100 }),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type IntegrationToken = typeof integrationTokens.$inferSelect;
+export type InsertIntegrationToken = typeof integrationTokens.$inferInsert;
+
+/**
+ * Per-record sync state with an external provider (QuickBooks first;
+ * the same shape serves any future provider). One row per
+ * (integration, entityType, entityId). `providerId` is the id on the
+ * provider side (e.g. the QuickBooks Invoice Id); `status` tracks the
+ * last attempt honestly — a failed sync stays "failed" with the error
+ * until a later attempt succeeds.
+ */
+export const integrationSyncState = mysqlTable(
+  "integrationSyncState",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    integration: varchar("integration", { length: 50 }).notNull(),
+    entityType: varchar("entityType", { length: 50 }).notNull(),
+    entityId: int("entityId").notNull(),
+    providerId: varchar("providerId", { length: 100 }),
+    status: mysqlEnum("status", ["pending", "synced", "failed"]).default("pending").notNull(),
+    lastError: text("lastError"),
+    attempts: int("attempts").default(0).notNull(),
+    lastSyncedAt: timestamp("lastSyncedAt"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [uniqueIndex("integrationSyncState_unique").on(table.integration, table.entityType, table.entityId)],
+);
+
+export type IntegrationSyncState = typeof integrationSyncState.$inferSelect;
+export type InsertIntegrationSyncState = typeof integrationSyncState.$inferInsert;
+
+/**
+ * Delivery-attempt log for provider messages (email via SendGrid, SMS
+ * via Twilio). One row per attempt — re-sends add rows, never overwrite.
+ * `invoiceDeliveries` stays the invoice-email queue/history; this table
+ * is the provider-level log with the provider's message id so Twilio
+ * delivery-status webhooks can update a row from "sent" to "delivered"
+ * (or "failed"). Inbound SMS also lands here (direction "inbound") and
+ * is mirrored to clientCommunications on the matched client record.
+ */
+export const messageDeliveries = mysqlTable("messageDeliveries", {
+  id: int("id").autoincrement().primaryKey(),
+  channel: mysqlEnum("channel", ["email", "sms"]).notNull(),
+  direction: mysqlEnum("direction", ["outbound", "inbound"]).default("outbound").notNull(),
+  clientId: int("clientId").references(() => clients.id, { onDelete: "cascade" }),
+  relatedType: varchar("relatedType", { length: 50 }),
+  relatedId: int("relatedId"),
+  provider: varchar("provider", { length: 50 }).notNull(),
+  providerMessageId: varchar("providerMessageId", { length: 100 }),
+  status: mysqlEnum("status", ["queued", "sent", "delivered", "failed"]).default("queued").notNull(),
+  recipient: varchar("recipient", { length: 320 }),
+  subject: varchar("subject", { length: 255 }),
+  body: text("body").notNull(),
+  error: text("error"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type MessageDelivery = typeof messageDeliveries.$inferSelect;
+export type InsertMessageDelivery = typeof messageDeliveries.$inferInsert;
