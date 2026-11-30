@@ -118,6 +118,41 @@ describe.skipIf(!hasDb)("Phase 7 live (real dev DB)", () => {
     expect(all.map((s) => s.integration)).toContain("sendgrid");
   });
 
+  it("configJson round-trips as a parsed object (not a JSON string)", async () => {
+    const caller = appRouter.createCaller(makeStaffCtx());
+    // The QuickBooks item override and the Calendar id override are the
+    // two live consumers of configJson (service.ts:439,511). Drizzle/mysql2
+    // returns json() columns as JSON *strings*, so before the fix the
+    // getter returned the raw string: `config?.qbItemId` always fell back
+    // to "1" and `config?.calendarId` always fell back to null. Mocked-db
+    // tests return objects from the mock, so only this live test catches it.
+    const updatedQb = await caller.integrations.updateSettings({
+      integration: "quickbooks",
+      settings: { config: { qbItemId: "42" } },
+    });
+    expect(typeof updatedQb.config).toBe("object");
+    expect(updatedQb.config).not.toBeNull();
+    expect(updatedQb.config?.qbItemId).toBe("42");
+
+    const readQb = await caller.integrations.getSettings({ integration: "quickbooks" });
+    expect(typeof readQb.config).toBe("object");
+    expect(readQb.config?.qbItemId).toBe("42");
+
+    const updatedCal = await caller.integrations.updateSettings({
+      integration: "google_calendar",
+      settings: { config: { calendarId: "primary" } },
+    });
+    expect(updatedCal.config?.calendarId).toBe("primary");
+
+    // DB-level getters normalize too (getAll included).
+    const dbRow = await db.getIntegrationSettings("google_calendar");
+    expect(typeof dbRow?.configJson).toBe("object");
+    expect(dbRow?.configJson?.calendarId).toBe("primary");
+    const all = await db.getAllIntegrationSettings();
+    const calRow = all.find((s) => s.integration === "google_calendar");
+    expect(calRow?.configJson?.calendarId).toBe("primary");
+  });
+
   it("sync state transitions pending -> synced -> failed, attempts increment", async () => {
     const missing = await db.getSyncState("quickbooks", "invoice", 999999);
     expect(missing).toBeNull();

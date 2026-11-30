@@ -3443,19 +3443,50 @@ export async function getAllClientReviews(): Promise<ClientReview[]> {
 // never returned by a router), per-record sync state, and the provider
 // message-delivery log. Single-row getters return null, never undefined.
 
+/**
+ * Parse a stored integration-config value into an object.
+ *
+ * REPO QUIRK (see parseEstimateLineItems): Drizzle/mysql2 returns `json()`
+ * columns as JSON *strings*, not parsed values — `integrationSettings.configJson`
+ * arrives as a string. Every read of integration settings must go through
+ * normalizeIntegrationSettingsRow; without it `config?.qbItemId` always fell
+ * back to "1" and `config?.calendarId` always fell back to null. Invalid JSON
+ * never throws — it falls back to null.
+ */
+function parseIntegrationConfigJson(value: unknown): Record<string, string> | null {
+  if (value == null) return null;
+  if (typeof value === "object" && !Array.isArray(value)) return value as Record<string, string>;
+  if (typeof value === "string" && value.trim() !== "") {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as Record<string, string>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function normalizeIntegrationSettingsRow(row: IntegrationSettings): IntegrationSettings {
+  return { ...row, configJson: parseIntegrationConfigJson(row.configJson) };
+}
+
 export async function getIntegrationSettings(integration: string): Promise<IntegrationSettings | null> {
   const db = await getDb();
   if (!db) return null;
 
   const rows = await db.select().from(integrationSettings).where(eq(integrationSettings.integration, integration)).limit(1);
-  return rows.length > 0 ? rows[0] : null;
+  return rows.length > 0 ? normalizeIntegrationSettingsRow(rows[0]) : null;
 }
 
 export async function getAllIntegrationSettings(): Promise<IntegrationSettings[]> {
   const db = await getDb();
   if (!db) return [];
 
-  return db.select().from(integrationSettings).orderBy(integrationSettings.integration);
+  const rows = await db.select().from(integrationSettings).orderBy(integrationSettings.integration);
+  return rows.map(normalizeIntegrationSettingsRow);
 }
 
 /** Upsert the non-secret settings for one integration. Never accepts secrets — see server/integrations/config.ts. */
