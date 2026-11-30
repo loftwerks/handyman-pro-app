@@ -8,6 +8,7 @@ import { sdk } from "./_core/sdk";
 import { systemRouter } from "./_core/systemRouter";
 import { portalRouter } from "./portalRouter";
 import { adminProcedure, protectedProcedure, publicProcedure, router } from "./_core/trpc";
+import { ctxBusinessId, isBusinessAdmin } from "./tenancy";
 import * as db from "./db";
 import {
   assertEstimateTransition,
@@ -184,8 +185,8 @@ function estimateDbFields(input: {
   return out;
 }
 
-async function getEstimateOrThrow(id: number) {
-  const estimate = await db.getEstimateById(id);
+async function getEstimateOrThrow(businessId: number, id: number) {
+  const estimate = await db.getEstimateById(businessId, id);
   if (!estimate) throw new TRPCError({ code: "NOT_FOUND", message: "Estimate not found" });
   return estimate;
 }
@@ -205,6 +206,7 @@ async function getEstimateOrThrow(id: number) {
  * template never breaks because one item was deactivated.
  */
 async function resolvePriceBookPrices(
+  businessId: number,
   items: EstimateLineItem[],
   opts: { strict: boolean },
 ): Promise<EstimateLineItem[]> {
@@ -214,7 +216,7 @@ async function resolvePriceBookPrices(
       out.push(item);
       continue;
     }
-    const pb = await db.getPriceBookItemById(item.priceBookItemId);
+    const pb = await db.getPriceBookItemById(businessId, item.priceBookItemId);
     if (!pb || !pb.active) {
       if (opts.strict) {
         throw new TRPCError({
@@ -268,8 +270,8 @@ function assertDateRange(input: {
 }
 
 /** Business timezone for reports (businessSettings, default America/New_York). */
-async function getReportTimezone(): Promise<string> {
-  const settings = await db.getBusinessSettings();
+async function getReportTimezone(businessId: number): Promise<string> {
+  const settings = await db.getBusinessSettings(businessId);
   return settings?.timezone ?? "America/New_York";
 }
 
@@ -277,15 +279,15 @@ async function getReportTimezone(): Promise<string> {
  * Job-origin maps for jobsBySource: leads linked to jobs, estimates
  * converted into jobs, recurring instances that generated jobs.
  */
-async function getJobSourceMaps(): Promise<{
+async function getJobSourceMaps(businessId: number): Promise<{
   leadSourceByJobId: Map<number, string>;
   convertedJobIds: Set<number>;
   recurringJobIds: Set<number>;
 }> {
   const [allLeads, allEstimates, instances] = await Promise.all([
-    db.getLeads(),
-    db.getEstimates(),
-    db.getRecurringServiceInstances(),
+    db.getLeads(businessId),
+    db.getEstimates(businessId),
+    db.getRecurringServiceInstances(businessId),
   ]);
   return {
     leadSourceByJobId: new Map(
@@ -307,17 +309,17 @@ async function getJobSourceMaps(): Promise<{
 }
 
 /** Technician record id linked to the calling staff user (via technicians.userId), or null. */
-async function getOwnTechnicianId(user: User): Promise<number | null> {
+async function getOwnTechnicianId(businessId: number, user: User): Promise<number | null> {
   if (user.role !== "technician") return null;
-  const tech = await db.getTechnicianByUserId(user.id);
+  const tech = await db.getTechnicianByUserId(businessId, user.id);
   return tech ? tech.id : null;
 }
 
 // ---------- Phase 3 — field operations helpers ----------
 
 /** Load a job or throw NOT_FOUND. */
-async function getJobOrThrow(jobId: number) {
-  const job = await db.getServiceRequestById(jobId);
+async function getJobOrThrow(businessId: number, jobId: number) {
+  const job = await db.getServiceRequestById(businessId, jobId);
   if (!job) throw new TRPCError({ code: "NOT_FOUND", message: "Service request not found" });
   return job;
 }
@@ -328,9 +330,9 @@ async function getJobOrThrow(jobId: number) {
  * assigned to their own technician record.
  */
 async function getJobReadableByStaff(ctx: { user: User }, jobId: number) {
-  const job = await getJobOrThrow(jobId);
+  const job = await getJobOrThrow(ctxBusinessId(ctx), jobId);
   if (ctx.user.role === "technician") {
-    const techId = await getOwnTechnicianId(ctx.user);
+    const techId = await getOwnTechnicianId(ctxBusinessId(ctx), ctx.user);
     if (techId === null || job.technicianId !== techId) forbidden();
   }
   return job;
@@ -342,10 +344,10 @@ async function getJobReadableByStaff(ctx: { user: User }, jobId: number) {
  * any other role is forbidden.
  */
 async function getJobWritableByStaff(ctx: { user: User }, jobId: number) {
-  const job = await getJobOrThrow(jobId);
-  if (ctx.user.role === "admin") return job;
+  const job = await getJobOrThrow(ctxBusinessId(ctx), jobId);
+  if (isBusinessAdmin(ctx.user)) return job;
   if (ctx.user.role !== "technician") forbidden();
-  const techId = await getOwnTechnicianId(ctx.user);
+  const techId = await getOwnTechnicianId(ctxBusinessId(ctx), ctx.user);
   if (techId === null || job.technicianId !== techId) forbidden();
   return job;
 }
@@ -358,15 +360,15 @@ async function getJobWritableByStaff(ctx: { user: User }, jobId: number) {
  * calls (seed, scheduler, tests) bypass it deliberately — the gate is a
  * router-level business rule, not a DB constraint.
  */
-async function assertCompletionReady(jobId: number): Promise<void> {
-  const undone = await db.getIncompleteRequiredChecklistItems(jobId);
+async function assertCompletionReady(businessId: number, jobId: number): Promise<void> {
+  const undone = await db.getIncompleteRequiredChecklistItems(businessId, jobId);
   if (undone.length > 0) {
     throw new TRPCError({
       code: "BAD_REQUEST",
       message: `Cannot complete job: ${undone.length} required checklist item(s) are not done (${undone.map((item) => item.label).join(", ")})`,
     });
   }
-  const signature = await db.getJobSignatureByJobId(jobId);
+  const signature = await db.getJobSignatureByJobId(businessId, jobId);
   if (!signature) {
     throw new TRPCError({
       code: "BAD_REQUEST",
@@ -378,8 +380,8 @@ async function assertCompletionReady(jobId: number): Promise<void> {
 // ---------- Phase 4 — scheduling helpers ----------
 
 /** Business timezone + working hours, with the documented defaults. */
-async function getSchedulingSettings(): Promise<{ timezone: string; workingHoursStart: string; workingHoursEnd: string }> {
-  const settings = await db.getBusinessSettings();
+async function getSchedulingSettings(businessId: number): Promise<{ timezone: string; workingHoursStart: string; workingHoursEnd: string }> {
+  const settings = await db.getBusinessSettings(businessId);
   return {
     timezone: settings?.timezone ?? "America/New_York",
     workingHoursStart: settings?.workingHoursStart ?? "08:00",
@@ -430,6 +432,7 @@ function warningsMessage(warnings: ScheduleWarning[]): string {
  * re-sends with acknowledgeWarnings:true after the user confirms.
  */
 async function assertPlacementOk(args: {
+  businessId: number;
   technicianId: number | null | undefined;
   date: string | null | undefined;
   startTime: string | null | undefined;
@@ -442,11 +445,11 @@ async function assertPlacementOk(args: {
   if (!technicianId || !date || !startTime || !endTime) return;
   assertValidTimeRange(startTime, endTime);
 
-  const { timezone, workingHoursStart, workingHoursEnd } = await getSchedulingSettings();
+  const { timezone, workingHoursStart, workingHoursEnd } = await getSchedulingSettings(args.businessId);
   const window = dayWindowInZone(date, timezone);
   const [jobs, slots] = await Promise.all([
-    db.getServiceRequestsInRange(window.start, window.end, technicianId),
-    db.getScheduleSlots({ technicianId, startDate: window.start, endDate: window.end }),
+    db.getServiceRequestsInRange(args.businessId, window.start, window.end, technicianId),
+    db.getScheduleSlots(args.businessId, { technicianId, startDate: window.start, endDate: window.end }),
   ]);
   const warnings = checkConflicts({
     date,
@@ -474,7 +477,7 @@ function jobDateKey(job: { scheduledDate?: Date | string | null }, timezone: str
 }
 
 /** Enrich a job row with its client (name/phone) for queue + board views. */
-async function withClient(job: {
+async function withClient(businessId: number, job: {
   id: number;
   clientId: number;
   title: string;
@@ -487,7 +490,7 @@ async function withClient(job: {
   address: string | null;
   createdAt: Date;
 }) {
-  const client = await db.getClientById(job.clientId);
+  const client = await db.getClientById(businessId, job.clientId);
   return {
     id: job.id,
     clientId: job.clientId,
@@ -525,18 +528,19 @@ async function recordTimeEntry(
   input: { jobId: number; note?: string | null },
   type: TimeAction,
 ) {
-  const job = await getJobOrThrow(input.jobId);
+  const bid = ctxBusinessId(ctx);
+  const job = await getJobOrThrow(bid, input.jobId);
   let technicianId: number | null;
-  if (ctx.user.role === "admin") {
+  if (isBusinessAdmin(ctx.user)) {
     technicianId = job.technicianId ?? null;
   } else if (ctx.user.role === "technician") {
-    const ownId = await getOwnTechnicianId(ctx.user);
+    const ownId = await getOwnTechnicianId(bid, ctx.user);
     if (ownId === null || job.technicianId !== ownId) forbidden();
     technicianId = ownId;
   } else {
     forbidden();
   }
-  const entries = await db.getJobTimeEntries(input.jobId);
+  const entries = await db.getJobTimeEntries(bid, input.jobId);
   const state = deriveClockState(entries);
   const allowedFrom: Record<TimeAction, ClockState[]> = {
     clock_in: ["not_started", "clocked_out"],
@@ -551,7 +555,7 @@ async function recordTimeEntry(
     });
   }
   const now = new Date();
-  const id = await db.createJobTimeEntry({
+  const id = await db.createJobTimeEntry({ businessId: bid,
     jobId: input.jobId,
     technicianId,
     type,
@@ -561,10 +565,10 @@ async function recordTimeEntry(
   // First clock-in ever stamps the job's actual start; clock-out stamps
   // the actual end (re-clocking after a clock-out does not move the start).
   if (type === "clock_in" && !entries.some((entry) => entry.type === "clock_in")) {
-    await db.updateServiceRequest(input.jobId, { actualStartTime: now });
+    await db.updateServiceRequest(bid, input.jobId, { actualStartTime: now });
   }
   if (type === "clock_out") {
-    await db.updateServiceRequest(input.jobId, { actualEndTime: now });
+    await db.updateServiceRequest(bid, input.jobId, { actualEndTime: now });
   }
   return {
     id,
@@ -579,9 +583,9 @@ async function recordTimeEntry(
 type NotificationRecipient = { recipientType: "technician" | "client" | "admin"; recipientId: number };
 
 /** The notification recipient identity a non-admin caller may act as. Admins are unscoped (null). */
-async function resolveOwnRecipient(user: User): Promise<NotificationRecipient> {
+async function resolveOwnRecipient(businessId: number, user: User): Promise<NotificationRecipient> {
   if (user.role === "technician") {
-    const techId = await getOwnTechnicianId(user);
+    const techId = await getOwnTechnicianId(businessId, user);
     return { recipientType: "technician", recipientId: techId ?? -1 };
   }
   return { recipientType: "admin", recipientId: user.id };
@@ -629,11 +633,11 @@ export const appRouter = router({
 
   // Dashboard
   dashboard: router({
-    stats: protectedProcedure.query(() => db.getDashboardStats()),
+    stats: protectedProcedure.query(({ ctx }) => db.getDashboardStats(ctxBusinessId(ctx))),
     todayJobs: protectedProcedure.query(async ({ ctx }) => {
-      const jobs = await db.getServiceRequestsByDate(new Date());
+      const jobs = await db.getServiceRequestsByDate(ctxBusinessId(ctx), new Date());
       if (ctx.user.role === "technician") {
-        const techId = await getOwnTechnicianId(ctx.user);
+        const techId = await getOwnTechnicianId(ctxBusinessId(ctx), ctx.user);
         return jobs.filter((job) => job.technicianId === techId);
       }
       return jobs;
@@ -646,7 +650,7 @@ export const appRouter = router({
      * is untouched (its period totals stay as they are).
      */
     overview: protectedProcedure.query(async ({ ctx }) => {
-      const timezone = await getReportTimezone();
+      const timezone = await getReportTimezone(ctxBusinessId(ctx));
       const now = new Date();
       const todayKey = dateKeyInZone(now, timezone);
       const [year, month] = todayKey.split("-").map(Number);
@@ -660,9 +664,9 @@ export const appRouter = router({
       const thisMonth = monthRange(year, month);
       const lastMonth = month === 1 ? monthRange(year - 1, 12) : monthRange(year, month - 1);
       const [invoices, overdue, unanswered] = await Promise.all([
-        db.getInvoices(),
-        db.getOverdueInvoices(),
-        db.getUnansweredEstimates(),
+        db.getInvoices(ctxBusinessId(ctx)),
+        db.getOverdueInvoices(ctxBusinessId(ctx)),
+        db.getUnansweredEstimates(ctxBusinessId(ctx)),
       ]);
       const thisMonthRevenue = revenueByPeriod(invoices, thisMonth.startDate, thisMonth.endDate, timezone);
       const lastMonthRevenue = revenueByPeriod(invoices, lastMonth.startDate, lastMonth.endDate, timezone);
@@ -672,12 +676,12 @@ export const appRouter = router({
         0,
       );
       const window = dayWindowInZone(todayKey, timezone);
-      let todayJobsRaw = await db.getServiceRequestsInRange(window.start, window.end);
+      let todayJobsRaw = await db.getServiceRequestsInRange(ctxBusinessId(ctx), window.start, window.end);
       if (ctx.user.role === "technician") {
-        const techId = await getOwnTechnicianId(ctx.user);
+        const techId = await getOwnTechnicianId(ctxBusinessId(ctx), ctx.user);
         todayJobsRaw = todayJobsRaw.filter((job) => job.technicianId === techId);
       }
-      const todayJobs = await Promise.all(todayJobsRaw.map((job) => withClient(job)));
+      const todayJobs = await Promise.all(todayJobsRaw.map((job) => withClient(ctxBusinessId(ctx), job)));
       const thisCents = Math.round(Number(thisMonthRevenue.revenue) * 100);
       const lastCents = Math.round(Number(lastMonthRevenue.revenue) * 100);
       return {
@@ -700,11 +704,11 @@ export const appRouter = router({
   clients: router({
     list: protectedProcedure
       .input(z.object({ search: z.string().optional() }).optional())
-      .query(({ input }) => db.getClients(input?.search)),
+      .query(({ ctx, input }) => db.getClients(ctxBusinessId(ctx), input?.search)),
 
-    get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ input }) => {
+    get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ ctx, input }) => {
       // Null, never undefined, for a missing client (Phase 3 lesson).
-      return (await db.getClientById(input.id)) ?? null;
+      return (await db.getClientById(ctxBusinessId(ctx), input.id)) ?? null;
     }),
 
     create: adminProcedure
@@ -722,7 +726,7 @@ export const appRouter = router({
           segment: z.string().max(50).optional().nullable(),
         })
       )
-      .mutation(({ input }) => db.createClient(input)),
+      .mutation(({ ctx, input }) => db.createClient({ ...input, businessId: ctxBusinessId(ctx) })),
 
     update: adminProcedure
       .input(
@@ -739,12 +743,12 @@ export const appRouter = router({
           segment: z.string().max(50).optional().nullable(),
         })
       )
-      .mutation(({ input }) => {
+      .mutation(({ ctx, input }) => {
         const { id, ...data } = input;
-        return db.updateClient(id, data);
+        return db.updateClient(ctxBusinessId(ctx), id, data);
       }),
 
-    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteClient(input.id)),
+    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ ctx, input }) => db.deleteClient(ctxBusinessId(ctx), input.id)),
 
     // --- Phase 5 (CRM): the full client record in ONE call. ---
     // client + properties + tags + notes + jobs + estimates + invoices
@@ -753,8 +757,8 @@ export const appRouter = router({
     // (the client screen types the result as a non-null detail object).
     detail: protectedProcedure
       .input(z.object({ id: z.number() }))
-      .query(async ({ input }) => {
-        const detail = await db.getClientDetail(input.id);
+      .query(async ({ ctx, input }) => {
+        const detail = await db.getClientDetail(ctxBusinessId(ctx), input.id);
         if (!detail) throw new TRPCError({ code: "NOT_FOUND", message: "Client not found" });
         return detail;
       }),
@@ -776,8 +780,8 @@ export const appRouter = router({
           isPrimary: z.boolean().optional(),
         })
       )
-      .mutation(({ input }) =>
-        db.createClientProperty({ ...input, label: input.label ?? input.address }),
+      .mutation(({ ctx, input }) =>
+        db.createClientProperty({ businessId: ctxBusinessId(ctx), ...input, label: input.label ?? input.address }),
       ),
 
     updateProperty: adminProcedure
@@ -793,44 +797,44 @@ export const appRouter = router({
           isPrimary: z.boolean().optional(),
         })
       )
-      .mutation(({ input }) => {
+      .mutation(({ ctx, input }) => {
         const { id, ...data } = input;
-        return db.updateClientProperty(id, data);
+        return db.updateClientProperty(ctxBusinessId(ctx), id, data);
       }),
 
     deleteProperty: adminProcedure
       .input(z.object({ id: z.number() }))
-      .mutation(({ input }) => db.deleteClientProperty(input.id)),
+      .mutation(({ ctx, input }) => db.deleteClientProperty(ctxBusinessId(ctx), input.id)),
 
     // --- Phase 5 (CRM): tags + notes + segment ---
-    tags: protectedProcedure.query(() => db.getClientTags()),
+    tags: protectedProcedure.query(({ ctx }) => db.getClientTags(ctxBusinessId(ctx))),
 
     createTag: adminProcedure
       .input(z.object({ name: z.string().min(1).max(100), color: z.string().max(20).optional().nullable() }))
-      .mutation(({ input }) => db.createClientTag(input)),
+      .mutation(({ ctx, input }) => db.createClientTag({ ...input, businessId: ctxBusinessId(ctx) })),
 
     addTag: adminProcedure
       .input(z.object({ clientId: z.number(), tagId: z.number() }))
-      .mutation(({ input }) => db.addClientTag(input.clientId, input.tagId)),
+      .mutation(({ ctx, input }) => db.addClientTag(ctxBusinessId(ctx), input.clientId, input.tagId)),
 
     removeTag: adminProcedure
       .input(z.object({ clientId: z.number(), tagId: z.number() }))
-      .mutation(({ input }) => db.removeClientTag(input.clientId, input.tagId)),
+      .mutation(({ ctx, input }) => db.removeClientTag(ctxBusinessId(ctx), input.clientId, input.tagId)),
 
     addNote: adminProcedure
       .input(z.object({ clientId: z.number(), body: z.string().trim().min(1).max(5000) }))
-      .mutation(({ ctx, input }) => db.createClientNote({ ...input, authorUserId: ctx.user.id })),
+      .mutation(({ ctx, input }) => db.createClientNote({ businessId: ctxBusinessId(ctx), ...input, authorUserId: ctx.user.id })),
 
     setSegment: adminProcedure
       .input(z.object({ id: z.number(), segment: z.string().max(50).nullable() }))
-      .mutation(({ input }) => db.updateClient(input.id, { segment: input.segment })),
+      .mutation(({ ctx, input }) => db.updateClient(ctxBusinessId(ctx), input.id, { segment: input.segment })),
 
     // --- Phase 5 (CRM): client list import / export ---
     // Export returns { csv }. Import validates every row, skips
     // duplicates by email, and never crashes on a bad row — bad rows
     // are reported in `errors` with their line number.
-    exportCsv: adminProcedure.query(async () => {
-      const list = await db.getClients();
+    exportCsv: adminProcedure.query(async ({ ctx }) => {
+      const list = await db.getClients(ctxBusinessId(ctx));
       return {
         csv: clientsToCsv(
           list.map((c) => ({
@@ -850,7 +854,7 @@ export const appRouter = router({
 
     importCsv: adminProcedure
       .input(z.object({ csv: z.string().min(1).max(1_000_000) }))
-      .mutation(async ({ input }) => {
+      .mutation(async ({ ctx, input }) => {
         const { rows, errors } = parseClientCsv(input.csv);
         let created = 0;
         // Rows rejected at parse time count as skipped too.
@@ -866,14 +870,13 @@ export const appRouter = router({
                 continue;
               }
               seenEmails.add(key);
-              const existing = await db.getClientByEmail(row.email);
+              const existing = await db.getClientByEmail(ctxBusinessId(ctx), row.email);
               if (existing) {
                 skipped++;
                 continue;
               }
             }
-            await db.createClient({
-              name: row.name,
+            await db.createClient({ businessId: ctxBusinessId(ctx), name: row.name,
               email: row.email,
               phone: row.phone,
               address: row.address,
@@ -903,11 +906,11 @@ export const appRouter = router({
           })
           .optional()
       )
-      .query(({ input }) => db.getLeadRows(input?.status)),
+      .query(({ ctx, input }) => db.getLeadRows(ctxBusinessId(ctx), input?.status)),
 
     get: protectedProcedure
       .input(z.object({ id: z.number() }))
-      .query(({ input }) => db.getLeadRowById(input.id)),
+      .query(({ ctx, input }) => db.getLeadRowById(ctxBusinessId(ctx), input.id)),
 
     create: protectedProcedure
       .input(
@@ -930,14 +933,13 @@ export const appRouter = router({
           preferredTimeWindow: z.string().max(50).optional().nullable(),
         })
       )
-      .mutation(async ({ input }) => {
+      .mutation(async ({ ctx, input }) => {
         const { service, source: _source, serviceCategoryId, ...rest } = input;
         let resolvedCategoryId = serviceCategoryId ?? null;
         if (resolvedCategoryId === null && service) {
-          resolvedCategoryId = await db.resolveServiceCategoryId(service);
+          resolvedCategoryId = await db.resolveServiceCategoryId(ctxBusinessId(ctx), service);
         }
-        return db.createLead({
-          ...rest,
+        return db.createLead({ businessId: ctxBusinessId(ctx), ...rest,
           serviceCategoryId: resolvedCategoryId,
           source: "manual",
           status: "new",
@@ -952,8 +954,8 @@ export const appRouter = router({
           status: z.enum(["new", "contacted", "quoted", "won", "lost"]),
         })
       )
-      .mutation(async ({ input }) => {
-        const updated = await db.updateLead(input.id, { status: input.status });
+      .mutation(async ({ ctx, input }) => {
+        const updated = await db.updateLead(ctxBusinessId(ctx), input.id, { status: input.status });
         if (!updated) throw new TRPCError({ code: "NOT_FOUND", message: "Lead not found" });
         return updated;
       }),
@@ -963,9 +965,9 @@ export const appRouter = router({
     // creates a service request from the lead, marks the lead won.
     convert: adminProcedure
       .input(z.object({ id: z.number(), clientId: z.number().optional() }))
-      .mutation(async ({ input }) => {
+      .mutation(async ({ ctx, input }) => {
         try {
-          return await db.convertLead(input.id, { clientId: input.clientId ?? null });
+          return await db.convertLead(ctxBusinessId(ctx), input.id, { clientId: input.clientId ?? null });
         } catch (err) {
           const message = (err as Error).message ?? "";
           if (message.includes("not found")) {
@@ -984,16 +986,26 @@ export const appRouter = router({
   // services lists id+name only; submit creates a lead and returns
   // { leadId } only. Per-IP rate limit: 5 submissions/hour (429 beyond).
   booking: router({
-    services: publicProcedure.query(async () => {
-      const categories = await db.getServiceCategories();
-      return categories
-        .filter((c) => c.isActive)
-        .map((c) => ({ id: c.id, name: c.name }));
-    }),
+    // Public booking is scoped by business slug: the caller names the
+    // business in the URL (e.g. /book/<slug>) and the form posts the slug.
+    // Unknown slug -> NOT_FOUND (never leak whether a slug exists via a
+    // different error; NOT_FOUND is the same response a missing business
+    // would give anywhere else).
+    services: publicProcedure
+      .input(z.object({ businessSlug: z.string().min(1).max(255) }))
+      .query(async ({ input }) => {
+        const business = await db.getBusinessBySlug(input.businessSlug);
+        if (!business) throw new TRPCError({ code: "NOT_FOUND", message: "Business not found" });
+        const categories = await db.getServiceCategories(business.id);
+        return categories
+          .filter((c) => c.isActive)
+          .map((c) => ({ id: c.id, name: c.name }));
+      }),
 
     submit: publicProcedure
       .input(
         z.object({
+          businessSlug: z.string().min(1).max(255),
           name: z.string().trim().min(1).max(255),
           email: z.string().trim().email().max(320),
           phone: z.string().trim().max(20).optional(),
@@ -1019,17 +1031,18 @@ export const appRouter = router({
             message: "Too many booking requests. Please try again later.",
           });
         }
+        const business = await db.getBusinessBySlug(input.businessSlug);
+        if (!business) throw new TRPCError({ code: "NOT_FOUND", message: "Business not found" });
         const serviceCategoryId = input.serviceCategoryId ?? input.serviceId ?? null;
         const preferredTimeWindow = input.preferredTimeWindow ?? input.preferredWindow ?? null;
         if (serviceCategoryId !== null) {
-          const categories = await db.getServiceCategories();
+          const categories = await db.getServiceCategories(business.id);
           if (!categories.some((c) => c.id === serviceCategoryId)) {
             throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid service selected" });
           }
         }
         try {
-          const leadId = await db.createLead({
-            source: "booking",
+          const leadId = await db.createLead({ businessId: business.id, source: "booking",
             name: input.name,
             email: input.email,
             phone: input.phone ?? null,
@@ -1052,9 +1065,9 @@ export const appRouter = router({
 
   // Technicians
   technicians: router({
-    list: protectedProcedure.query(() => db.getTechnicians()),
+    list: protectedProcedure.query(({ ctx }) => db.getTechnicians(ctxBusinessId(ctx))),
 
-    get: protectedProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getTechnicianById(input.id)),
+    get: protectedProcedure.input(z.object({ id: z.number() })).query(({ ctx, input }) => db.getTechnicianById(ctxBusinessId(ctx), input.id)),
 
     create: adminProcedure
       .input(
@@ -1068,7 +1081,7 @@ export const appRouter = router({
           hourlyRate: z.string().optional().nullable(),
         })
       )
-      .mutation(({ input }) => db.createTechnician(input)),
+      .mutation(({ ctx, input }) => db.createTechnician({ ...input, businessId: ctxBusinessId(ctx) })),
 
     update: adminProcedure
       .input(
@@ -1084,9 +1097,9 @@ export const appRouter = router({
           hourlyRate: z.string().optional().nullable(),
         })
       )
-      .mutation(({ input }) => {
+      .mutation(({ ctx, input }) => {
         const { id, ...data } = input;
-        return db.updateTechnician(id, data);
+        return db.updateTechnician(ctxBusinessId(ctx), id, data);
       }),
 
     updateLocation: protectedProcedure
@@ -1100,21 +1113,21 @@ export const appRouter = router({
       .mutation(async ({ ctx, input }) => {
         // Admins may update any technician's location; a technician may only
         // update the technician record linked to their own user row.
-        if (ctx.user.role === "admin") {
-          return db.updateTechnicianLocation(input.id, input.latitude, input.longitude);
+        if (isBusinessAdmin(ctx.user)) {
+          return db.updateTechnicianLocation(ctxBusinessId(ctx), input.id, input.latitude, input.longitude);
         }
         if (ctx.user.role !== "technician") forbidden();
-        const techId = await getOwnTechnicianId(ctx.user);
+        const techId = await getOwnTechnicianId(ctxBusinessId(ctx), ctx.user);
         if (techId === null || techId !== input.id) forbidden();
-        return db.updateTechnicianLocation(input.id, input.latitude, input.longitude);
+        return db.updateTechnicianLocation(ctxBusinessId(ctx), input.id, input.latitude, input.longitude);
       }),
 
-    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteTechnician(input.id)),
+    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ ctx, input }) => db.deleteTechnician(ctxBusinessId(ctx), input.id)),
   }),
 
   // Service Categories
   categories: router({
-    list: protectedProcedure.query(() => db.getServiceCategories()),
+    list: protectedProcedure.query(({ ctx }) => db.getServiceCategories(ctxBusinessId(ctx))),
 
     create: adminProcedure
       .input(
@@ -1125,7 +1138,7 @@ export const appRouter = router({
           color: z.string().optional().nullable(),
         })
       )
-      .mutation(({ input }) => db.createServiceCategory(input)),
+      .mutation(({ ctx, input }) => db.createServiceCategory({ ...input, businessId: ctxBusinessId(ctx) })),
 
     update: adminProcedure
       .input(
@@ -1138,9 +1151,9 @@ export const appRouter = router({
           isActive: z.boolean().optional(),
         })
       )
-      .mutation(({ input }) => {
+      .mutation(({ ctx, input }) => {
         const { id, ...data } = input;
-        return db.updateServiceCategory(id, data);
+        return db.updateServiceCategory(ctxBusinessId(ctx), id, data);
       }),
   }),
 
@@ -1160,26 +1173,26 @@ export const appRouter = router({
         // Technicians see only their own assigned requests, regardless of the
         // technicianId filter a caller passes in.
         if (ctx.user.role === "technician") {
-          const techId = await getOwnTechnicianId(ctx.user);
+          const techId = await getOwnTechnicianId(ctxBusinessId(ctx), ctx.user);
           if (techId === null) return [];
-          return db.getServiceRequests({ ...input, technicianId: techId });
+          return db.getServiceRequests(ctxBusinessId(ctx), { ...input, technicianId: techId });
         }
-        return db.getServiceRequests(input);
+        return db.getServiceRequests(ctxBusinessId(ctx), input);
       }),
 
     get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ ctx, input }) => {
-      const request = await db.getServiceRequestById(input.id);
+      const request = await db.getServiceRequestById(ctxBusinessId(ctx), input.id);
       if (ctx.user.role === "technician" && request) {
-        const techId = await getOwnTechnicianId(ctx.user);
+        const techId = await getOwnTechnicianId(ctxBusinessId(ctx), ctx.user);
         if (request.technicianId !== techId) forbidden();
       }
       return request;
     }),
 
     byDate: protectedProcedure.input(z.object({ date: z.string() })).query(async ({ ctx, input }) => {
-      const jobs = await db.getServiceRequestsByDate(new Date(input.date));
+      const jobs = await db.getServiceRequestsByDate(ctxBusinessId(ctx), new Date(input.date));
       if (ctx.user.role === "technician") {
-        const techId = await getOwnTechnicianId(ctx.user);
+        const techId = await getOwnTechnicianId(ctxBusinessId(ctx), ctx.user);
         return jobs.filter((job) => job.technicianId === techId);
       }
       return jobs;
@@ -1202,16 +1215,16 @@ export const appRouter = router({
           notes: z.string().optional().nullable(),
         })
       )
-      .mutation(async ({ input }) => {
+      .mutation(async ({ ctx, input }) => {
         // Unassigned creation already works: technicianId is optional /
         // nullable, and a job with no technician is a valid "new" job
         // (it surfaces in schedule.unassigned). No fix needed here.
-        const { timezone } = await getSchedulingSettings();
+        const { timezone } = await getSchedulingSettings(ctxBusinessId(ctx));
         const data = {
           ...input,
           scheduledDate: input.scheduledDate ? dateInputToStored(input.scheduledDate, timezone) : null,
         };
-        return db.createServiceRequest(data);
+        return db.createServiceRequest({ ...data, businessId: ctxBusinessId(ctx) });
       }),
 
     update: protectedProcedure
@@ -1249,14 +1262,14 @@ export const appRouter = router({
 
         // Technicians may only update requests assigned to them, and only the
         // status / cost / completion-notes / materials / actual-time fields.
-        if (ctx.user.role !== "admin") {
+        if (!isBusinessAdmin(ctx.user)) {
           if (ctx.user.role !== "technician") forbidden();
-          const currentRequest = await db.getServiceRequestById(id);
-          const techId = await getOwnTechnicianId(ctx.user);
+          const currentRequest = await db.getServiceRequestById(ctxBusinessId(ctx), id);
+          const techId = await getOwnTechnicianId(ctxBusinessId(ctx), ctx.user);
           if (!currentRequest || currentRequest.technicianId !== techId) forbidden();
           // Phase 3 completion gate: required checklist + signature.
           if (rest.status === "completed" && currentRequest.status !== "completed") {
-            await assertCompletionReady(id);
+            await assertCompletionReady(ctxBusinessId(ctx), id);
           }
           const allowed: Record<string, unknown> = {};
           if (rest.status !== undefined) allowed.status = rest.status;
@@ -1267,21 +1280,21 @@ export const appRouter = router({
           if (start !== undefined) allowed.actualStartTime = start;
           const end = toDate(actualEndTime);
           if (end !== undefined) allowed.actualEndTime = end;
-          const result = await db.updateServiceRequest(id, allowed);
+          const result = await db.updateServiceRequest(ctxBusinessId(ctx), id, allowed);
           if (rest.status && rest.status !== currentRequest.status) {
-            await db.notifyStatusUpdate(id, rest.status);
+            await db.notifyStatusUpdate(ctxBusinessId(ctx), id, rest.status);
             // Phase 5: a job that just completed triggers the review request.
-            if (rest.status === "completed") await db.requestReviewForJob(id);
+            if (rest.status === "completed") await db.requestReviewForJob(ctxBusinessId(ctx), id);
           }
           return result;
         }
 
         // Get the current request to check for changes
-        const currentRequest = await db.getServiceRequestById(id);
+        const currentRequest = await db.getServiceRequestById(ctxBusinessId(ctx), id);
 
         // Phase 3 completion gate: required checklist + signature.
         if (input.status === "completed" && currentRequest && currentRequest.status !== "completed") {
-          await assertCompletionReady(id);
+          await assertCompletionReady(ctxBusinessId(ctx), id);
         }
 
         // Phase 4: any change to the scheduling fields runs the same
@@ -1296,8 +1309,9 @@ export const appRouter = router({
           input.scheduledEndTime !== undefined;
         let timezone = "America/New_York";
         if (schedulingChanged && currentRequest) {
-          timezone = (await getSchedulingSettings()).timezone;
+          timezone = (await getSchedulingSettings(ctxBusinessId(ctx))).timezone;
           await assertPlacementOk({
+        businessId: ctxBusinessId(ctx),
             technicianId:
               input.technicianId !== undefined ? input.technicianId : currentRequest.technicianId,
             date:
@@ -1322,11 +1336,11 @@ export const appRouter = router({
           ...(actualEndTime !== undefined && { actualEndTime: actualEndTime ? new Date(actualEndTime) : null }),
         };
 
-        const result = await db.updateServiceRequest(id, data);
+        const result = await db.updateServiceRequest(ctxBusinessId(ctx), id, data);
 
         // Send notification for technician assignment
         if (input.technicianId && currentRequest && input.technicianId !== currentRequest.technicianId) {
-          await db.notifyJobAssignment(id, input.technicianId);
+          await db.notifyJobAssignment(ctxBusinessId(ctx), id, input.technicianId);
         }
 
         // Phase 4: a date/time move notifies the customer + technician
@@ -1339,15 +1353,15 @@ export const appRouter = router({
           const endChanged =
             input.scheduledEndTime !== undefined && input.scheduledEndTime !== currentRequest.scheduledEndTime;
           if (dateChanged || startChanged || endChanged) {
-            await db.notifyJobRescheduled(id);
+            await db.notifyJobRescheduled(ctxBusinessId(ctx), id);
           }
         }
 
         // Send notification for status change
         if (input.status && currentRequest && input.status !== currentRequest.status) {
-          await db.notifyStatusUpdate(id, input.status);
+          await db.notifyStatusUpdate(ctxBusinessId(ctx), id, input.status);
           // Phase 5: a job that just completed triggers the review request.
-          if (input.status === "completed") await db.requestReviewForJob(id);
+          if (input.status === "completed") await db.requestReviewForJob(ctxBusinessId(ctx), id);
         }
 
         return result;
@@ -1371,9 +1385,9 @@ export const appRouter = router({
           acknowledgeWarnings: z.boolean().optional(),
         })
       )
-      .mutation(async ({ input }) => {
-        const job = await getJobOrThrow(input.id);
-        const { timezone } = await getSchedulingSettings();
+      .mutation(async ({ ctx, input }) => {
+        const job = await getJobOrThrow(ctxBusinessId(ctx), input.id);
+        const { timezone } = await getSchedulingSettings(ctxBusinessId(ctx));
 
         const effectiveTechnicianId =
           input.technicianId !== undefined ? input.technicianId : job.technicianId;
@@ -1385,6 +1399,7 @@ export const appRouter = router({
           input.scheduledEndTime !== undefined ? input.scheduledEndTime : job.scheduledEndTime;
 
         await assertPlacementOk({
+        businessId: ctxBusinessId(ctx),
           technicianId: effectiveTechnicianId,
           date: effectiveDate,
           startTime: effectiveStart,
@@ -1423,21 +1438,21 @@ export const appRouter = router({
           data.status = "scheduled";
         }
 
-        await db.updateServiceRequest(input.id, data);
+        await db.updateServiceRequest(ctxBusinessId(ctx), input.id, data);
 
         if (technicianChanged && effectiveTechnicianId) {
-          await db.notifyJobAssignment(input.id, effectiveTechnicianId);
+          await db.notifyJobAssignment(ctxBusinessId(ctx), input.id, effectiveTechnicianId);
         }
         if (dateChanged || startChanged || endChanged) {
-          await db.notifyJobRescheduled(input.id);
+          await db.notifyJobRescheduled(ctxBusinessId(ctx), input.id);
         }
 
         // Never resolve undefined (TanStack Query throws) — null when the
         // row cannot be re-read.
-        return (await db.getServiceRequestById(input.id)) ?? null;
+        return (await db.getServiceRequestById(ctxBusinessId(ctx), input.id)) ?? null;
       }),
 
-    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteServiceRequest(input.id)),
+    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ ctx, input }) => db.deleteServiceRequest(ctxBusinessId(ctx), input.id)),
   }),
 
   // Invoices
@@ -1451,9 +1466,9 @@ export const appRouter = router({
           })
           .optional()
       )
-      .query(({ input }) => db.getInvoices(input)),
+      .query(({ ctx, input }) => db.getInvoices(ctxBusinessId(ctx), input)),
 
-    get: protectedProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getInvoiceById(input.id)),
+    get: protectedProcedure.input(z.object({ id: z.number() })).query(({ ctx, input }) => db.getInvoiceById(ctxBusinessId(ctx), input.id)),
 
     create: adminProcedure
       .input(
@@ -1484,14 +1499,14 @@ export const appRouter = router({
           depositPercentage: z.string().optional(),
         })
       )
-      .mutation(async ({ input }) => {
-        const invoiceNumber = await db.generateInvoiceNumber();
+      .mutation(async ({ ctx, input }) => {
+        const invoiceNumber = await db.generateInvoiceNumber(ctxBusinessId(ctx));
         const data = {
           ...input,
           invoiceNumber,
           dueDate: input.dueDate ? new Date(input.dueDate) : null,
         };
-        return db.createInvoice(data);
+        return db.createInvoice({ ...data, businessId: ctxBusinessId(ctx) });
       }),
 
     update: adminProcedure
@@ -1520,16 +1535,16 @@ export const appRouter = router({
           depositPercentage: z.string().optional(),
         })
       )
-      .mutation(({ input }) => {
+      .mutation(({ ctx, input }) => {
         const { id, dueDate, ...rest } = input;
         const data = {
           ...rest,
           ...(dueDate !== undefined && { dueDate: dueDate ? new Date(dueDate) : null }),
         };
-        return db.updateInvoice(id, data);
+        return db.updateInvoice(ctxBusinessId(ctx), id, data);
       }),
 
-    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteInvoice(input.id)),
+    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ ctx, input }) => db.deleteInvoice(ctxBusinessId(ctx), input.id)),
 
     // Phase 2 (invoicing): PDF download + delivery queue/log.
     // The PDF is generated on demand (server/invoicePdf.ts) and returned
@@ -1537,8 +1552,8 @@ export const appRouter = router({
     // screen shows delivery history and the API is what QA verifies.
     pdf: protectedProcedure
       .input(z.object({ id: z.number() }))
-      .query(async ({ input }) => {
-        const { pdf, fileName } = await db.buildInvoicePdf(input.id);
+      .query(async ({ ctx, input }) => {
+        const { pdf, fileName } = await db.buildInvoicePdf(ctxBusinessId(ctx), input.id);
         return { fileName, contentType: "application/pdf", base64: pdf.toString("base64") };
       }),
 
@@ -1550,14 +1565,14 @@ export const appRouter = router({
     // honest queued behaviour above is unchanged.
     deliver: adminProcedure
       .input(z.object({ id: z.number() }))
-      .mutation(async ({ input }) => {
-        const result = await db.deliverInvoice(input.id);
+      .mutation(async ({ ctx, input }) => {
+        const result = await db.deliverInvoice(ctxBusinessId(ctx), input.id);
         // Defensive: a mocked db may return undefined; never dereference
         // result.deliveryId blindly (same class as the estimates.remind
         // queued?.sent fix — single-row getters return null, mocked fns
         // may return undefined).
         const emailDelivery = result
-          ? await sendInvoiceEmail(result.deliveryId, input.id)
+          ? await sendInvoiceEmail(ctxBusinessId(ctx), result.deliveryId, input.id)
           : { sent: false, channel: "email", reason: "error", error: `Invoice ${input.id} delivery returned no result` } as const;
         return { ...result, emailDelivery };
       }),
@@ -1565,28 +1580,28 @@ export const appRouter = router({
     // Delivery history for one invoice (invoice sends, reminders, receipts).
     deliveries: protectedProcedure
       .input(z.object({ invoiceId: z.number() }))
-      .query(({ input }) => db.getInvoiceDeliveries(input.invoiceId)),
+      .query(({ ctx, input }) => db.getInvoiceDeliveries(ctxBusinessId(ctx), input.invoiceId)),
 
     // Overdue list for the dashboard / invoices screens.
-    overdue: protectedProcedure.query(() => db.getOverdueInvoices()),
+    overdue: protectedProcedure.query(({ ctx }) => db.getOverdueInvoices(ctxBusinessId(ctx))),
 
     // Manual overdue reminder (queued/logged follow-up, no real email).
     // The daily scheduler tick also queues reminders automatically on the
     // configured cadence (businessSettings.overdueReminderDays).
     remind: adminProcedure
       .input(z.object({ id: z.number() }))
-      .mutation(({ input }) => db.queueOverdueReminder(input.id)),
+      .mutation(({ ctx, input }) => db.queueOverdueReminder(ctxBusinessId(ctx), input.id)),
 
     // Receipts for one invoice (or all, when no invoiceId is given).
     receipts: protectedProcedure
       .input(z.object({ invoiceId: z.number().optional() }).optional())
-      .query(({ input }) => db.getInvoiceReceipts(input?.invoiceId)),
+      .query(({ ctx, input }) => db.getInvoiceReceipts(ctxBusinessId(ctx), input?.invoiceId)),
 
     // Receipt PDF download (base64, like invoices.pdf).
     receiptPdf: protectedProcedure
       .input(z.object({ id: z.number() }))
-      .query(async ({ input }) => {
-        const { pdf, fileName } = await db.buildReceiptPdf(input.id);
+      .query(async ({ ctx, input }) => {
+        const { pdf, fileName } = await db.buildReceiptPdf(ctxBusinessId(ctx), input.id);
         return { fileName, contentType: "application/pdf", base64: pdf.toString("base64") };
       }),
   }),
@@ -1598,7 +1613,7 @@ export const appRouter = router({
   // (manual, with recordedBy/recordedAt audit fields). Nothing in this
   // router marks an invoice paid because a form was submitted.
   payments: router({
-    list: protectedProcedure.input(z.object({ invoiceId: z.number().optional() }).optional()).query(({ input }) => db.getPayments(input?.invoiceId)),
+    list: protectedProcedure.input(z.object({ invoiceId: z.number().optional() }).optional()).query(({ ctx, input }) => db.getPayments(ctxBusinessId(ctx), input?.invoiceId)),
 
     // Staff view of Stripe configuration (keys themselves are never returned).
     stripeConfig: protectedProcedure.query(() => ({
@@ -1611,12 +1626,12 @@ export const appRouter = router({
     // "pending" until the webhook confirms it.
     createCheckoutSession: adminProcedure
       .input(z.object({ invoiceId: z.number(), payDeposit: z.boolean().optional() }))
-      .mutation(async ({ input }) => {
-        const invoice = await db.getInvoiceById(input.invoiceId);
+      .mutation(async ({ ctx, input }) => {
+        const invoice = await db.getInvoiceById(ctxBusinessId(ctx), input.invoiceId);
         if (!invoice) {
           throw new TRPCError({ code: "NOT_FOUND", message: "Invoice not found" });
         }
-        return createCheckoutSessionForInvoice(invoice, { payDeposit: input.payDeposit });
+        return createCheckoutSessionForInvoice(ctxBusinessId(ctx), invoice, { payDeposit: input.payDeposit });
       }),
 
     // Manual payment recording (cash / cheque / bank transfer / card taken
@@ -1637,7 +1652,7 @@ export const appRouter = router({
         })
       )
       .mutation(async ({ ctx, input }) => {
-        const invoice = await db.getInvoiceById(input.invoiceId);
+        const invoice = await db.getInvoiceById(ctxBusinessId(ctx), input.invoiceId);
         if (!invoice) {
           throw new TRPCError({ code: "NOT_FOUND", message: "Invoice not found" });
         }
@@ -1650,8 +1665,7 @@ export const appRouter = router({
         if (Number(input.amount) <= 0) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "Payment amount must be greater than 0" });
         }
-        const paymentId = await db.createPayment({
-          ...input,
+        const paymentId = await db.createPayment({ businessId: ctxBusinessId(ctx), ...input,
           source: "manual",
           status: "completed",
           processedAt: new Date(),
@@ -1663,7 +1677,7 @@ export const appRouter = router({
         // webhook path): partial payments track amountPaid, full payment
         // flips the invoice paid and notifies. Never flips on the form
         // submit alone — the sum is what decides.
-        await recomputeInvoicePaidAmount(input.invoiceId);
+        await recomputeInvoicePaidAmount(ctxBusinessId(ctx), input.invoiceId);
 
         return paymentId;
       }),
@@ -1673,7 +1687,7 @@ export const appRouter = router({
     // reversal — they were never charged at Stripe).
     refund: adminProcedure
       .input(z.object({ id: z.number() }))
-      .mutation(({ input }) => refundStripePayment(input.id)),
+      .mutation(({ ctx, input }) => refundStripePayment(ctxBusinessId(ctx), input.id)),
 
     update: adminProcedure
       .input(
@@ -1683,9 +1697,9 @@ export const appRouter = router({
           notes: z.string().optional().nullable(),
         })
       )
-      .mutation(({ input }) => {
+      .mutation(({ ctx, input }) => {
         const { id, ...data } = input;
-        return db.updatePayment(id, data);
+        return db.updatePayment(ctxBusinessId(ctx), id, data);
       }),
   }),
 
@@ -1715,7 +1729,7 @@ export const appRouter = router({
         // technicianId filter a caller passes in.
         let technicianId = input?.technicianId;
         if (ctx.user.role === "technician") {
-          const ownId = await getOwnTechnicianId(ctx.user);
+          const ownId = await getOwnTechnicianId(ctxBusinessId(ctx), ctx.user);
           if (ownId === null) return [];
           technicianId = ownId;
         }
@@ -1728,7 +1742,7 @@ export const appRouter = router({
                 endDate: input?.endDate ? new Date(input.endDate) : undefined,
               }
             : undefined;
-        return db.getScheduleSlots(filters);
+        return db.getScheduleSlots(ctxBusinessId(ctx), filters);
       }),
 
     // Unified read: jobs + non-job slots for a date range, in business
@@ -1744,20 +1758,20 @@ export const appRouter = router({
         })
       )
       .query(async ({ ctx, input }) => {
-        const { timezone } = await getSchedulingSettings();
+        const { timezone } = await getSchedulingSettings(ctxBusinessId(ctx));
         let technicianId = input.technicianId;
         if (ctx.user.role === "technician") {
-          const ownId = await getOwnTechnicianId(ctx.user);
+          const ownId = await getOwnTechnicianId(ctxBusinessId(ctx), ctx.user);
           if (ownId === null) return { timezone, startDate: input.startDate, endDate: input.endDate, jobs: [], slots: [] };
           technicianId = ownId;
         }
         const start = dayWindowInZone(input.startDate, timezone).start;
         const end = dayWindowInZone(input.endDate, timezone).end;
         const [jobs, slots] = await Promise.all([
-          db.getServiceRequestsInRange(start, end, technicianId),
-          db.getScheduleSlots({ technicianId, startDate: start, endDate: end }),
+          db.getServiceRequestsInRange(ctxBusinessId(ctx), start, end, technicianId),
+          db.getScheduleSlots(ctxBusinessId(ctx), { technicianId, startDate: start, endDate: end }),
         ]);
-        const enriched = await Promise.all(jobs.map((job) => withClient(job)));
+        const enriched = await Promise.all(jobs.map((job) => withClient(ctxBusinessId(ctx), job)));
         return { timezone, startDate: input.startDate, endDate: input.endDate, jobs: enriched, slots };
       }),
 
@@ -1775,17 +1789,17 @@ export const appRouter = router({
         })
       )
       .query(async ({ ctx, input }) => {
-        const { timezone, workingHoursStart, workingHoursEnd } = await getSchedulingSettings();
+        const { timezone, workingHoursStart, workingHoursEnd } = await getSchedulingSettings(ctxBusinessId(ctx));
         let technicianId = input.technicianId;
         if (ctx.user.role === "technician") {
-          const ownId = await getOwnTechnicianId(ctx.user);
+          const ownId = await getOwnTechnicianId(ctxBusinessId(ctx), ctx.user);
           if (ownId === null) return { timezone, workingHoursStart, workingHoursEnd, warnings: [] };
           technicianId = ownId;
         }
         const window = dayWindowInZone(input.date, timezone);
         const [jobs, slots] = await Promise.all([
-          db.getServiceRequestsInRange(window.start, window.end, technicianId),
-          db.getScheduleSlots({ technicianId, startDate: window.start, endDate: window.end }),
+          db.getServiceRequestsInRange(ctxBusinessId(ctx), window.start, window.end, technicianId),
+          db.getScheduleSlots(ctxBusinessId(ctx), { technicianId, startDate: window.start, endDate: window.end }),
         ]);
         const warnings = checkConflicts({
           date: input.date,
@@ -1802,7 +1816,7 @@ export const appRouter = router({
         // When it is not connected (the normal case until OAuth is done)
         // this adds nothing and the local check is unchanged; a Calendar
         // outage never blocks the check.
-        const googleWarnings = await getGoogleCalendarWarnings({
+        const googleWarnings = await getGoogleCalendarWarnings(ctxBusinessId(ctx), {
           date: input.date,
           startTime: input.startTime,
           endTime: input.endTime,
@@ -1813,9 +1827,9 @@ export const appRouter = router({
 
     // Unassigned queue: jobs with no technician (status new/scheduled),
     // oldest first, with client + address + scheduled date.
-    unassigned: adminProcedure.query(async () => {
-      const jobs = await db.getUnassignedServiceRequests();
-      return Promise.all(jobs.map((job) => withClient(job)));
+    unassigned: adminProcedure.query(async ({ ctx }) => {
+      const jobs = await db.getUnassignedServiceRequests(ctxBusinessId(ctx));
+      return Promise.all(jobs.map((job) => withClient(ctxBusinessId(ctx), job)));
     }),
 
     // Dispatch board for one business day: per technician their jobs
@@ -1825,22 +1839,22 @@ export const appRouter = router({
     dispatchBoard: protectedProcedure
       .input(z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "date must be YYYY-MM-DD") }))
       .query(async ({ ctx, input }) => {
-        const { timezone } = await getSchedulingSettings();
+        const { timezone } = await getSchedulingSettings(ctxBusinessId(ctx));
         const window = dayWindowInZone(input.date, timezone);
         const now = new Date();
-        let technicians = await db.getTechnicians();
+        let technicians = await db.getTechnicians(ctxBusinessId(ctx));
         if (ctx.user.role === "technician") {
-          const ownId = await getOwnTechnicianId(ctx.user);
+          const ownId = await getOwnTechnicianId(ctxBusinessId(ctx), ctx.user);
           technicians = ownId === null ? [] : technicians.filter((t) => t.id === ownId);
         }
         const unassignedJobs =
-          ctx.user.role === "technician" ? [] : await db.getUnassignedServiceRequests();
+          ctx.user.role === "technician" ? [] : await db.getUnassignedServiceRequests(ctxBusinessId(ctx));
         const rows = await Promise.all(
           technicians.map(async (tech) => {
-            const jobs = await db.getServiceRequestsInRange(window.start, window.end, tech.id);
+            const jobs = await db.getServiceRequestsInRange(ctxBusinessId(ctx), window.start, window.end, tech.id);
             const enriched = await Promise.all(
               jobs.map(async (job) => {
-                const base = await withClient(job);
+                const base = await withClient(ctxBusinessId(ctx), job);
                 const { late, minutesLate } = jobLateness(job, input.date, timezone, now);
                 return { ...base, late, minutesLate };
               }),
@@ -1860,7 +1874,7 @@ export const appRouter = router({
           date: input.date,
           timezone,
           technicians: rows,
-          unassigned: await Promise.all(unassignedJobs.map((job) => withClient(job))),
+          unassigned: await Promise.all(unassignedJobs.map((job) => withClient(ctxBusinessId(ctx), job))),
         };
       }),
 
@@ -1880,9 +1894,10 @@ export const appRouter = router({
           acknowledgeWarnings: z.boolean().optional(),
         })
       )
-      .mutation(async ({ input }) => {
-        const { timezone } = await getSchedulingSettings();
+      .mutation(async ({ ctx, input }) => {
+        const { timezone } = await getSchedulingSettings(ctxBusinessId(ctx));
         await assertPlacementOk({
+        businessId: ctxBusinessId(ctx),
           technicianId: input.technicianId,
           date: /^\d{4}-\d{2}-\d{2}$/.test(input.date)
             ? input.date
@@ -1900,7 +1915,7 @@ export const appRouter = router({
           type: input.type,
           notes: input.notes ?? null,
         };
-        return db.createScheduleSlot(data);
+        return db.createScheduleSlot({ ...data, businessId: ctxBusinessId(ctx) });
       }),
 
     update: adminProcedure
@@ -1916,10 +1931,10 @@ export const appRouter = router({
           acknowledgeWarnings: z.boolean().optional(),
         })
       )
-      .mutation(async ({ input }) => {
-        const slot = await db.getScheduleSlotById(input.id);
+      .mutation(async ({ ctx, input }) => {
+        const slot = await db.getScheduleSlotById(ctxBusinessId(ctx), input.id);
         if (!slot) throw new TRPCError({ code: "NOT_FOUND", message: "Schedule slot not found" });
-        const { timezone } = await getSchedulingSettings();
+        const { timezone } = await getSchedulingSettings(ctxBusinessId(ctx));
         const effectiveTechnicianId = input.technicianId ?? slot.technicianId;
         const effectiveDate =
           input.date !== undefined
@@ -1930,6 +1945,7 @@ export const appRouter = router({
         const effectiveStart = input.startTime ?? slot.startTime;
         const effectiveEnd = input.endTime ?? slot.endTime;
         await assertPlacementOk({
+        businessId: ctxBusinessId(ctx),
           technicianId: effectiveTechnicianId,
           date: effectiveDate,
           startTime: effectiveStart,
@@ -1951,19 +1967,19 @@ export const appRouter = router({
         if (input.endTime !== undefined) data.endTime = input.endTime;
         if (input.type !== undefined) data.type = input.type;
         if (input.notes !== undefined) data.notes = input.notes;
-        return db.updateScheduleSlot(input.id, data);
+        return db.updateScheduleSlot(ctxBusinessId(ctx), input.id, data);
       }),
 
-    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
-      const slot = await db.getScheduleSlotById(input.id);
+    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
+      const slot = await db.getScheduleSlotById(ctxBusinessId(ctx), input.id);
       if (!slot) throw new TRPCError({ code: "NOT_FOUND", message: "Schedule slot not found" });
-      return db.deleteScheduleSlot(input.id);
+      return db.deleteScheduleSlot(ctxBusinessId(ctx), input.id);
     }),
   }),
 
   // Business Settings
   settings: router({
-    get: protectedProcedure.query(() => db.getBusinessSettings()),
+    get: protectedProcedure.query(({ ctx }) => db.getBusinessSettings(ctxBusinessId(ctx))),
 
     update: adminProcedure
       .input(
@@ -1989,7 +2005,7 @@ export const appRouter = router({
           overdueReminderDays: z.number().int().min(0).max(90).optional(),
         })
       )
-      .mutation(({ input }) => db.upsertBusinessSettings(input)),
+      .mutation(({ ctx, input }) => db.upsertBusinessSettings(ctxBusinessId(ctx), input)),
   }),
 
   // Notifications
@@ -2007,15 +2023,15 @@ export const appRouter = router({
       )
       .query(async ({ ctx, input }) => {
         // Non-admins see only their own notifications; admins see all.
-        if (ctx.user.role === "admin") return db.getNotifications(input);
-        const own = await resolveOwnRecipient(ctx.user);
-        return db.getNotifications({ ...input, recipientType: own.recipientType, recipientId: own.recipientId });
+        if (isBusinessAdmin(ctx.user)) return db.getNotifications(ctxBusinessId(ctx), input);
+        const own = await resolveOwnRecipient(ctxBusinessId(ctx), ctx.user);
+        return db.getNotifications(ctxBusinessId(ctx), { ...input, recipientType: own.recipientType, recipientId: own.recipientId });
       }),
 
     get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ ctx, input }) => {
-      const notification = await db.getNotificationById(input.id);
-      if (ctx.user.role !== "admin" && notification) {
-        const own = await resolveOwnRecipient(ctx.user);
+      const notification = await db.getNotificationById(ctxBusinessId(ctx), input.id);
+      if (!isBusinessAdmin(ctx.user) && notification) {
+        const own = await resolveOwnRecipient(ctxBusinessId(ctx), ctx.user);
         if (notification.recipientType !== own.recipientType || notification.recipientId !== own.recipientId) {
           forbidden();
         }
@@ -2031,22 +2047,22 @@ export const appRouter = router({
         })
       )
       .query(async ({ ctx, input }) => {
-        if (ctx.user.role === "admin") return db.getUnreadNotificationCount(input.recipientType, input.recipientId);
-        const own = await resolveOwnRecipient(ctx.user);
-        return db.getUnreadNotificationCount(own.recipientType, own.recipientId);
+        if (isBusinessAdmin(ctx.user)) return db.getUnreadNotificationCount(ctxBusinessId(ctx), input.recipientType, input.recipientId);
+        const own = await resolveOwnRecipient(ctxBusinessId(ctx), ctx.user);
+        return db.getUnreadNotificationCount(ctxBusinessId(ctx), own.recipientType, own.recipientId);
       }),
 
     markRead: protectedProcedure.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
-      if (ctx.user.role !== "admin") {
-        const notification = await db.getNotificationById(input.id);
+      if (!isBusinessAdmin(ctx.user)) {
+        const notification = await db.getNotificationById(ctxBusinessId(ctx), input.id);
         if (notification) {
-          const own = await resolveOwnRecipient(ctx.user);
+          const own = await resolveOwnRecipient(ctxBusinessId(ctx), ctx.user);
           if (notification.recipientType !== own.recipientType || notification.recipientId !== own.recipientId) {
             forbidden();
           }
         }
       }
-      return db.markNotificationRead(input.id);
+      return db.markNotificationRead(ctxBusinessId(ctx), input.id);
     }),
 
     markAllRead: protectedProcedure
@@ -2057,22 +2073,22 @@ export const appRouter = router({
         })
       )
       .mutation(async ({ ctx, input }) => {
-        if (ctx.user.role === "admin") return db.markAllNotificationsRead(input.recipientType, input.recipientId);
-        const own = await resolveOwnRecipient(ctx.user);
-        return db.markAllNotificationsRead(own.recipientType, own.recipientId);
+        if (isBusinessAdmin(ctx.user)) return db.markAllNotificationsRead(ctxBusinessId(ctx), input.recipientType, input.recipientId);
+        const own = await resolveOwnRecipient(ctxBusinessId(ctx), ctx.user);
+        return db.markAllNotificationsRead(ctxBusinessId(ctx), own.recipientType, own.recipientId);
       }),
 
     delete: protectedProcedure.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
-      if (ctx.user.role !== "admin") {
-        const notification = await db.getNotificationById(input.id);
+      if (!isBusinessAdmin(ctx.user)) {
+        const notification = await db.getNotificationById(ctxBusinessId(ctx), input.id);
         if (notification) {
-          const own = await resolveOwnRecipient(ctx.user);
+          const own = await resolveOwnRecipient(ctxBusinessId(ctx), ctx.user);
           if (notification.recipientType !== own.recipientType || notification.recipientId !== own.recipientId) {
             forbidden();
           }
         }
       }
-      return db.deleteNotification(input.id);
+      return db.deleteNotification(ctxBusinessId(ctx), input.id);
     }),
 
     // Send a test notification
@@ -2088,7 +2104,7 @@ export const appRouter = router({
           relatedEntityId: z.number().optional(),
         })
       )
-      .mutation(({ input }) => db.sendNotification(input)),
+      .mutation(({ ctx, input }) => db.sendNotification(ctxBusinessId(ctx), input)),
   }),
 
   // Notification Preferences
@@ -2101,9 +2117,9 @@ export const appRouter = router({
         })
       )
       .query(async ({ ctx, input }) => {
-        if (ctx.user.role === "admin") return db.getNotificationPreferences(input.recipientType, input.recipientId);
-        const own = await resolveOwnRecipient(ctx.user);
-        return db.getNotificationPreferences(own.recipientType, own.recipientId);
+        if (isBusinessAdmin(ctx.user)) return db.getNotificationPreferences(ctxBusinessId(ctx), input.recipientType, input.recipientId);
+        const own = await resolveOwnRecipient(ctxBusinessId(ctx), ctx.user);
+        return db.getNotificationPreferences(ctxBusinessId(ctx), own.recipientType, own.recipientId);
       }),
 
     update: protectedProcedure
@@ -2120,13 +2136,13 @@ export const appRouter = router({
       )
       .mutation(async ({ ctx, input }) => {
         // Non-admins may only change their own preferences.
-        if (ctx.user.role === "admin") {
+        if (isBusinessAdmin(ctx.user)) {
           const { recipientType, recipientId, ...data } = input;
-          return db.upsertNotificationPreferences(recipientType, recipientId, data);
+          return db.upsertNotificationPreferences(ctxBusinessId(ctx), recipientType, recipientId, data);
         }
-        const own = await resolveOwnRecipient(ctx.user);
+        const own = await resolveOwnRecipient(ctxBusinessId(ctx), ctx.user);
         const { recipientType: _ignoredType, recipientId: _ignoredId, ...data } = input;
-        return db.upsertNotificationPreferences(own.recipientType, own.recipientId, data);
+        return db.upsertNotificationPreferences(ctxBusinessId(ctx), own.recipientType, own.recipientId, data);
       }),
   }),
 
@@ -2143,16 +2159,16 @@ export const appRouter = router({
       )
       .mutation(async ({ ctx, input }) => {
         // Non-admins may only register tokens for themselves.
-        if (ctx.user.role === "admin") return db.registerPushToken(input);
-        const own = await resolveOwnRecipient(ctx.user);
-        return db.registerPushToken({ ...input, recipientType: own.recipientType, recipientId: own.recipientId });
+        if (isBusinessAdmin(ctx.user)) return db.registerPushToken(ctxBusinessId(ctx), { ...input, businessId: ctxBusinessId(ctx) });
+        const own = await resolveOwnRecipient(ctxBusinessId(ctx), ctx.user);
+        return db.registerPushToken(ctxBusinessId(ctx), { ...input, businessId: ctxBusinessId(ctx), recipientType: own.recipientType, recipientId: own.recipientId });
       }),
 
     deactivate: protectedProcedure.input(z.object({ token: z.string() })).mutation(async ({ ctx, input }) => {
-      if (ctx.user.role !== "admin") {
+      if (!isBusinessAdmin(ctx.user)) {
         const existing = await db.getPushTokenByToken(input.token);
         if (existing) {
-          const own = await resolveOwnRecipient(ctx.user);
+          const own = await resolveOwnRecipient(ctxBusinessId(ctx), ctx.user);
           if (existing.recipientType !== own.recipientType || existing.recipientId !== own.recipientId) {
             forbidden();
           }
@@ -2173,9 +2189,9 @@ export const appRouter = router({
           })
           .optional()
       )
-      .query(({ input }) => db.getRecurringServices(input)),
+      .query(({ ctx, input }) => db.getRecurringServices(ctxBusinessId(ctx), input)),
 
-    get: protectedProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getRecurringServiceById(input.id)),
+    get: protectedProcedure.input(z.object({ id: z.number() })).query(({ ctx, input }) => db.getRecurringServiceById(ctxBusinessId(ctx), input.id)),
 
     create: adminProcedure
       .input(
@@ -2195,10 +2211,9 @@ export const appRouter = router({
           endDate: z.string().optional().nullable(),
         })
       )
-      .mutation(({ input }) => {
+      .mutation(({ ctx, input }) => {
         const { startDate, endDate, ...rest } = input;
-        return db.createRecurringService({
-          ...rest,
+        return db.createRecurringService({ businessId: ctxBusinessId(ctx), ...rest,
           startDate: new Date(startDate),
           endDate: endDate ? new Date(endDate) : null,
           nextServiceDate: new Date(startDate),
@@ -2222,20 +2237,20 @@ export const appRouter = router({
           status: z.enum(["active", "paused", "completed", "cancelled"]).optional(),
         })
       )
-      .mutation(({ input }) => {
+      .mutation(({ ctx, input }) => {
         const { id, endDate, ...rest } = input;
         const data = {
           ...rest,
           ...(endDate !== undefined && { endDate: endDate ? new Date(endDate) : null }),
         };
-        return db.updateRecurringService(id, data);
+        return db.updateRecurringService(ctxBusinessId(ctx), id, data);
       }),
 
-    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteRecurringService(input.id)),
+    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ ctx, input }) => db.deleteRecurringService(ctxBusinessId(ctx), input.id)),
 
-    pause: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.pauseRecurringService(input.id)),
+    pause: adminProcedure.input(z.object({ id: z.number() })).mutation(({ ctx, input }) => db.pauseRecurringService(ctxBusinessId(ctx), input.id)),
 
-    resume: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.resumeRecurringService(input.id)),
+    resume: adminProcedure.input(z.object({ id: z.number() })).mutation(({ ctx, input }) => db.resumeRecurringService(ctxBusinessId(ctx), input.id)),
   }),
 
   // Estimates (Phase 1) — staff side. All mutations are admin-only;
@@ -2254,18 +2269,17 @@ export const appRouter = router({
           })
           .optional()
       )
-      .query(({ input }) => db.getEstimates(input)),
+      .query(({ ctx, input }) => db.getEstimates(ctxBusinessId(ctx), input)),
 
-    get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ input }) => getEstimateOrThrow(input.id)),
+    get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ ctx, input }) => getEstimateOrThrow(ctxBusinessId(ctx), input.id)),
 
-    create: adminProcedure.input(estimateFieldsInput).mutation(async ({ input }) => {
+    create: adminProcedure.input(estimateFieldsInput).mutation(async ({ ctx, input }) => {
       // Phase 6: lines referencing a price book item are priced from
       // the CURRENT price book price (snapshot), not the caller's price.
-      const resolvedItems = await resolvePriceBookPrices(input.lineItems, { strict: true });
+      const resolvedItems = await resolvePriceBookPrices(ctxBusinessId(ctx), input.lineItems, { strict: true });
       const { items, totals } = totalsForEstimateInput({ ...input, lineItems: resolvedItems });
-      const estimateNumber = await db.generateEstimateNumber();
-      return db.createEstimate({
-        ...estimateDbFields(input),
+      const estimateNumber = await db.generateEstimateNumber(ctxBusinessId(ctx));
+      return db.createEstimate({ businessId: ctxBusinessId(ctx), ...estimateDbFields(input),
         clientId: input.clientId,
         title: input.title,
         lineItems: items,
@@ -2280,9 +2294,9 @@ export const appRouter = router({
       });
     }),
 
-    update: adminProcedure.input(estimateUpdateInput).mutation(async ({ input }) => {
+    update: adminProcedure.input(estimateUpdateInput).mutation(async ({ ctx, input }) => {
       const { id, ...fields } = input;
-      const current = await getEstimateOrThrow(id);
+      const current = await getEstimateOrThrow(ctxBusinessId(ctx), id);
       if (current.status !== "draft") {
         throw new TRPCError({ code: "BAD_REQUEST", message: "Only draft estimates can be edited" });
       }
@@ -2298,7 +2312,7 @@ export const appRouter = router({
           lineItems:
             fields.lineItems !== undefined
               ? // Phase 6: re-price referenced lines from the current price book.
-                await resolvePriceBookPrices(fields.lineItems, { strict: true })
+                await resolvePriceBookPrices(ctxBusinessId(ctx), fields.lineItems, { strict: true })
               : ((current.lineItems as EstimateLineItem[] | null) ?? []),
           discountAmount: fields.discountAmount ?? parseFloat(current.discountAmount),
           taxRate: fields.taxRate ?? parseFloat(current.taxRate),
@@ -2315,67 +2329,67 @@ export const appRouter = router({
           total: totals.total,
         });
       }
-      return db.updateEstimate(id, data);
+      return db.updateEstimate(ctxBusinessId(ctx), id, data);
     }),
 
-    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
-      const current = await getEstimateOrThrow(input.id);
+    delete: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
+      const current = await getEstimateOrThrow(ctxBusinessId(ctx), input.id);
       if (current.status !== "draft") {
         throw new TRPCError({ code: "BAD_REQUEST", message: "Only draft estimates can be deleted" });
       }
-      return db.deleteEstimate(input.id);
+      return db.deleteEstimate(ctxBusinessId(ctx), input.id);
     }),
 
-    send: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
-      const current = await getEstimateOrThrow(input.id);
+    send: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
+      const current = await getEstimateOrThrow(ctxBusinessId(ctx), input.id);
       assertEstimateTransition(current.status as EstimateStatus, "sent");
-      const estimate = await db.sendEstimate(input.id);
+      const estimate = await db.sendEstimate(ctxBusinessId(ctx), input.id);
       // Phase 7: when SendGrid is configured the quote email is sent
       // for real; when not, the queued/logged behaviour in db.sendEstimate
       // stands and emailDelivery says so honestly.
-      const emailDelivery = await sendEstimateEmail(input.id);
+      const emailDelivery = await sendEstimateEmail(ctxBusinessId(ctx), input.id);
       return { ...estimate, emailDelivery };
     }),
 
-    markViewed: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
-      const current = await getEstimateOrThrow(input.id);
+    markViewed: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
+      const current = await getEstimateOrThrow(ctxBusinessId(ctx), input.id);
       if (current.status === "viewed") return current;
       assertEstimateTransition(current.status as EstimateStatus, "viewed");
-      return db.markEstimateViewed(input.id);
+      return db.markEstimateViewed(ctxBusinessId(ctx), input.id);
     }),
 
-    expire: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
-      const current = await getEstimateOrThrow(input.id);
+    expire: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
+      const current = await getEstimateOrThrow(ctxBusinessId(ctx), input.id);
       assertEstimateTransition(current.status as EstimateStatus, "expired");
-      return db.updateEstimate(input.id, { status: "expired" });
+      return db.updateEstimate(ctxBusinessId(ctx), input.id, { status: "expired" });
     }),
 
     // Scheduler hook: expire every sent/viewed estimate past its expiry date.
-    expireDue: adminProcedure.mutation(() => db.expireDueEstimates()),
+    expireDue: adminProcedure.mutation(({ ctx }) => db.expireDueEstimates(ctxBusinessId(ctx))),
 
-    convert: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
-      const current = await getEstimateOrThrow(input.id);
+    convert: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
+      const current = await getEstimateOrThrow(ctxBusinessId(ctx), input.id);
       assertEstimateTransition(current.status as EstimateStatus, "converted");
-      return db.convertEstimate(input.id);
+      return db.convertEstimate(ctxBusinessId(ctx), input.id);
     }),
 
     // Unanswered (sent/viewed, no response) estimates with age in days,
     // for the dashboard follow-up surface.
-    unanswered: protectedProcedure.query(() => db.getUnansweredEstimates()),
+    unanswered: protectedProcedure.query(({ ctx }) => db.getUnansweredEstimates(ctxBusinessId(ctx))),
 
-    remind: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
-      const current = await getEstimateOrThrow(input.id);
+    remind: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
+      const current = await getEstimateOrThrow(ctxBusinessId(ctx), input.id);
       if (current.status !== "sent" && current.status !== "viewed") {
         throw new TRPCError({
           code: "BAD_REQUEST",
           message: `Cannot remind on an estimate with status "${current.status}"`,
         });
       }
-      const queued = await db.queueEstimateReminder(input.id);
+      const queued = await db.queueEstimateReminder(ctxBusinessId(ctx), input.id);
       // Phase 7: a queued reminder is also re-sent by email when
       // SendGrid is configured (the quote email, sent again). When not
       // configured the queued/logged behaviour stands.
-      const emailDelivery = queued?.sent ? await sendEstimateEmail(input.id) : null;
+      const emailDelivery = queued?.sent ? await sendEstimateEmail(ctxBusinessId(ctx), input.id) : null;
       return { ...queued, emailDelivery };
     }),
 
@@ -2398,9 +2412,9 @@ export const appRouter = router({
           customerNotes: z.string().optional().nullable(),
         })
       )
-      .mutation(async ({ input }) => {
+      .mutation(async ({ ctx, input }) => {
         const { templateId, ...fields } = input;
-        const template = await db.getEstimateTemplateById(templateId);
+        const template = await db.getEstimateTemplateById(ctxBusinessId(ctx), templateId);
         if (!template) throw new TRPCError({ code: "NOT_FOUND", message: "Estimate template not found" });
         // Phase 6 (the DoD hinge): template lines that reference a price
         // book item are priced from the CURRENT price book price, so a
@@ -2408,16 +2422,15 @@ export const appRouter = router({
         // template. Lines with no reference, or whose item is missing /
         // inactive, keep the template's stored price.
         const rawItems = (template.lineItems ?? []).map((item) => estimateLineItemSchema.parse(item));
-        const items = await resolvePriceBookPrices(rawItems, { strict: false });
+        const items = await resolvePriceBookPrices(ctxBusinessId(ctx), rawItems, { strict: false });
         const taxRate = parseFloat(template.taxRate);
         const totals = computeEstimateTotals(items, {
           discountAmount: fields.discountAmount ?? 0,
           taxRatePct: taxRate,
           depositAmount: fields.depositAmount ?? 0,
         });
-        const estimateNumber = await db.generateEstimateNumber();
-        return db.createEstimate({
-          clientId: fields.clientId,
+        const estimateNumber = await db.generateEstimateNumber(ctxBusinessId(ctx));
+        return db.createEstimate({ businessId: ctxBusinessId(ctx), clientId: fields.clientId,
           categoryId: fields.categoryId ?? template.categoryId ?? null,
           title: fields.title,
           propertyAddress: fields.propertyAddress ?? null,
@@ -2441,9 +2454,9 @@ export const appRouter = router({
       }),
 
     templates: router({
-      list: protectedProcedure.query(() => db.getEstimateTemplates()),
+      list: protectedProcedure.query(({ ctx }) => db.getEstimateTemplates(ctxBusinessId(ctx))),
 
-      get: protectedProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getEstimateTemplateById(input.id)),
+      get: protectedProcedure.input(z.object({ id: z.number() })).query(({ ctx, input }) => db.getEstimateTemplateById(ctxBusinessId(ctx), input.id)),
 
       create: adminProcedure
         .input(
@@ -2458,10 +2471,9 @@ export const appRouter = router({
             propertyType: z.enum(["residential", "commercial"]).optional(),
           })
         )
-        .mutation(({ input }) => {
+        .mutation(({ ctx, input }) => {
           const { taxRate, ...rest } = input;
-          return db.createEstimateTemplate({
-            ...rest,
+          return db.createEstimateTemplate({ businessId: ctxBusinessId(ctx), ...rest,
             taxRate: (taxRate ?? 0).toFixed(2),
           });
         }),
@@ -2480,15 +2492,15 @@ export const appRouter = router({
             propertyType: z.enum(["residential", "commercial"]).optional(),
           })
         )
-        .mutation(({ input }) => {
+        .mutation(({ ctx, input }) => {
           const { id, taxRate, ...rest } = input;
-          return db.updateEstimateTemplate(id, {
+          return db.updateEstimateTemplate(ctxBusinessId(ctx), id, {
             ...rest,
             ...(taxRate !== undefined ? { taxRate: taxRate.toFixed(2) } : {}),
           });
         }),
 
-      delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteEstimateTemplate(input.id)),
+      delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ ctx, input }) => db.deleteEstimateTemplate(ctxBusinessId(ctx), input.id)),
     }),
   }),
 
@@ -2521,7 +2533,7 @@ export const appRouter = router({
 
     listByJob: protectedProcedure.input(z.object({ jobId: z.number() })).query(async ({ ctx, input }) => {
       await getJobReadableByStaff(ctx, input.jobId);
-      const entries = await db.getJobTimeEntries(input.jobId);
+      const entries = await db.getJobTimeEntries(ctxBusinessId(ctx), input.jobId);
       return {
         jobId: input.jobId,
         entries,
@@ -2537,13 +2549,13 @@ export const appRouter = router({
     // its minutes on the right day.
     listByTechnician: protectedProcedure.input(z.object({ technicianId: z.number() })).query(async ({ ctx, input }) => {
       if (ctx.user.role === "technician") {
-        const ownId = await getOwnTechnicianId(ctx.user);
+        const ownId = await getOwnTechnicianId(ctxBusinessId(ctx), ctx.user);
         if (ownId === null || ownId !== input.technicianId) forbidden();
-      } else if (ctx.user.role !== "admin") {
+      } else if (!isBusinessAdmin(ctx.user)) {
         forbidden();
       }
       const now = new Date();
-      const entries = await db.getTimeEntriesByTechnician(input.technicianId);
+      const entries = await db.getTimeEntriesByTechnician(ctxBusinessId(ctx), input.technicianId);
       const segments = timeSegments(entries, now);
       const startOfToday = new Date(now);
       startOfToday.setHours(0, 0, 0, 0);
@@ -2568,13 +2580,13 @@ export const appRouter = router({
           note: z.string().optional().nullable(),
         }),
       )
-      .mutation(async ({ input }) => {
-        const entry = await db.getJobTimeEntryById(input.id);
+      .mutation(async ({ ctx, input }) => {
+        const entry = await db.getJobTimeEntryById(ctxBusinessId(ctx), input.id);
         if (!entry) throw new TRPCError({ code: "NOT_FOUND", message: "Time entry not found" });
         const data: { at?: Date; note?: string | null } = {};
         if (input.at !== undefined) data.at = new Date(input.at);
         if (input.note !== undefined) data.note = input.note;
-        await db.updateJobTimeEntry(input.id, data);
+        await db.updateJobTimeEntry(ctxBusinessId(ctx), input.id, data);
       }),
   }),
 
@@ -2583,17 +2595,16 @@ export const appRouter = router({
   jobChecklists: router({
     list: protectedProcedure.input(z.object({ jobId: z.number() })).query(async ({ ctx, input }) => {
       await getJobReadableByStaff(ctx, input.jobId);
-      return db.getJobChecklistItems(input.jobId);
+      return db.getJobChecklistItems(ctxBusinessId(ctx), input.jobId);
     }),
 
     add: protectedProcedure
       .input(z.object({ jobId: z.number(), label: z.string().min(1).max(255), required: z.boolean().optional() }))
       .mutation(async ({ ctx, input }) => {
         await getJobWritableByStaff(ctx, input.jobId);
-        const existing = await db.getJobChecklistItems(input.jobId);
+        const existing = await db.getJobChecklistItems(ctxBusinessId(ctx), input.jobId);
         const sortOrder = existing.length > 0 ? Math.max(...existing.map((item) => item.sortOrder)) + 1 : 0;
-        return db.createJobChecklistItem({
-          jobId: input.jobId,
+        return db.createJobChecklistItem({ businessId: ctxBusinessId(ctx), jobId: input.jobId,
           label: input.label,
           required: input.required ?? false,
           done: false,
@@ -2604,10 +2615,10 @@ export const appRouter = router({
     toggle: protectedProcedure
       .input(z.object({ id: z.number(), done: z.boolean() }))
       .mutation(async ({ ctx, input }) => {
-        const item = await db.getJobChecklistItemById(input.id);
+        const item = await db.getJobChecklistItemById(ctxBusinessId(ctx), input.id);
         if (!item) throw new TRPCError({ code: "NOT_FOUND", message: "Checklist item not found" });
         await getJobWritableByStaff(ctx, item.jobId);
-        await db.updateJobChecklistItem(input.id, {
+        await db.updateJobChecklistItem(ctxBusinessId(ctx), input.id, {
           done: input.done,
           doneBy: input.done ? ctx.user.id : null,
           doneAt: input.done ? new Date() : null,
@@ -2615,10 +2626,10 @@ export const appRouter = router({
       }),
 
     remove: protectedProcedure.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
-      const item = await db.getJobChecklistItemById(input.id);
+      const item = await db.getJobChecklistItemById(ctxBusinessId(ctx), input.id);
       if (!item) throw new TRPCError({ code: "NOT_FOUND", message: "Checklist item not found" });
       await getJobWritableByStaff(ctx, item.jobId);
-      await db.deleteJobChecklistItem(input.id);
+      await db.deleteJobChecklistItem(ctxBusinessId(ctx), input.id);
     }),
   }),
 
@@ -2629,7 +2640,7 @@ export const appRouter = router({
   jobPhotos: router({
     list: protectedProcedure.input(z.object({ jobId: z.number() })).query(async ({ ctx, input }) => {
       await getJobReadableByStaff(ctx, input.jobId);
-      return db.getJobPhotos(input.jobId);
+      return db.getJobPhotos(ctxBusinessId(ctx), input.jobId);
     }),
 
     add: protectedProcedure
@@ -2645,6 +2656,7 @@ export const appRouter = router({
       .mutation(async ({ ctx, input }) => {
         await getJobWritableByStaff(ctx, input.jobId);
         const id = await saveJobPhoto({
+          businessId: ctxBusinessId(ctx),
           jobId: input.jobId,
           base64: input.base64,
           contentType: input.contentType,
@@ -2652,13 +2664,13 @@ export const appRouter = router({
           stage: input.stage,
           uploadedBy: ctx.user.id,
         });
-        return db.getJobPhotoById(id);
+        return db.getJobPhotoById(ctxBusinessId(ctx), id);
       }),
 
-    remove: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
-      const photo = await db.getJobPhotoById(input.id);
+    remove: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
+      const photo = await db.getJobPhotoById(ctxBusinessId(ctx), input.id);
       if (!photo) throw new TRPCError({ code: "NOT_FOUND", message: "Photo not found" });
-      await db.deleteJobPhoto(input.id);
+      await db.deleteJobPhoto(ctxBusinessId(ctx), input.id);
       await deleteJobPhotoFile(photo.storageKey);
     }),
   }),
@@ -2678,8 +2690,7 @@ export const appRouter = router({
       )
       .mutation(async ({ ctx, input }) => {
         await getJobWritableByStaff(ctx, input.jobId);
-        return db.createJobSignature({
-          jobId: input.jobId,
+        return db.createJobSignature({ businessId: ctxBusinessId(ctx), jobId: input.jobId,
           signerName: input.signerName,
           signatureData: input.signatureData,
           signedAt: new Date(),
@@ -2688,7 +2699,7 @@ export const appRouter = router({
 
     getByJob: protectedProcedure.input(z.object({ jobId: z.number() })).query(async ({ ctx, input }) => {
       await getJobReadableByStaff(ctx, input.jobId);
-      return db.getJobSignatureByJobId(input.jobId);
+      return db.getJobSignatureByJobId(ctxBusinessId(ctx), input.jobId);
     }),
   }),
 
@@ -2708,11 +2719,11 @@ export const appRouter = router({
           })
           .optional(),
       )
-      .query(({ input }) => db.getPriceBookItems(input ?? {})),
+      .query(({ ctx, input }) => db.getPriceBookItems(ctxBusinessId(ctx), input ?? {})),
 
-    get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ input }) => {
+    get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ ctx, input }) => {
       // Null, never undefined, for a missing item (Phase 3 lesson).
-      return (await db.getPriceBookItemById(input.id)) ?? null;
+      return (await db.getPriceBookItemById(ctxBusinessId(ctx), input.id)) ?? null;
     }),
 
     create: adminProcedure
@@ -2729,9 +2740,8 @@ export const appRouter = router({
           active: z.boolean().optional(),
         }),
       )
-      .mutation(async ({ input }) => {
-        const id = await db.createPriceBookItem({
-          type: input.type,
+      .mutation(async ({ ctx, input }) => {
+        const id = await db.createPriceBookItem({ businessId: ctxBusinessId(ctx), type: input.type,
           name: input.name,
           description: input.description ?? null,
           unit: input.unit ?? "each",
@@ -2741,7 +2751,7 @@ export const appRouter = router({
           category: input.category ?? null,
           active: input.active ?? true,
         });
-        return db.getPriceBookItemById(id);
+        return db.getPriceBookItemById(ctxBusinessId(ctx), id);
       }),
 
     update: adminProcedure
@@ -2759,11 +2769,11 @@ export const appRouter = router({
           active: z.boolean().optional(),
         }),
       )
-      .mutation(async ({ input }) => {
+      .mutation(async ({ ctx, input }) => {
         const { id, unitPrice, labourRate, markupPercent, ...rest } = input;
-        const existing = await db.getPriceBookItemById(id);
+        const existing = await db.getPriceBookItemById(ctxBusinessId(ctx), id);
         if (!existing) throw new TRPCError({ code: "NOT_FOUND", message: "Price book item not found" });
-        await db.updatePriceBookItem(id, {
+        await db.updatePriceBookItem(ctxBusinessId(ctx), id, {
           ...rest,
           ...(unitPrice !== undefined ? { unitPrice: unitPrice.toFixed(2) } : {}),
           ...(labourRate !== undefined
@@ -2773,15 +2783,15 @@ export const appRouter = router({
             ? { markupPercent: markupPercent != null ? markupPercent.toFixed(2) : null }
             : {}),
         });
-        return db.getPriceBookItemById(id);
+        return db.getPriceBookItemById(ctxBusinessId(ctx), id);
       }),
 
     delete: adminProcedure
       .input(z.object({ id: z.number() }))
-      .mutation(async ({ input }) => {
-        const existing = await db.getPriceBookItemById(input.id);
+      .mutation(async ({ ctx, input }) => {
+        const existing = await db.getPriceBookItemById(ctxBusinessId(ctx), input.id);
         if (!existing) throw new TRPCError({ code: "NOT_FOUND", message: "Price book item not found" });
-        const deleted = await db.deletePriceBookItem(input.id);
+        const deleted = await db.deletePriceBookItem(ctxBusinessId(ctx), input.id);
         return { deleted, referenced: !deleted };
       }),
   }),
@@ -2794,11 +2804,11 @@ export const appRouter = router({
   jobCosts: router({
     list: protectedProcedure.input(z.object({ jobId: z.number() })).query(async ({ ctx, input }) => {
       await getJobReadableByStaff(ctx, input.jobId);
-      return db.getJobCostEntries(input.jobId);
+      return db.getJobCostEntries(ctxBusinessId(ctx), input.jobId);
     }),
 
     get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ ctx, input }) => {
-      const entry = await db.getJobCostEntryById(input.id);
+      const entry = await db.getJobCostEntryById(ctxBusinessId(ctx), input.id);
       if (!entry) return null;
       await getJobReadableByStaff(ctx, entry.jobId);
       return entry;
@@ -2819,8 +2829,7 @@ export const appRouter = router({
         await getJobWritableByStaff(ctx, input.jobId);
         const quantity = input.quantity ?? 1;
         const totalCost = Math.round(quantity * input.unitCost * 100) / 100;
-        const id = await db.createJobCostEntry({
-          jobId: input.jobId,
+        const id = await db.createJobCostEntry({ businessId: ctxBusinessId(ctx), jobId: input.jobId,
           kind: input.kind,
           description: input.description,
           quantity: quantity.toFixed(2),
@@ -2828,7 +2837,7 @@ export const appRouter = router({
           totalCost: totalCost.toFixed(2),
           technicianId: input.technicianId ?? null,
         });
-        return db.getJobCostEntryById(id);
+        return db.getJobCostEntryById(ctxBusinessId(ctx), id);
       }),
 
     update: protectedProcedure
@@ -2843,38 +2852,38 @@ export const appRouter = router({
         }),
       )
       .mutation(async ({ ctx, input }) => {
-        const entry = await db.getJobCostEntryById(input.id);
+        const entry = await db.getJobCostEntryById(ctxBusinessId(ctx), input.id);
         if (!entry) throw new TRPCError({ code: "NOT_FOUND", message: "Job cost entry not found" });
         await getJobWritableByStaff(ctx, entry.jobId);
         const { id, quantity, unitCost, ...rest } = input;
         const newQuantity = quantity ?? parseFloat(entry.quantity);
         const newUnitCost = unitCost ?? parseFloat(entry.unitCost);
         const totalCost = Math.round(newQuantity * newUnitCost * 100) / 100;
-        await db.updateJobCostEntry(id, {
+        await db.updateJobCostEntry(ctxBusinessId(ctx), id, {
           ...rest,
           quantity: newQuantity.toFixed(2),
           unitCost: newUnitCost.toFixed(2),
           totalCost: totalCost.toFixed(2),
         });
-        return db.getJobCostEntryById(id);
+        return db.getJobCostEntryById(ctxBusinessId(ctx), id);
       }),
 
     remove: protectedProcedure.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
-      const entry = await db.getJobCostEntryById(input.id);
+      const entry = await db.getJobCostEntryById(ctxBusinessId(ctx), input.id);
       if (!entry) throw new TRPCError({ code: "NOT_FOUND", message: "Job cost entry not found" });
       await getJobWritableByStaff(ctx, entry.jobId);
-      await db.deleteJobCostEntry(input.id);
+      await db.deleteJobCostEntry(ctxBusinessId(ctx), input.id);
       return { deleted: true };
     }),
 
     margin: protectedProcedure.input(z.object({ jobId: z.number() })).query(async ({ ctx, input }) => {
       const job = await getJobReadableByStaff(ctx, input.jobId);
       const [invoices, timeEntries, costEntries, technicians, settings] = await Promise.all([
-        db.getInvoices(),
-        db.getJobTimeEntries(input.jobId),
-        db.getJobCostEntries(input.jobId),
-        db.getTechnicians(),
-        db.getBusinessSettings(),
+        db.getInvoices(ctxBusinessId(ctx)),
+        db.getJobTimeEntries(ctxBusinessId(ctx), input.jobId),
+        db.getJobCostEntries(ctxBusinessId(ctx), input.jobId),
+        db.getTechnicians(ctxBusinessId(ctx)),
+        db.getBusinessSettings(ctxBusinessId(ctx)),
       ]);
       return computeJobMargin({
         jobId: input.jobId,
@@ -2893,10 +2902,10 @@ export const appRouter = router({
   // sibling *Csv procedure returning {csv}. accountantExport (admin
   // only) dumps the underlying data for the business's accountant.
   reports: router({
-    revenueByPeriod: protectedProcedure.input(dateRangeInput).query(async ({ input }) => {
+    revenueByPeriod: protectedProcedure.input(dateRangeInput).query(async ({ ctx, input }) => {
       assertDateRange(input);
-      const timezone = await getReportTimezone();
-      const invoices = await db.getInvoices();
+      const timezone = await getReportTimezone(ctxBusinessId(ctx));
+      const invoices = await db.getInvoices(ctxBusinessId(ctx));
       return revenueByPeriod(
         invoices,
         input.startDate,
@@ -2908,10 +2917,10 @@ export const appRouter = router({
       );
     }),
 
-    revenueByPeriodCsv: protectedProcedure.input(dateRangeInput).query(async ({ input }) => {
+    revenueByPeriodCsv: protectedProcedure.input(dateRangeInput).query(async ({ ctx, input }) => {
       assertDateRange(input);
-      const timezone = await getReportTimezone();
-      const invoices = await db.getInvoices();
+      const timezone = await getReportTimezone(ctxBusinessId(ctx));
+      const invoices = await db.getInvoices(ctxBusinessId(ctx));
       const result = revenueByPeriod(
         invoices,
         input.startDate,
@@ -2940,39 +2949,39 @@ export const appRouter = router({
       };
     }),
 
-    jobsByStatus: protectedProcedure.query(async () => {
-      const jobs = await db.getServiceRequests();
+    jobsByStatus: protectedProcedure.query(async ({ ctx }) => {
+      const jobs = await db.getServiceRequests(ctxBusinessId(ctx));
       return jobsByStatus(jobs);
     }),
 
-    jobsByStatusCsv: protectedProcedure.query(async () => {
-      const jobs = await db.getServiceRequests();
+    jobsByStatusCsv: protectedProcedure.query(async ({ ctx }) => {
+      const jobs = await db.getServiceRequests(ctxBusinessId(ctx));
       const rows = jobsByStatus(jobs);
       return { csv: rowsToCsv(["status", "count"], rows.map((r) => [r.status, r.count])) };
     }),
 
-    jobsBySource: protectedProcedure.query(async () => {
-      const [jobs, maps] = await Promise.all([db.getServiceRequests(), getJobSourceMaps()]);
+    jobsBySource: protectedProcedure.query(async ({ ctx }) => {
+      const [jobs, maps] = await Promise.all([db.getServiceRequests(ctxBusinessId(ctx)), getJobSourceMaps(ctxBusinessId(ctx))]);
       return jobsBySource(jobs, maps.leadSourceByJobId, maps.convertedJobIds, maps.recurringJobIds);
     }),
 
-    jobsBySourceCsv: protectedProcedure.query(async () => {
-      const [jobs, maps] = await Promise.all([db.getServiceRequests(), getJobSourceMaps()]);
+    jobsBySourceCsv: protectedProcedure.query(async ({ ctx }) => {
+      const [jobs, maps] = await Promise.all([db.getServiceRequests(ctxBusinessId(ctx)), getJobSourceMaps(ctxBusinessId(ctx))]);
       const rows = jobsBySource(jobs, maps.leadSourceByJobId, maps.convertedJobIds, maps.recurringJobIds);
       return { csv: rowsToCsv(["source", "count"], rows.map((r) => [r.source, r.count])) };
     }),
 
-    quoteConversion: protectedProcedure.input(dateRangeInput).query(async ({ input }) => {
+    quoteConversion: protectedProcedure.input(dateRangeInput).query(async ({ ctx, input }) => {
       assertDateRange(input);
-      const timezone = await getReportTimezone();
-      const estimates = await db.getEstimates();
+      const timezone = await getReportTimezone(ctxBusinessId(ctx));
+      const estimates = await db.getEstimates(ctxBusinessId(ctx));
       return quoteConversion(estimates, input.startDate, input.endDate, timezone);
     }),
 
-    quoteConversionCsv: protectedProcedure.input(dateRangeInput).query(async ({ input }) => {
+    quoteConversionCsv: protectedProcedure.input(dateRangeInput).query(async ({ ctx, input }) => {
       assertDateRange(input);
-      const timezone = await getReportTimezone();
-      const estimates = await db.getEstimates();
+      const timezone = await getReportTimezone(ctxBusinessId(ctx));
+      const estimates = await db.getEstimates(ctxBusinessId(ctx));
       const result = quoteConversion(estimates, input.startDate, input.endDate, timezone);
       return {
         csv: rowsToCsv(
@@ -2982,24 +2991,24 @@ export const appRouter = router({
       };
     }),
 
-    technicianPerformance: protectedProcedure.query(async () => {
+    technicianPerformance: protectedProcedure.query(async ({ ctx }) => {
       const [technicians, jobs, timeEntries, invoices, reviews] = await Promise.all([
-        db.getTechnicians(),
-        db.getServiceRequests(),
-        db.getAllJobTimeEntries(),
-        db.getInvoices(),
-        db.getAllClientReviews(),
+        db.getTechnicians(ctxBusinessId(ctx)),
+        db.getServiceRequests(ctxBusinessId(ctx)),
+        db.getAllJobTimeEntries(ctxBusinessId(ctx)),
+        db.getInvoices(ctxBusinessId(ctx)),
+        db.getAllClientReviews(ctxBusinessId(ctx)),
       ]);
       return technicianPerformance(technicians, jobs, timeEntries, invoices, reviews);
     }),
 
-    technicianPerformanceCsv: protectedProcedure.query(async () => {
+    technicianPerformanceCsv: protectedProcedure.query(async ({ ctx }) => {
       const [technicians, jobs, timeEntries, invoices, reviews] = await Promise.all([
-        db.getTechnicians(),
-        db.getServiceRequests(),
-        db.getAllJobTimeEntries(),
-        db.getInvoices(),
-        db.getAllClientReviews(),
+        db.getTechnicians(ctxBusinessId(ctx)),
+        db.getServiceRequests(ctxBusinessId(ctx)),
+        db.getAllJobTimeEntries(ctxBusinessId(ctx)),
+        db.getInvoices(ctxBusinessId(ctx)),
+        db.getAllClientReviews(ctxBusinessId(ctx)),
       ]);
       const rows = technicianPerformance(technicians, jobs, timeEntries, invoices, reviews);
       return {
@@ -3010,13 +3019,13 @@ export const appRouter = router({
       };
     }),
 
-    outstandingBalances: protectedProcedure.query(async () => {
-      const [invoices, clients] = await Promise.all([db.getInvoices(), db.getClients()]);
+    outstandingBalances: protectedProcedure.query(async ({ ctx }) => {
+      const [invoices, clients] = await Promise.all([db.getInvoices(ctxBusinessId(ctx)), db.getClients(ctxBusinessId(ctx))]);
       return outstandingBalances(invoices, new Map(clients.map((c) => [c.id, c.name])));
     }),
 
-    outstandingBalancesCsv: protectedProcedure.query(async () => {
-      const [invoices, clients] = await Promise.all([db.getInvoices(), db.getClients()]);
+    outstandingBalancesCsv: protectedProcedure.query(async ({ ctx }) => {
+      const [invoices, clients] = await Promise.all([db.getInvoices(ctxBusinessId(ctx)), db.getClients(ctxBusinessId(ctx))]);
       const result = outstandingBalances(invoices, new Map(clients.map((c) => [c.id, c.name])));
       return {
         csv: rowsToCsv(
@@ -3026,24 +3035,24 @@ export const appRouter = router({
       };
     }),
 
-    recurringRevenue: protectedProcedure.input(dateRangeInput).query(async ({ input }) => {
+    recurringRevenue: protectedProcedure.input(dateRangeInput).query(async ({ ctx, input }) => {
       assertDateRange(input);
-      const timezone = await getReportTimezone();
+      const timezone = await getReportTimezone(ctxBusinessId(ctx));
       const [invoices, maps, services] = await Promise.all([
-        db.getInvoices(),
-        getJobSourceMaps(),
-        db.getRecurringServices(),
+        db.getInvoices(ctxBusinessId(ctx)),
+        getJobSourceMaps(ctxBusinessId(ctx)),
+        db.getRecurringServices(ctxBusinessId(ctx)),
       ]);
       return recurringRevenue(invoices, maps.recurringJobIds, services, input.startDate, input.endDate, timezone);
     }),
 
-    recurringRevenueCsv: protectedProcedure.input(dateRangeInput).query(async ({ input }) => {
+    recurringRevenueCsv: protectedProcedure.input(dateRangeInput).query(async ({ ctx, input }) => {
       assertDateRange(input);
-      const timezone = await getReportTimezone();
+      const timezone = await getReportTimezone(ctxBusinessId(ctx));
       const [invoices, maps, services] = await Promise.all([
-        db.getInvoices(),
-        getJobSourceMaps(),
-        db.getRecurringServices(),
+        db.getInvoices(ctxBusinessId(ctx)),
+        getJobSourceMaps(ctxBusinessId(ctx)),
+        db.getRecurringServices(ctxBusinessId(ctx)),
       ]);
       const result = recurringRevenue(invoices, maps.recurringJobIds, services, input.startDate, input.endDate, timezone);
       const rows: (string | number | null)[][] = [
@@ -3058,12 +3067,12 @@ export const appRouter = router({
       };
     }),
 
-    accountantExport: adminProcedure.query(async () => {
+    accountantExport: adminProcedure.query(async ({ ctx }) => {
       const [clients, invoices, payments, jobs] = await Promise.all([
-        db.getClients(),
-        db.getInvoices(),
-        db.getPayments(),
-        db.getServiceRequests(),
+        db.getClients(ctxBusinessId(ctx)),
+        db.getInvoices(ctxBusinessId(ctx)),
+        db.getPayments(ctxBusinessId(ctx)),
+        db.getServiceRequests(ctxBusinessId(ctx)),
       ]);
       return {
         clientsCsv: clientsToCsv(clients),

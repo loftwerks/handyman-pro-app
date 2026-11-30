@@ -13,7 +13,7 @@
  *   a business out — the billing worker flips it to past_due + grace.
  */
 import { TRPCError } from "@trpc/server";
-import type { User } from "../../drizzle/schema";
+import type { User } from "../drizzle/schema";
 import * as db from "./db";
 
 export function isBusinessAdmin(user: Pick<User, "role"> | null | undefined): boolean {

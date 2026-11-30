@@ -642,7 +642,7 @@ export async function buildInvoicePdf(businessId: number,
   const invoice = await getInvoiceById(businessId, invoiceId);
   if (!invoice) throw new Error(`Invoice ${invoiceId} not found`);
   const client = await getClientById(businessId, invoice.clientId);
-  const settings = await getBusinessSettings(businessId, );
+  const settings = await getBusinessSettings(businessId);
   // Payment link: the latest Stripe Checkout URL recorded on a payment
   // for this invoice, if the payments engineer has created one. Null
   // until then — the PDF says so honestly instead of inventing a link.
@@ -785,7 +785,7 @@ export async function getOverdueInvoices(businessId: number, ) {
 
 /** Configured days between overdue reminders (businessSettings, default 7). */
 export async function getOverdueReminderDays(businessId: number, ): Promise<number> {
-  const settings = await getBusinessSettings(businessId, );
+  const settings = await getBusinessSettings(businessId);
   const days = settings?.overdueReminderDays;
   return typeof days === "number" && days >= 0 ? days : 7;
 }
@@ -886,8 +886,8 @@ export async function processOverdueInvoices(businessId: number, now: Date = new
   remindersQueued: number;
 }> {
   const overdueIds = await markOverdueInvoices(businessId, now);
-  const reminderDays = await getOverdueReminderDays(businessId, );
-  const overdue = await getOverdueInvoices(businessId, );
+  const reminderDays = await getOverdueReminderDays(businessId);
+  const overdue = await getOverdueInvoices(businessId);
   let remindersQueued = 0;
   for (const invoice of overdue) {
     const last = await getLastReminderAt(businessId, invoice.id);
@@ -3134,20 +3134,20 @@ export function toLeadRow(lead: Lead, categories: ServiceCategory[]): LeadRow {
 }
 
 export async function getLeadRows(businessId: number, status?: string): Promise<LeadRow[]> {
-  const [rows, categories] = await Promise.all([getLeads(businessId, status), getServiceCategories(businessId, )]);
+  const [rows, categories] = await Promise.all([getLeads(businessId, status), getServiceCategories(businessId)]);
   return rows.map((lead) => toLeadRow(lead, categories));
 }
 
 export async function getLeadRowById(businessId: number, id: number): Promise<LeadRow | null> {
   const lead = await getLeadById(businessId, id);
   if (!lead) return null;
-  const categories = await getServiceCategories(businessId, );
+  const categories = await getServiceCategories(businessId);
   return toLeadRow(lead, categories);
 }
 
 /** Resolve a free-text service name to a category id (case-insensitive), or null. */
 export async function resolveServiceCategoryId(businessId: number, service: string): Promise<number | null> {
-  const categories = await getServiceCategories(businessId, );
+  const categories = await getServiceCategories(businessId);
   const wanted = service.trim().toLowerCase();
   return categories.find((c) => c.name.toLowerCase() === wanted)?.id ?? null;
 }
@@ -3233,7 +3233,7 @@ export async function convertLead(businessId: number,
 
   // Service request from the lead's requested service/window.
   const categoryName = lead.serviceCategoryId
-    ? ((await getServiceCategories(businessId, )).find((c) => c.id === lead.serviceCategoryId)?.name ?? null)
+    ? ((await getServiceCategories(businessId)).find((c) => c.id === lead.serviceCategoryId)?.name ?? null)
     : null;
   const window = parsePreferredWindow(lead.preferredTimeWindow);
   const title = categoryName ? `${categoryName} — ${lead.name}` : `Service request — ${lead.name}`;
