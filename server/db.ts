@@ -554,6 +554,22 @@ export async function getInvoiceById(businessId: number, id: number) {
   return result.length > 0 ? normalizeInvoiceRow(result[0]) : undefined;
 }
 
+/**
+ * Webhook-only unscoped reads. A Stripe webhook event is signature-verified
+ * as genuinely from Stripe for this account, and the invoice/payment ids in
+ * its metadata are the only handle the event carries — there is no caller
+ * business to scope by. Callers MUST scope every subsequent read/write by
+ * the returned row's businessId (applyStripeEvent does); these helpers must
+ * never be used on any user-facing path.
+ */
+export async function getInvoiceByIdForWebhook(id: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db.select().from(invoices).where(eq(invoices.id, id)).limit(1);
+  return result.length > 0 ? normalizeInvoiceRow(result[0]) : undefined;
+}
+
 /** Drizzle returns json() columns as strings — normalize items to an array on read (same pattern as estimates). */
 function normalizeInvoiceRow<T extends { items?: unknown }>(row: T): T {
   return { ...row, items: parseEstimateLineItems((row as { items?: unknown }).items) };
@@ -1094,6 +1110,15 @@ export async function getPaymentById(businessId: number, id: number) {
   if (!db) return undefined;
 
   const result = await db.select().from(payments).where(and(eq(payments.businessId, businessId), eq(payments.id, id))).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+/** Webhook-only unscoped read — see getInvoiceByIdForWebhook. */
+export async function getPaymentByIdForWebhook(id: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db.select().from(payments).where(eq(payments.id, id)).limit(1);
   return result.length > 0 ? result[0] : undefined;
 }
 

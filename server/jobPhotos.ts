@@ -2,7 +2,10 @@
  * Job photo storage (Phase 3) — LOCAL FILES.
  *
  * DECISION: photos are stored on local disk under
- * `<repo>/uploads/job-photos/`, NOT in the Forge object store.
+ * `<repo>/uploads/<businessId>/job-photos/` (Phase 8), NOT in the Forge
+ * object store. Pre-Phase-8 business-1 files live at the legacy path
+ * `<repo>/uploads/job-photos/`; reads fall back there when the
+ * per-business path has no file.
  * server/storage.ts needs BUILT_IN_FORGE_API_URL / BUILT_IN_FORGE_API_KEY
  * and neither is present in this environment's .env (checked by name
  * only), so there is no object store to use. Local files keep Phase 3
@@ -27,6 +30,7 @@
  *   fixes that; until then the VM's workspace is the copy of record.
  */
 import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,10 +54,12 @@ export type PhotoStage = "before" | "during" | "after";
  * temp dir); otherwise <repo>/uploads. Read lazily so tests can set the
  * env var before calling.
  */
-export function getUploadsDir(): string {
-  if (process.env.HANDYPRO_UPLOADS_DIR) return process.env.HANDYPRO_UPLOADS_DIR;
-  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  return path.join(repoRoot, "uploads", "job-photos");
+export function getUploadsDir(businessId?: number): string {
+  const base = process.env.HANDYPRO_UPLOADS_DIR
+    ? process.env.HANDYPRO_UPLOADS_DIR
+    : path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), "uploads");
+  // Per-business layout (Phase 8); no businessId = legacy flat layout.
+  return businessId === undefined ? path.join(base, "job-photos") : path.join(base, String(businessId), "job-photos");
 }
 
 export function jobPhotoUrl(storageKey: string): string {
@@ -61,7 +67,7 @@ export function jobPhotoUrl(storageKey: string): string {
 }
 
 /** Resolve a storage key to a disk path, rejecting traversal attempts. */
-export function resolveJobPhotoPath(storageKey: string): string {
+export function resolveJobPhotoPath(storageKey: string, businessId?: number): string {
   if (
     !storageKey ||
     storageKey.includes("/") ||
@@ -70,7 +76,23 @@ export function resolveJobPhotoPath(storageKey: string): string {
   ) {
     throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid storage key" });
   }
-  return path.join(getUploadsDir(), storageKey);
+  return path.join(getUploadsDir(businessId), storageKey);
+}
+
+/**
+ * Resolve a photo's disk path for serving/deleting: the per-business path
+ * first, falling back to the legacy flat path (pre-Phase-8 business-1
+ * files). Returns the per-business path when neither exists (so the
+ * caller gets a clean ENOENT rather than serving a stale legacy file).
+ */
+export function findJobPhotoPath(storageKey: string, businessId?: number): string {
+  const businessPath = resolveJobPhotoPath(storageKey, businessId);
+  if (existsSync(businessPath)) return businessPath;
+  if (businessId !== undefined) {
+    const legacyPath = resolveJobPhotoPath(storageKey);
+    if (existsSync(legacyPath)) return legacyPath;
+  }
+  return businessPath;
 }
 
 /**
@@ -80,6 +102,7 @@ export function resolveJobPhotoPath(storageKey: string): string {
  * insert fails the file is removed again so no orphan is left behind.
  */
 export async function saveJobPhoto(input: {
+  businessId: number;
   jobId: number;
   base64: string;
   contentType: string;
@@ -113,12 +136,13 @@ export async function saveJobPhoto(input: {
   }
 
   const storageKey = `${input.jobId}-${randomBytes(16).toString("hex")}${extension}`;
-  const dir = getUploadsDir();
+  const dir = getUploadsDir(input.businessId);
   await mkdir(dir, { recursive: true });
   const filePath = path.join(dir, storageKey);
   await writeFile(filePath, bytes);
   try {
     return await db.createJobPhoto({
+      businessId: input.businessId,
       jobId: input.jobId,
       storageKey,
       url: jobPhotoUrl(storageKey),
@@ -134,6 +158,6 @@ export async function saveJobPhoto(input: {
 }
 
 /** Delete a photo file; missing files are a no-op (row delete still proceeds). */
-export async function deleteJobPhotoFile(storageKey: string): Promise<void> {
-  await unlink(resolveJobPhotoPath(storageKey)).catch(() => undefined);
+export async function deleteJobPhotoFile(storageKey: string, businessId?: number): Promise<void> {
+  await unlink(findJobPhotoPath(storageKey, businessId)).catch(() => undefined);
 }

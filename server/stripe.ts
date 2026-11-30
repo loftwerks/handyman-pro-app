@@ -199,6 +199,7 @@ export function buildCheckoutSessionParams(
  * are rejected here, before any Stripe call.
  */
 export async function createCheckoutSessionForInvoice(
+  businessId: number,
   invoice: Invoice,
   opts: { payDeposit?: boolean; currency?: string; gateway?: StripeGateway; baseUrl?: string } = {},
 ): Promise<{ paymentId: number; sessionId: string; url: string; amount: string; kind: CheckoutKind }> {
@@ -209,7 +210,7 @@ export async function createCheckoutSessionForInvoice(
     });
   }
   const gateway = opts.gateway ?? realGateway();
-  const settings = await db.getBusinessSettings().catch(() => undefined);
+  const settings = await db.getBusinessSettings(businessId).catch(() => undefined);
   const due = balanceDue(invoice);
   if (due <= 0) {
     throw new TRPCError({ code: "BAD_REQUEST", message: `Invoice ${invoice.invoiceNumber} has no balance due` });
@@ -230,6 +231,7 @@ export async function createCheckoutSessionForInvoice(
   const amountStr = amount.toFixed(2);
 
   const paymentId = await db.createPayment({
+    businessId,
     invoiceId: invoice.id,
     clientId: invoice.clientId,
     amount: amountStr,
@@ -251,7 +253,7 @@ export async function createCheckoutSessionForInvoice(
     if (!session.url) {
       throw new Error("Stripe returned a Checkout Session without a URL");
     }
-    await db.updatePayment(paymentId, {
+    await db.updatePayment(businessId, paymentId, {
       stripeCheckoutSessionId: session.id,
       stripePaymentIntentId: session.paymentIntentId ?? undefined,
       stripeCheckoutUrl: session.url,
@@ -260,7 +262,7 @@ export async function createCheckoutSessionForInvoice(
   } catch (err) {
     // The session never existed at Stripe: mark the row failed so it can
     // never be completed by a stray webhook or mistaken for a payment.
-    await db.updatePayment(paymentId, {
+    await db.updatePayment(businessId, paymentId, {
       status: "failed",
       notes: `Stripe Checkout session creation failed: ${err instanceof Error ? err.message : String(err)}`,
     });
@@ -274,15 +276,15 @@ export async function createCheckoutSessionForInvoice(
 // webhook replay, a manual payment and a refund can never desync it.
 // ---------------------------------------------------------------------------
 
-export async function recomputeInvoicePaidAmount(invoiceId: number): Promise<{
+export async function recomputeInvoicePaidAmount(businessId: number, invoiceId: number): Promise<{
   amountPaid: number;
   balanceDue: number;
   status: string;
   fullyPaid: boolean;
 } | null> {
-  const invoice = await db.getInvoiceById(invoiceId);
+  const invoice = await db.getInvoiceById(businessId, invoiceId);
   if (!invoice) return null;
-  const pays = (await db.getPayments(invoiceId)) ?? [];
+  const pays = (await db.getPayments(businessId, invoiceId)) ?? [];
   const completed = pays.filter((p) => p.status === "completed");
   const amountPaid = Math.round(completed.reduce((sum, p) => sum + Number(p.amount), 0) * 100) / 100;
   const total = Number(invoice.total);
@@ -296,7 +298,7 @@ export async function recomputeInvoicePaidAmount(invoiceId: number): Promise<{
     // A cancelled invoice never comes back — leave it cancelled.
     status = invoice.status === "cancelled" ? "cancelled" : "sent";
   }
-  await db.updateInvoice(invoiceId, {
+  await db.updateInvoice(businessId, invoiceId, {
     amountPaid: amountPaid.toFixed(2),
     status: status as Invoice["status"],
     paidAt: fullyPaid ? (invoice.paidAt ?? new Date()) : null,
@@ -314,9 +316,9 @@ export async function recomputeInvoicePaidAmount(invoiceId: number): Promise<{
   if (completed.length > 0) {
     const latest = completed[completed.length - 1];
     if (fullyPaid && !wasPaid) {
-      await db.notifyPaymentConfirmation(invoiceId, latest.id);
+      await db.notifyPaymentConfirmation(businessId, invoiceId, latest.id);
     } else if (!fullyPaid) {
-      await db.createReceiptForPayment(invoiceId, latest.id);
+      await db.createReceiptForPayment(businessId, invoiceId, latest.id);
     }
   }
   return { amountPaid, balanceDue: Math.max(0, Math.round((total - amountPaid) * 100) / 100), status, fullyPaid };
@@ -346,19 +348,20 @@ export function verifyWebhookEvent(rawBody: Buffer | string, signature: string |
 export type WebhookApplyResult = { applied: boolean; reason: string };
 
 async function completeStripePayment(
+  businessId: number,
   paymentId: number,
   opts: { paymentIntentId?: string | null; chargeId?: string | null },
 ): Promise<void> {
-  const payment = await db.getPaymentById(paymentId);
+  const payment = await db.getPaymentById(businessId, paymentId);
   if (!payment) return;
   if (payment.status === "completed") return; // already applied — idempotent
-  await db.updatePayment(paymentId, {
+  await db.updatePayment(businessId, paymentId, {
     status: "completed",
     processedAt: new Date(),
     ...(opts.paymentIntentId ? { stripePaymentIntentId: opts.paymentIntentId } : {}),
     ...(opts.chargeId ? { stripeChargeId: opts.chargeId } : {}),
   });
-  await recomputeInvoicePaidAmount(payment.invoiceId);
+  await recomputeInvoicePaidAmount(businessId, payment.invoiceId);
 }
 
 /**
@@ -377,21 +380,22 @@ export async function applyStripeEvent(event: Stripe.Event): Promise<WebhookAppl
       const paymentIntentId = typeof session.payment_intent === "string" ? session.payment_intent : null;
       let payment = session.id ? await db.getPaymentByStripeSessionId(session.id) : undefined;
       if (!payment && session.metadata?.paymentId) {
-        payment = await db.getPaymentById(Number(session.metadata.paymentId));
+        payment = await db.getPaymentByIdForWebhook(Number(session.metadata.paymentId));
       }
       if (payment) {
-        await completeStripePayment(payment.id, { paymentIntentId });
+        await completeStripePayment(payment.businessId, payment.id, { paymentIntentId });
         return { applied: true, reason: "checkout.session.completed" };
       }
       // Safety net: a session we never created a row for (e.g. a payment
       // link). Rebuild the payment from the session itself — never from a
       // form submit or a redirect.
       const invoiceId = Number(session.metadata?.invoiceId ?? 0);
-      const invoice = invoiceId ? await db.getInvoiceById(invoiceId) : undefined;
+      const invoice = invoiceId ? await db.getInvoiceByIdForWebhook(invoiceId) : undefined;
       if (!invoice || !session.amount_total) {
         return { applied: false, reason: "checkout session has no matching payment or invoice" };
       }
       const paymentId = await db.createPayment({
+        businessId: invoice.businessId,
         invoiceId: invoice.id,
         clientId: invoice.clientId,
         amount: (session.amount_total / 100).toFixed(2),
@@ -403,7 +407,7 @@ export async function applyStripeEvent(event: Stripe.Event): Promise<WebhookAppl
         processedAt: new Date(),
         notes: "Stripe Checkout payment (created from webhook — no local session row)",
       });
-      await recomputeInvoicePaidAmount(invoice.id);
+      await recomputeInvoicePaidAmount(invoice.businessId, invoice.id);
       return { applied: true, reason: `checkout.session.completed (payment ${paymentId} created from webhook)` };
     }
 
@@ -411,12 +415,12 @@ export async function applyStripeEvent(event: Stripe.Event): Promise<WebhookAppl
       const pi = event.data.object as Stripe.PaymentIntent;
       let payment = await db.getPaymentByStripePaymentIntentId(pi.id);
       if (!payment && pi.metadata?.paymentId) {
-        payment = await db.getPaymentById(Number(pi.metadata.paymentId));
+        payment = await db.getPaymentByIdForWebhook(Number(pi.metadata.paymentId));
       }
       if (payment) {
         const chargeId =
           typeof pi.latest_charge === "string" ? pi.latest_charge : (pi.latest_charge?.id ?? null);
-        await completeStripePayment(payment.id, { paymentIntentId: pi.id, chargeId });
+        await completeStripePayment(payment.businessId, payment.id, { paymentIntentId: pi.id, chargeId });
         return { applied: true, reason: "payment_intent.succeeded" };
       }
       return { applied: false, reason: "payment_intent.succeeded has no matching payment" };
@@ -442,7 +446,7 @@ export async function applyStripeEvent(event: Stripe.Event): Promise<WebhookAppl
         (paymentIntentId ? await db.getPaymentByStripePaymentIntentId(paymentIntentId) : undefined) ??
         (sessionId ? await db.getPaymentByStripeSessionId(sessionId) : undefined);
       if (!payment && "metadata" in obj && obj.metadata?.paymentId) {
-        payment = await db.getPaymentById(Number(obj.metadata.paymentId));
+        payment = await db.getPaymentByIdForWebhook(Number(obj.metadata.paymentId));
       }
       if (!payment) return { applied: false, reason: "failed payment has no matching payment row" };
       if (payment.status !== "failed") {
@@ -450,7 +454,7 @@ export async function applyStripeEvent(event: Stripe.Event): Promise<WebhookAppl
           "last_payment_error" in obj
             ? (obj as Stripe.PaymentIntent).last_payment_error?.message
             : "Payment failed";
-        await db.updatePayment(payment.id, {
+        await db.updatePayment(payment.businessId, payment.id, {
           status: "failed",
           notes: `Stripe payment failed: ${failureMessage ?? "card declined"}`,
         });
@@ -467,8 +471,8 @@ export async function applyStripeEvent(event: Stripe.Event): Promise<WebhookAppl
       }
       if (!payment) return { applied: false, reason: "refunded charge has no matching payment row" };
       if (payment.status !== "refunded") {
-        await db.updatePayment(payment.id, { status: "refunded" });
-        await recomputeInvoicePaidAmount(payment.invoiceId);
+        await db.updatePayment(payment.businessId, payment.id, { status: "refunded" });
+        await recomputeInvoicePaidAmount(payment.businessId, payment.invoiceId);
       }
       return { applied: true, reason: "charge.refunded" };
     }
@@ -510,10 +514,11 @@ export async function stripeWebhookHandler(req: Request, res: Response): Promise
 // ---------------------------------------------------------------------------
 
 export async function refundStripePayment(
+  businessId: number,
   paymentId: number,
   opts: { gateway?: StripeGateway } = {},
 ): Promise<{ paymentId: number; refundId: string }> {
-  const payment = await db.getPaymentById(paymentId);
+  const payment = await db.getPaymentById(businessId, paymentId);
   if (!payment) {
     throw new TRPCError({ code: "NOT_FOUND", message: "Payment not found" });
   }
@@ -545,10 +550,10 @@ export async function refundStripePayment(
           });
         })();
   const refund = await gateway.createRefund(refundParams);
-  await db.updatePayment(paymentId, {
+  await db.updatePayment(businessId, paymentId, {
     status: "refunded",
     notes: `${payment.notes ?? ""}\nRefunded via Stripe (refund ${refund.id}).`.trim(),
   });
-  await recomputeInvoicePaidAmount(payment.invoiceId);
+  await recomputeInvoicePaidAmount(businessId, payment.invoiceId);
   return { paymentId, refundId: refund.id };
 }

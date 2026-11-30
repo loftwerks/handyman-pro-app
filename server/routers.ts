@@ -2671,7 +2671,7 @@ export const appRouter = router({
       const photo = await db.getJobPhotoById(ctxBusinessId(ctx), input.id);
       if (!photo) throw new TRPCError({ code: "NOT_FOUND", message: "Photo not found" });
       await db.deleteJobPhoto(ctxBusinessId(ctx), input.id);
-      await deleteJobPhotoFile(photo.storageKey);
+      await deleteJobPhotoFile(photo.storageKey, photo.businessId);
     }),
   }),
 
