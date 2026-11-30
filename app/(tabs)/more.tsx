@@ -8,7 +8,7 @@ import { useColors } from "@/hooks/use-colors";
 interface MenuItemProps {
   title: string;
   subtitle?: string;
-  icon: "person.fill" | "location.fill" | "creditcard.fill" | "person.2.fill" | "gear" | "wrench.fill";
+  icon: "person.fill" | "location.fill" | "creditcard.fill" | "person.2.fill" | "gear" | "wrench.fill" | "calendar";
   onPress: () => void;
   showBadge?: boolean;
 }
@@ -81,6 +81,12 @@ export default function MoreScreen() {
             subtitle="Track technician locations"
             icon="location.fill"
             onPress={() => router.push("/technicians/map" as any)}
+          />
+          <MenuItem
+            title="My Day"
+            subtitle="Your jobs scheduled for today"
+            icon="calendar"
+            onPress={() => router.push("/technician/day" as any)}
           />
         </MenuSection>
 

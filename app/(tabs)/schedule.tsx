@@ -211,13 +211,22 @@ export default function ScheduleScreen() {
       <View className="px-4 pt-4 pb-2">
         <View className="flex-row items-center justify-between mb-4">
           <Text className="text-2xl font-bold text-foreground">Schedule</Text>
-          <Pressable
-            onPress={goToToday}
-            style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
-            className="bg-primary/10 px-4 py-2 rounded-full"
-          >
-            <Text className="text-sm font-medium text-primary">Today</Text>
-          </Pressable>
+          <View className="flex-row gap-2">
+            <Pressable
+              onPress={() => router.push("/technician/day" as any)}
+              style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+              className="bg-primary px-4 py-2 rounded-full"
+            >
+              <Text className="text-sm font-medium text-white">My Day</Text>
+            </Pressable>
+            <Pressable
+              onPress={goToToday}
+              style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+              className="bg-primary/10 px-4 py-2 rounded-full"
+            >
+              <Text className="text-sm font-medium text-primary">Today</Text>
+            </Pressable>
+          </View>
         </View>
 
         {/* Week Navigation */}

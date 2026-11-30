@@ -43,7 +43,14 @@ const config: ExpoConfig = {
     },
     predictiveBackGestureEnabled: false,
     package: env.androidPackage,
-    permissions: ["POST_NOTIFICATIONS"],
+    permissions: [
+      "POST_NOTIFICATIONS",
+      // Phase 3 (field operations): foreground location only. No
+      // background location — the map screen requests foreground
+      // permission at runtime and only tracks while it is open.
+      "ACCESS_FINE_LOCATION",
+      "ACCESS_COARSE_LOCATION",
+    ],
     intentFilters: [
       {
         action: "VIEW",
@@ -70,6 +77,19 @@ const config: ExpoConfig = {
     "expo-secure-store",
     "expo-status-bar",
     "expo-web-browser",
+    [
+      // Phase 3: foreground location for the GPS map. Background
+      // location is deliberately NOT enabled (isAndroidBackgroundLocationEnabled
+      // / isIosBackgroundLocationEnabled default false) — tracking only
+      // happens while the map screen is open.
+      "expo-location",
+      {
+        locationWhenInUsePermission:
+          "Allow HandyPro to access your location while using the app to show nearby job sites and share your location with dispatch while the map is open.",
+        locationAlwaysAndWhenInUsePermission:
+          "Allow HandyPro to access your location while using the app to show nearby job sites and share your location with dispatch while the map is open.",
+      },
+    ],
     [
       "expo-audio",
       {

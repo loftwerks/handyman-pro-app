@@ -5,6 +5,7 @@ import { useState, useCallback } from "react";
 import { ScreenContainer } from "@/components/screen-container";
 import { IconSymbol } from "@/components/ui/icon-symbol";
 import { useColors } from "@/hooks/use-colors";
+import { usePushOnLogin } from "@/hooks/use-push-on-login";
 import { trpc } from "@/lib/trpc";
 
 interface StatCardProps {
@@ -119,6 +120,10 @@ export default function DashboardScreen() {
   const router = useRouter();
   const colors = useColors();
   const [refreshing, setRefreshing] = useState(false);
+
+  // Phase 3: register for push once per session right after login,
+  // instead of only when the Notifications screen opens.
+  usePushOnLogin();
 
   const { data: stats, isLoading: statsLoading, refetch: refetchStats } = trpc.dashboard.stats.useQuery();
   const { data: todayJobs, isLoading: jobsLoading, refetch: refetchJobs } = trpc.dashboard.todayJobs.useQuery();

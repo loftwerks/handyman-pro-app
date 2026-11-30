@@ -3,6 +3,7 @@ import { useRouter, useLocalSearchParams } from "expo-router";
 
 import { ScreenContainer } from "@/components/screen-container";
 import { IconSymbol } from "@/components/ui/icon-symbol";
+import { JobFieldOps } from "@/components/job-field-ops";
 import { useColors } from "@/hooks/use-colors";
 import { trpc } from "@/lib/trpc";
 
@@ -312,6 +313,10 @@ export default function RequestDetailScreen() {
             </View>
           )}
         </View>
+
+        {/* Field Operations (Phase 3): time tracking, photos, checklists,
+            signature, gated completion */}
+        <JobFieldOps jobId={requestId} jobStatus={request.status} onCompleted={() => {}} />
 
         {/* Actions */}
         <View className="px-4 py-4">

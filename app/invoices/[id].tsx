@@ -1,9 +1,11 @@
 import { ScrollView, Text, View, Pressable, ActivityIndicator, Alert } from "react-native";
+import { useState } from "react";
 import { useRouter, useLocalSearchParams } from "expo-router";
 
 import { ScreenContainer } from "@/components/screen-container";
 import { IconSymbol } from "@/components/ui/icon-symbol";
 import { useColors } from "@/hooks/use-colors";
+import { savePdf } from "@/lib/save-pdf";
 import { trpc } from "@/lib/trpc";
 
 export default function InvoiceDetailScreen() {
@@ -18,6 +20,48 @@ export default function InvoiceDetailScreen() {
   const { data: clients } = trpc.clients.list.useQuery();
   const { data: settings } = trpc.settings.get.useQuery();
   const { data: deliveries } = trpc.invoices.deliveries.useQuery({ invoiceId });
+  const { data: receipts } = trpc.invoices.receipts.useQuery({ invoiceId });
+
+  // Phase 3: in-app PDF save. Fetched lazily (base64 can be large) and
+  // written via lib/save-pdf — Android SAF folder picker, web download,
+  // iOS document directory.
+  const pdfQuery = trpc.invoices.pdf.useQuery({ id: invoiceId }, { enabled: false });
+  const [savingPdf, setSavingPdf] = useState(false);
+  const receiptPdfQuery = trpc.invoices.receiptPdf.useQuery(
+    { id: receipts?.[0]?.id ?? 0 },
+    { enabled: false }
+  );
+  const [savingReceipt, setSavingReceipt] = useState(false);
+
+  const handleSavePdf = async () => {
+    setSavingPdf(true);
+    try {
+      const result = await pdfQuery.refetch();
+      if (!result.data) throw new Error("Could not generate the invoice PDF.");
+      const saved = await savePdf(result.data.base64, result.data.fileName);
+      Alert.alert("PDF Saved", `Saved ${result.data.fileName} to ${saved.location}.`);
+    } catch (error) {
+      Alert.alert("Save Failed", error instanceof Error ? error.message : "Unknown error");
+    } finally {
+      setSavingPdf(false);
+    }
+  };
+
+  const handleSaveReceiptPdf = async () => {
+    const receipt = receipts?.[0];
+    if (!receipt) return;
+    setSavingReceipt(true);
+    try {
+      const result = await receiptPdfQuery.refetch();
+      if (!result.data) throw new Error("Could not generate the receipt PDF.");
+      const saved = await savePdf(result.data.base64, result.data.fileName);
+      Alert.alert("Receipt Saved", `Saved ${result.data.fileName} to ${saved.location}.`);
+    } catch (error) {
+      Alert.alert("Save Failed", error instanceof Error ? error.message : "Unknown error");
+    } finally {
+      setSavingReceipt(false);
+    }
+  };
 
   const updateMutation = trpc.invoices.update.useMutation({
     onSuccess: () => {
@@ -354,6 +398,44 @@ export default function InvoiceDetailScreen() {
 
         {/* Actions */}
         <View className="px-4 py-4">
+          {/* Phase 3: save the generated PDF in-app (Android: SAF folder
+              picker; web: browser download; iOS: document directory). */}
+          <Pressable
+            onPress={handleSavePdf}
+            disabled={savingPdf}
+            style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+            className="bg-surface border border-border py-4 rounded-xl items-center mb-3 flex-row justify-center"
+          >
+            {savingPdf ? (
+              <ActivityIndicator size="small" color={colors.primary} />
+            ) : (
+              <>
+                <IconSymbol name="doc.plaintext.fill" size={18} color={colors.primary} />
+                <Text className="text-primary font-semibold ml-2">Save PDF</Text>
+              </>
+            )}
+          </Pressable>
+
+          {receipts && receipts.length > 0 && (
+            <Pressable
+              onPress={handleSaveReceiptPdf}
+              disabled={savingReceipt}
+              style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+              className="bg-surface border border-border py-4 rounded-xl items-center mb-3 flex-row justify-center"
+            >
+              {savingReceipt ? (
+                <ActivityIndicator size="small" color={colors.primary} />
+              ) : (
+                <>
+                  <IconSymbol name="doc.plaintext.fill" size={18} color={colors.primary} />
+                  <Text className="text-primary font-semibold ml-2">
+                    Save Receipt PDF ({receipts[0].receiptNumber})
+                  </Text>
+                </>
+              )}
+            </Pressable>
+          )}
+
           {invoice.status === "draft" && (
             <Pressable
               onPress={handleSendInvoice}
