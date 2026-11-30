@@ -8,6 +8,9 @@ import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { initializeScheduler } from "../recurring-scheduler";
 import { stripeWebhookHandler } from "../stripe";
+import { sdk } from "./sdk";
+import * as db from "../db";
+import { resolveJobPhotoPath } from "../jobPhotos";
 
 function isPortAvailable(port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -66,6 +69,51 @@ async function startServer() {
 
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true, timestamp: Date.now() });
+  });
+
+  // Phase 3 — serve job photos from local disk. NOT public: the caller
+  // must hold a valid staff session (same check tRPC uses, via
+  // sdk.authenticateRequest — cookie or Bearer token), and a technician
+  // may only fetch photos of jobs assigned to their own technician
+  // record. Admins may fetch any job photo; any other role gets 403.
+  // The photo row is looked up by storageKey so a made-up key 404s
+  // instead of leaking a directory listing or a file outside the
+  // uploads dir (resolveJobPhotoPath also rejects traversal keys).
+  app.get("/api/uploads/:key", async (req, res) => {
+    let user;
+    try {
+      // authenticateRequest takes the Express request: cookie or Bearer token.
+      user = await sdk.authenticateRequest(req);
+    } catch {
+      res.sendStatus(401);
+      return;
+    }
+    const photo = await db.getJobPhotoByStorageKey(req.params.key);
+    if (!photo) {
+      res.sendStatus(404);
+      return;
+    }
+    if (user.role === "technician") {
+      const job = await db.getServiceRequestById(photo.jobId);
+      const tech = await db.getTechnicianByUserId(user.id);
+      if (!job || !tech || job.technicianId !== tech.id) {
+        res.sendStatus(403);
+        return;
+      }
+    } else if (user.role !== "admin") {
+      res.sendStatus(403);
+      return;
+    }
+    let filePath: string;
+    try {
+      filePath = resolveJobPhotoPath(req.params.key);
+    } catch {
+      res.sendStatus(404);
+      return;
+    }
+    res.sendFile(filePath, (err) => {
+      if (err && !res.headersSent) res.sendStatus(404);
+    });
   });
 
   app.use(

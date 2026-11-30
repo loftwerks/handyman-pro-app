@@ -31,6 +31,10 @@ import {
   invoiceDeliveries,
   invoiceReceipts,
   invoices,
+  jobChecklistItems,
+  jobPhotos,
+  jobSignatures,
+  jobTimeEntries,
   notificationPreferences,
   notifications,
   payments,
@@ -76,6 +80,10 @@ const TABLES_TO_CLEAR: { table: any; sqlName: string }[] = [
   { table: estimates, sqlName: "estimates" },
   { table: estimateTemplates, sqlName: "estimateTemplates" },
   { table: counters, sqlName: "counters" },
+  { table: jobPhotos, sqlName: "jobPhotos" },
+  { table: jobSignatures, sqlName: "jobSignatures" },
+  { table: jobChecklistItems, sqlName: "jobChecklistItems" },
+  { table: jobTimeEntries, sqlName: "jobTimeEntries" },
   { table: serviceRequests, sqlName: "serviceRequests" },
   { table: recurringServices, sqlName: "recurringServices" },
   { table: scheduleSlots, sqlName: "scheduleSlots" },
@@ -237,6 +245,45 @@ async function main(): Promise<void> {
         type: "job",
       });
     }
+  }
+
+  // --- 6b. Phase 3 field operations: time entries, checklists, signature.
+  // No seeded photos: photo upload is verified live, not faked.
+  // doneBy/doneAt for done checklist items come from the job's assigned
+  // technician (staff user id) on the job's scheduled day.
+  for (const entry of data.timeEntries) {
+    await conn.insert(jobTimeEntries).values({
+      jobId: requestIds[entry.requestIndex],
+      technicianId: technicianIds[entry.technicianIndex],
+      type: entry.type,
+      at:
+        entry.minutesAgo !== undefined
+          ? new Date(now.getTime() - entry.minutesAgo * 60 * 1000)
+          : atDay(now, entry.dayOffset, entry.hourUTC ?? 14, entry.minuteUTC ?? 0),
+      note: entry.note,
+    });
+  }
+  for (const item of data.checklistItems) {
+    const req = data.requests[item.requestIndex];
+    await conn.insert(jobChecklistItems).values({
+      jobId: requestIds[item.requestIndex],
+      label: item.label,
+      required: item.required,
+      done: item.done,
+      doneBy: item.done && req.technicianIndex !== null ? technicianUserIds[req.technicianIndex] : null,
+      doneAt: item.done ? atDay(now, req.dayOffset ?? 0, 15, 0) : null,
+      sortOrder: data.checklistItems
+        .filter((other) => other.requestIndex === item.requestIndex)
+        .indexOf(item),
+    });
+  }
+  for (const sig of data.signatures) {
+    await conn.insert(jobSignatures).values({
+      jobId: requestIds[sig.requestIndex],
+      signerName: sig.signerName,
+      signatureData: sig.signatureData,
+      signedAt: atDay(now, sig.dayOffset, sig.hourUTC, sig.minuteUTC),
+    });
   }
 
   // --- 7. Invoices (6% tax math via invoiceTotals) + payments for paid ones. ---
@@ -424,6 +471,10 @@ async function main(): Promise<void> {
     { label: "clients", table: clients, sqlName: "clients" },
     { label: "portalAccounts", table: portalAccounts, sqlName: "portalAccounts" },
     { label: "serviceRequests", table: serviceRequests, sqlName: "serviceRequests" },
+    { label: "jobTimeEntries", table: jobTimeEntries, sqlName: "jobTimeEntries" },
+    { label: "jobChecklistItems", table: jobChecklistItems, sqlName: "jobChecklistItems" },
+    { label: "jobPhotos", table: jobPhotos, sqlName: "jobPhotos" },
+    { label: "jobSignatures", table: jobSignatures, sqlName: "jobSignatures" },
     { label: "scheduleSlots", table: scheduleSlots, sqlName: "scheduleSlots" },
     { label: "invoices", table: invoices, sqlName: "invoices" },
     { label: "payments", table: payments, sqlName: "payments" },
@@ -464,6 +515,7 @@ async function main(): Promise<void> {
   }
   console.log(`[seed]   Recurring service ids: ${recurringIds.join(", ")} (weekly lawn care = ${recurringIds[0]})`);
   console.log(`[seed]   Estimate ids: ${estimateIds.join(", ")} (draft/sent/viewed/approved/declined/expired/converted; next number EST-000008)`);
+  console.log(`[seed]   Field ops: ${data.timeEntries.length} time entries, ${data.checklistItems.length} checklist items, ${data.signatures.length} signature(s), 0 photos (upload verified live)`);
 }
 
 // Run only when invoked directly (`pnpm seed` / `tsx scripts/seed-demo.ts`),

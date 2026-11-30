@@ -23,6 +23,14 @@ import {
   recomputeInvoicePaidAmount,
   refundStripePayment,
 } from "./stripe";
+import { deleteJobPhotoFile, saveJobPhoto } from "./jobPhotos";
+import {
+  computeWorkedMinutes,
+  deriveClockState,
+  minutesInWindow,
+  timeSegments,
+  type ClockState,
+} from "./timeMath";
 
 // ---------- Auth scoping helpers (Phase 0) ----------
 
@@ -128,6 +136,139 @@ async function getOwnTechnicianId(user: User): Promise<number | null> {
   if (user.role !== "technician") return null;
   const tech = await db.getTechnicianByUserId(user.id);
   return tech ? tech.id : null;
+}
+
+// ---------- Phase 3 — field operations helpers ----------
+
+/** Load a job or throw NOT_FOUND. */
+async function getJobOrThrow(jobId: number) {
+  const job = await db.getServiceRequestById(jobId);
+  if (!job) throw new TRPCError({ code: "NOT_FOUND", message: "Service request not found" });
+  return job;
+}
+
+/**
+ * Read access to a job's field data (time, checklist, photos, signature):
+ * admins and plain staff see any job; a technician sees only jobs
+ * assigned to their own technician record.
+ */
+async function getJobReadableByStaff(ctx: { user: User }, jobId: number) {
+  const job = await getJobOrThrow(jobId);
+  if (ctx.user.role === "technician") {
+    const techId = await getOwnTechnicianId(ctx.user);
+    if (techId === null || job.technicianId !== techId) forbidden();
+  }
+  return job;
+}
+
+/**
+ * Write access to a job's field data: admin may act on any job; a
+ * technician only on jobs assigned to their own technician record;
+ * any other role is forbidden.
+ */
+async function getJobWritableByStaff(ctx: { user: User }, jobId: number) {
+  const job = await getJobOrThrow(jobId);
+  if (ctx.user.role === "admin") return job;
+  if (ctx.user.role !== "technician") forbidden();
+  const techId = await getOwnTechnicianId(ctx.user);
+  if (techId === null || job.technicianId !== techId) forbidden();
+  return job;
+}
+
+/**
+ * Completion gate (Phase 3 roadmap requirement). A job may only move to
+ * "completed" when (a) every REQUIRED checklist item on it is done
+ * (if any exist) and (b) a customer signature exists for it. Applies to
+ * admin and technician transitions alike; direct db.updateServiceRequest
+ * calls (seed, scheduler, tests) bypass it deliberately — the gate is a
+ * router-level business rule, not a DB constraint.
+ */
+async function assertCompletionReady(jobId: number): Promise<void> {
+  const undone = await db.getIncompleteRequiredChecklistItems(jobId);
+  if (undone.length > 0) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: `Cannot complete job: ${undone.length} required checklist item(s) are not done (${undone.map((item) => item.label).join(", ")})`,
+    });
+  }
+  const signature = await db.getJobSignatureByJobId(jobId);
+  if (!signature) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "Cannot complete job: a customer signature is required before completion",
+    });
+  }
+}
+
+type TimeAction = "clock_in" | "pause" | "resume" | "clock_out";
+
+const TIME_ACTION_LABELS: Record<TimeAction, string> = {
+  clock_in: "clock in",
+  pause: "pause",
+  resume: "resume",
+  clock_out: "clock out",
+};
+
+/**
+ * One clock transition: enforce the state machine, record the entry,
+ * and stamp the job's actual start/end times. Admins act on any job
+ * (recorded against the job's assigned technician, or null when the job
+ * is unassigned); technicians only on their own jobs.
+ */
+async function recordTimeEntry(
+  ctx: { user: User },
+  input: { jobId: number; note?: string | null },
+  type: TimeAction,
+) {
+  const job = await getJobOrThrow(input.jobId);
+  let technicianId: number | null;
+  if (ctx.user.role === "admin") {
+    technicianId = job.technicianId ?? null;
+  } else if (ctx.user.role === "technician") {
+    const ownId = await getOwnTechnicianId(ctx.user);
+    if (ownId === null || job.technicianId !== ownId) forbidden();
+    technicianId = ownId;
+  } else {
+    forbidden();
+  }
+  const entries = await db.getJobTimeEntries(input.jobId);
+  const state = deriveClockState(entries);
+  const allowedFrom: Record<TimeAction, ClockState[]> = {
+    clock_in: ["not_started", "clocked_out"],
+    pause: ["clocked_in"],
+    resume: ["paused"],
+    clock_out: ["clocked_in", "paused"],
+  };
+  if (!allowedFrom[type].includes(state)) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: `Cannot ${TIME_ACTION_LABELS[type]}: job is currently ${state.replace("_", " ")}`,
+    });
+  }
+  const now = new Date();
+  const id = await db.createJobTimeEntry({
+    jobId: input.jobId,
+    technicianId,
+    type,
+    at: now,
+    note: input.note ?? null,
+  });
+  // First clock-in ever stamps the job's actual start; clock-out stamps
+  // the actual end (re-clocking after a clock-out does not move the start).
+  if (type === "clock_in" && !entries.some((entry) => entry.type === "clock_in")) {
+    await db.updateServiceRequest(input.jobId, { actualStartTime: now });
+  }
+  if (type === "clock_out") {
+    await db.updateServiceRequest(input.jobId, { actualEndTime: now });
+  }
+  return {
+    id,
+    jobId: input.jobId,
+    technicianId,
+    type,
+    at: now,
+    state: deriveClockState([...entries, { type }]),
+  };
 }
 
 type NotificationRecipient = { recipientType: "technician" | "client" | "admin"; recipientId: number };
@@ -416,6 +557,8 @@ export const appRouter = router({
           address: z.string().optional().nullable(),
           notes: z.string().optional().nullable(),
           completionNotes: z.string().optional().nullable(),
+          // Phase 3: free-form materials used, recorded on site.
+          materialsUsed: z.string().optional().nullable(),
         })
       )
       .mutation(async ({ ctx, input }) => {
@@ -425,16 +568,21 @@ export const appRouter = router({
           value !== undefined ? (value ? new Date(value) : null) : undefined;
 
         // Technicians may only update requests assigned to them, and only the
-        // status / cost / completion-notes / actual-time fields.
+        // status / cost / completion-notes / materials / actual-time fields.
         if (ctx.user.role !== "admin") {
           if (ctx.user.role !== "technician") forbidden();
           const currentRequest = await db.getServiceRequestById(id);
           const techId = await getOwnTechnicianId(ctx.user);
           if (!currentRequest || currentRequest.technicianId !== techId) forbidden();
+          // Phase 3 completion gate: required checklist + signature.
+          if (rest.status === "completed" && currentRequest.status !== "completed") {
+            await assertCompletionReady(id);
+          }
           const allowed: Record<string, unknown> = {};
           if (rest.status !== undefined) allowed.status = rest.status;
           if (rest.actualCost !== undefined) allowed.actualCost = rest.actualCost;
           if (rest.completionNotes !== undefined) allowed.completionNotes = rest.completionNotes;
+          if (rest.materialsUsed !== undefined) allowed.materialsUsed = rest.materialsUsed;
           const start = toDate(actualStartTime);
           if (start !== undefined) allowed.actualStartTime = start;
           const end = toDate(actualEndTime);
@@ -448,6 +596,11 @@ export const appRouter = router({
 
         // Get the current request to check for changes
         const currentRequest = await db.getServiceRequestById(id);
+
+        // Phase 3 completion gate: required checklist + signature.
+        if (input.status === "completed" && currentRequest && currentRequest.status !== "completed") {
+          await assertCompletionReady(id);
+        }
 
         const data = {
           ...rest,
@@ -1294,6 +1447,206 @@ export const appRouter = router({
         }),
 
       delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteEstimateTemplate(input.id)),
+    }),
+  }),
+
+  // Time tracking (Phase 3) — clock-in / pause / resume / clock-out.
+  // State machine (enforced here, not in the DB): clock-in from
+  // not_started or clocked_out; pause only while clocked_in; resume only
+  // while paused; clock-out only while clocked_in or paused. A
+  // technician may only clock time on jobs assigned to their own
+  // technician record; an admin may clock any job (recorded against the
+  // job's assigned technician, or null when unassigned). First clock-in
+  // stamps serviceRequests.actualStartTime; clock-out stamps
+  // actualEndTime. Entries are append-only; `correct` (admin only) is
+  // the sole fix-up path.
+  timeTracking: router({
+    clockIn: protectedProcedure
+      .input(z.object({ jobId: z.number(), note: z.string().optional().nullable() }))
+      .mutation(({ ctx, input }) => recordTimeEntry(ctx, input, "clock_in")),
+
+    pause: protectedProcedure
+      .input(z.object({ jobId: z.number(), note: z.string().optional().nullable() }))
+      .mutation(({ ctx, input }) => recordTimeEntry(ctx, input, "pause")),
+
+    resume: protectedProcedure
+      .input(z.object({ jobId: z.number(), note: z.string().optional().nullable() }))
+      .mutation(({ ctx, input }) => recordTimeEntry(ctx, input, "resume")),
+
+    clockOut: protectedProcedure
+      .input(z.object({ jobId: z.number(), note: z.string().optional().nullable() }))
+      .mutation(({ ctx, input }) => recordTimeEntry(ctx, input, "clock_out")),
+
+    listByJob: protectedProcedure.input(z.object({ jobId: z.number() })).query(async ({ ctx, input }) => {
+      await getJobReadableByStaff(ctx, input.jobId);
+      const entries = await db.getJobTimeEntries(input.jobId);
+      return {
+        jobId: input.jobId,
+        entries,
+        currentState: deriveClockState(entries),
+        // Open clock-in counts up to now; pauses are excluded by construction.
+        totalMinutes: computeWorkedMinutes(entries),
+      };
+    }),
+
+    // Per-technician totals. Day = server-local calendar day, week =
+    // Monday 00:00 to now (server local time; UTC on this VM). Segments
+    // are clipped to each window, so a shift spanning midnight counts
+    // its minutes on the right day.
+    listByTechnician: protectedProcedure.input(z.object({ technicianId: z.number() })).query(async ({ ctx, input }) => {
+      if (ctx.user.role === "technician") {
+        const ownId = await getOwnTechnicianId(ctx.user);
+        if (ownId === null || ownId !== input.technicianId) forbidden();
+      } else if (ctx.user.role !== "admin") {
+        forbidden();
+      }
+      const now = new Date();
+      const entries = await db.getTimeEntriesByTechnician(input.technicianId);
+      const segments = timeSegments(entries, now);
+      const startOfToday = new Date(now);
+      startOfToday.setHours(0, 0, 0, 0);
+      const startOfWeek = new Date(startOfToday);
+      // Monday = 1 ... Sunday = 0; back up to Monday.
+      startOfWeek.setDate(startOfWeek.getDate() - ((startOfWeek.getDay() + 6) % 7));
+      return {
+        technicianId: input.technicianId,
+        entries,
+        todayMinutes: minutesInWindow(segments, startOfToday, now),
+        weekMinutes: minutesInWindow(segments, startOfWeek, now),
+        totalMinutes: minutesInWindow(segments, new Date(0), now),
+      };
+    }),
+
+    // Admin-only fix-up: adjust an entry's timestamp and/or note.
+    correct: adminProcedure
+      .input(
+        z.object({
+          id: z.number(),
+          at: z.string().optional(),
+          note: z.string().optional().nullable(),
+        }),
+      )
+      .mutation(async ({ input }) => {
+        const entry = await db.getJobTimeEntryById(input.id);
+        if (!entry) throw new TRPCError({ code: "NOT_FOUND", message: "Time entry not found" });
+        const data: { at?: Date; note?: string | null } = {};
+        if (input.at !== undefined) data.at = new Date(input.at);
+        if (input.note !== undefined) data.note = input.note;
+        await db.updateJobTimeEntry(input.id, data);
+      }),
+  }),
+
+  // Job checklists (Phase 3) — per-job task list. Required items gate
+  // completion via requests.update; optional items are informational.
+  jobChecklists: router({
+    list: protectedProcedure.input(z.object({ jobId: z.number() })).query(async ({ ctx, input }) => {
+      await getJobReadableByStaff(ctx, input.jobId);
+      return db.getJobChecklistItems(input.jobId);
+    }),
+
+    add: protectedProcedure
+      .input(z.object({ jobId: z.number(), label: z.string().min(1).max(255), required: z.boolean().optional() }))
+      .mutation(async ({ ctx, input }) => {
+        await getJobWritableByStaff(ctx, input.jobId);
+        const existing = await db.getJobChecklistItems(input.jobId);
+        const sortOrder = existing.length > 0 ? Math.max(...existing.map((item) => item.sortOrder)) + 1 : 0;
+        return db.createJobChecklistItem({
+          jobId: input.jobId,
+          label: input.label,
+          required: input.required ?? false,
+          done: false,
+          sortOrder,
+        });
+      }),
+
+    toggle: protectedProcedure
+      .input(z.object({ id: z.number(), done: z.boolean() }))
+      .mutation(async ({ ctx, input }) => {
+        const item = await db.getJobChecklistItemById(input.id);
+        if (!item) throw new TRPCError({ code: "NOT_FOUND", message: "Checklist item not found" });
+        await getJobWritableByStaff(ctx, item.jobId);
+        await db.updateJobChecklistItem(input.id, {
+          done: input.done,
+          doneBy: input.done ? ctx.user.id : null,
+          doneAt: input.done ? new Date() : null,
+        });
+      }),
+
+    remove: protectedProcedure.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
+      const item = await db.getJobChecklistItemById(input.id);
+      if (!item) throw new TRPCError({ code: "NOT_FOUND", message: "Checklist item not found" });
+      await getJobWritableByStaff(ctx, item.jobId);
+      await db.deleteJobChecklistItem(input.id);
+    }),
+  }),
+
+  // Job photos (Phase 3) — base64 upload, local-file storage (see
+  // server/jobPhotos.ts). Files are served at /api/uploads/:key behind
+  // the same staff session check as tRPC (server/_core/index.ts).
+  // Removal is admin-only and deletes the file as well as the row.
+  jobPhotos: router({
+    list: protectedProcedure.input(z.object({ jobId: z.number() })).query(async ({ ctx, input }) => {
+      await getJobReadableByStaff(ctx, input.jobId);
+      return db.getJobPhotos(input.jobId);
+    }),
+
+    add: protectedProcedure
+      .input(
+        z.object({
+          jobId: z.number(),
+          base64: z.string().min(1),
+          contentType: z.string().min(1),
+          caption: z.string().optional().nullable(),
+          stage: z.enum(["before", "during", "after"]),
+        }),
+      )
+      .mutation(async ({ ctx, input }) => {
+        await getJobWritableByStaff(ctx, input.jobId);
+        const id = await saveJobPhoto({
+          jobId: input.jobId,
+          base64: input.base64,
+          contentType: input.contentType,
+          caption: input.caption ?? null,
+          stage: input.stage,
+          uploadedBy: ctx.user.id,
+        });
+        return db.getJobPhotoById(id);
+      }),
+
+    remove: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ input }) => {
+      const photo = await db.getJobPhotoById(input.id);
+      if (!photo) throw new TRPCError({ code: "NOT_FOUND", message: "Photo not found" });
+      await db.deleteJobPhoto(input.id);
+      await deleteJobPhotoFile(photo.storageKey);
+    }),
+  }),
+
+  // Job signatures (Phase 3) — customer sign-off captured on site as SVG
+  // stroke data (react-native-svg). A signature is required before a job
+  // can move to "completed". Re-signing adds a row; getByJob returns the
+  // latest.
+  jobSignatures: router({
+    capture: protectedProcedure
+      .input(
+        z.object({
+          jobId: z.number(),
+          signerName: z.string().min(1).max(255),
+          signatureData: z.string().min(1).max(100000),
+        }),
+      )
+      .mutation(async ({ ctx, input }) => {
+        await getJobWritableByStaff(ctx, input.jobId);
+        return db.createJobSignature({
+          jobId: input.jobId,
+          signerName: input.signerName,
+          signatureData: input.signatureData,
+          signedAt: new Date(),
+        });
+      }),
+
+    getByJob: protectedProcedure.input(z.object({ jobId: z.number() })).query(async ({ ctx, input }) => {
+      await getJobReadableByStaff(ctx, input.jobId);
+      return db.getJobSignatureByJobId(input.jobId);
     }),
   }),
 });

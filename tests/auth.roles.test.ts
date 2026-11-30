@@ -36,6 +36,9 @@ vi.mock("../server/db", () => {
     createServiceRequest: fn(),
     updateServiceRequest: fn(),
     deleteServiceRequest: fn(),
+    // Phase 3 — completion gate (requests.update -> completed)
+    getIncompleteRequiredChecklistItems: fn(),
+    getJobSignatureByJobId: fn(),
     getInvoices: fn(),
     getInvoiceById: fn(),
     createInvoice: fn(),

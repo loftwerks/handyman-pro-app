@@ -130,12 +130,100 @@ export const serviceRequests = mysqlTable("serviceRequests", {
   notes: text("notes"),
   customerNotes: text("customerNotes"),
   completionNotes: text("completionNotes"),
+  // Phase 3 (field operations): free-form materials used on the job,
+  // recorded by the technician on site.
+  materialsUsed: text("materialsUsed"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 });
 
 export type ServiceRequest = typeof serviceRequests.$inferSelect;
 export type InsertServiceRequest = typeof serviceRequests.$inferInsert;
+
+/**
+ * Job time entries (Phase 3) — clock-in / pause / resume / clock-out
+ * events for one service request. The state machine lives in the router
+ * (timeTracking.*): entries are append-only history, `correct` (admin
+ * only) is the only mutation. `technicianId` is the technician who
+ * performed the action; it is null only when an admin records time on a
+ * job with no technician assigned.
+ */
+export const jobTimeEntries = mysqlTable("jobTimeEntries", {
+  id: int("id").autoincrement().primaryKey(),
+  jobId: int("jobId").notNull().references(() => serviceRequests.id),
+  technicianId: int("technicianId"),
+  type: mysqlEnum("type", ["clock_in", "pause", "resume", "clock_out"]).notNull(),
+  at: timestamp("at").notNull(),
+  note: text("note"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export type JobTimeEntry = typeof jobTimeEntries.$inferSelect;
+export type InsertJobTimeEntry = typeof jobTimeEntries.$inferInsert;
+
+/**
+ * Job checklist items (Phase 3) — per-job task list. `required` items
+ * gate completion: a job cannot move to "completed" while any required
+ * item is undone (see requests.update). `doneBy` is the staff user id
+ * that ticked the item.
+ */
+export const jobChecklistItems = mysqlTable("jobChecklistItems", {
+  id: int("id").autoincrement().primaryKey(),
+  jobId: int("jobId").notNull().references(() => serviceRequests.id),
+  label: varchar("label", { length: 255 }).notNull(),
+  required: boolean("required").default(false).notNull(),
+  done: boolean("done").default(false).notNull(),
+  doneBy: int("doneBy"),
+  doneAt: timestamp("doneAt"),
+  sortOrder: int("sortOrder").default(0).notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export type JobChecklistItem = typeof jobChecklistItems.$inferSelect;
+export type InsertJobChecklistItem = typeof jobChecklistItems.$inferInsert;
+
+/**
+ * Job photos (Phase 3) — one row per uploaded photo. The file itself
+ * lives on local disk under uploads/job-photos/ (see server/jobPhotos.ts);
+ * `storageKey` is the file name, `url` is the API-served path
+ * (/api/uploads/<storageKey>). No Forge/object storage is configured in
+ * this environment, so local files are the storage until Phase 7 adds a
+ * provider — the row shape (storageKey + url) is provider-agnostic and
+ * can be re-pointed without changing the API.
+ */
+export const jobPhotos = mysqlTable("jobPhotos", {
+  id: int("id").autoincrement().primaryKey(),
+  jobId: int("jobId").notNull().references(() => serviceRequests.id),
+  storageKey: varchar("storageKey", { length: 255 }).notNull(),
+  url: text("url").notNull(),
+  caption: text("caption"),
+  stage: mysqlEnum("stage", ["before", "during", "after"]).notNull(),
+  uploadedBy: int("uploadedBy").notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export type JobPhoto = typeof jobPhotos.$inferSelect;
+export type InsertJobPhoto = typeof jobPhotos.$inferInsert;
+
+/**
+ * Job signatures (Phase 3) — customer sign-off captured on site. The app
+ * captures strokes as SVG (react-native-svg); `signatureData` holds that
+ * SVG markup, NOT a PNG. A signature is required before a job can move
+ * to "completed" (see requests.update). Only the latest signature per
+ * job is surfaced by jobSignatures.getByJob; older rows are kept as
+ * history (re-signing adds a row, it never overwrites).
+ */
+export const jobSignatures = mysqlTable("jobSignatures", {
+  id: int("id").autoincrement().primaryKey(),
+  jobId: int("jobId").notNull().references(() => serviceRequests.id),
+  signerName: varchar("signerName", { length: 255 }).notNull(),
+  signatureData: text("signatureData").notNull(),
+  signedAt: timestamp("signedAt").defaultNow().notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export type JobSignature = typeof jobSignatures.$inferSelect;
+export type InsertJobSignature = typeof jobSignatures.$inferInsert;
 
 /**
  * Invoices table

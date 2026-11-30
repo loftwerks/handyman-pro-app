@@ -34,6 +34,9 @@ yarn-error.*
 .env
 .env*.local
 
+# Phase 3: locally stored job photos (runtime data, not repo content)
+uploads/
+
 # typescript
 *.tsbuildinfo
 

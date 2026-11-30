@@ -233,4 +233,43 @@ describe("buildSeedData invariants", () => {
     const deck = data.estimateTemplates.find((t) => t.name === "Deck Board Repair");
     expect(deck?.items.some((item) => item.optional === true)).toBe(true);
   });
+
+  it("seeds Phase 3 field ops: time history, checklists, one signature, no photos", () => {
+    expect(data.timeEntries.length).toBe(EXPECTED_COUNTS.jobTimeEntries);
+    expect(data.checklistItems.length).toBe(EXPECTED_COUNTS.jobChecklistItems);
+    expect(data.signatures.length).toBe(EXPECTED_COUNTS.jobSignatures);
+    expect(EXPECTED_COUNTS.jobPhotos).toBe(0);
+    for (const entry of data.timeEntries) {
+      expect(entry.requestIndex).toBeLessThan(data.requests.length);
+      expect(entry.technicianIndex).toBeLessThan(data.technicians.length);
+      // The entry's technician is the job's assigned technician.
+      expect(data.requests[entry.requestIndex].technicianIndex).toBe(entry.technicianIndex);
+    }
+    for (const item of data.checklistItems) {
+      expect(item.requestIndex).toBeLessThan(data.requests.length);
+      expect(item.label.length).toBeGreaterThan(0);
+    }
+    for (const sig of data.signatures) {
+      expect(sig.requestIndex).toBeLessThan(data.requests.length);
+      expect(sig.signerName.length).toBeGreaterThan(0);
+      expect(sig.signatureData).toContain("<svg");
+      expect(sig.signatureData).toContain("<path");
+    }
+    // Completed faucet job (request #0): full clock-in -> clock-out
+    // history totalling 105 billable minutes, all checklist items done,
+    // and a signature — so it satisfies the completion gate.
+    const faucetEntries = data.timeEntries.filter((e) => e.requestIndex === 0);
+    expect(faucetEntries.map((e) => e.type)).toEqual(["clock_in", "pause", "resume", "clock_out"]);
+    const faucetItems = data.checklistItems.filter((i) => i.requestIndex === 0);
+    expect(faucetItems.length).toBeGreaterThan(0);
+    expect(faucetItems.filter((i) => i.required).every((i) => i.done)).toBe(true);
+    expect(data.signatures.some((s) => s.requestIndex === 0)).toBe(true);
+    // In-progress drywall job (request #4): one open clock-in, and a
+    // required checklist item still undone.
+    const drywallEntries = data.timeEntries.filter((e) => e.requestIndex === 4);
+    expect(drywallEntries.map((e) => e.type)).toEqual(["clock_in"]);
+    expect(
+      data.checklistItems.some((i) => i.requestIndex === 4 && i.required && !i.done),
+    ).toBe(true);
+  });
 });

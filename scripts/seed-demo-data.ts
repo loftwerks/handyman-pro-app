@@ -40,6 +40,11 @@ export const EXPECTED_COUNTS = {
   estimates: 7,
   estimateTemplates: 3,
   counters: 1, // the `estimate` counter row, set to the estimate count
+  // Phase 3 field operations (no seeded photos — upload is verified live)
+  jobTimeEntries: 5,
+  jobChecklistItems: 9,
+  jobPhotos: 0,
+  jobSignatures: 1,
 } as const;
 
 export const ESTIMATE_STATUSES = ["draft", "sent", "viewed", "approved", "declined", "expired", "converted"] as const;
@@ -263,6 +268,37 @@ export interface SeedData {
     customerNotes: string | null;
     propertyType: "residential" | "commercial";
   }[];
+  /** Phase 3 field operations. Request/technician references are indexes
+   * into `requests` / `technicians`. Times are day offsets + UTC hours
+   * (see atDay). No seeded photos: photo upload is verified live. */
+  timeEntries: {
+    requestIndex: number;
+    technicianIndex: number;
+    type: "clock_in" | "pause" | "resume" | "clock_out";
+    dayOffset: number; // relative to today
+    hourUTC?: number;
+    minuteUTC?: number;
+    /** When set, `at` is this many minutes before seed time instead of the
+     * fixed UTC hour — used for the open clock-in so it is never
+     * future-dated (a fixed 13:00 UTC clock-in reads 0 minutes when
+     * seeding before 13:00 UTC). */
+    minutesAgo?: number;
+    note: string | null;
+  }[];
+  checklistItems: {
+    requestIndex: number;
+    label: string;
+    required: boolean;
+    done: boolean;
+  }[];
+  signatures: {
+    requestIndex: number;
+    signerName: string;
+    dayOffset: number;
+    hourUTC: number;
+    minuteUTC: number;
+    signatureData: string; // SVG stroke markup, as captured on site
+  }[];
 }
 
 export function buildSeedData(now: Date): SeedData {
@@ -480,6 +516,43 @@ export function buildSeedData(now: Date): SeedData {
       { name: "Deck Board Repair", category: "Carpentry", categoryIndex: 2,
         items: [{ description: "Pressure-treated deck boards", quantity: 6, unitPrice: 28 }, { description: "Joists + hardware", quantity: 1, unitPrice: 92 }, { description: "Labor — deck repair (6 hrs)", quantity: 6, unitPrice: 50 }, { description: "Stain to match", quantity: 1, unitPrice: 50 }, { description: "Stain entire deck", quantity: 1, unitPrice: 150, optional: true }],
         taxRatePct: TAX_RATE_PCT, terms: "Valid 30 days.", customerNotes: null, propertyType: "residential" },
+    ],
+
+    // Phase 3 field operations.
+    // Time: request #0 (faucet, completed, Andre) has a full history —
+    // clock-in 09:00 ET, pause 10:00, resume 10:15, clock-out 11:00 ET
+    // = 105 billable minutes. Request #4 (drywall, in progress, Sofia)
+    // has an open clock-in from 30 minutes before seed time (relative,
+    // so it always reads ~30 minutes, never 0 or future-dated).
+    timeEntries: [
+      { requestIndex: 0, technicianIndex: 0, type: "clock_in", dayOffset: -13, hourUTC: 14, minuteUTC: 0, note: null },
+      { requestIndex: 0, technicianIndex: 0, type: "pause", dayOffset: -13, hourUTC: 15, minuteUTC: 0, note: "Parts run — supply lines" },
+      { requestIndex: 0, technicianIndex: 0, type: "resume", dayOffset: -13, hourUTC: 15, minuteUTC: 15, note: null },
+      { requestIndex: 0, technicianIndex: 0, type: "clock_out", dayOffset: -13, hourUTC: 16, minuteUTC: 0, note: "Leak resolved, cleaned up" },
+      { requestIndex: 4, technicianIndex: 1, type: "clock_in", dayOffset: 0, minutesAgo: 30, note: "Started second coat of mud" },
+    ],
+
+    // Checklists: request #0 (completed faucet) is fully done including
+    // its required items, so it satisfies the completion gate;
+    // request #4 (drywall, in progress) has one required item still open;
+    // request #5 (shelving, in progress) has a required item still open.
+    checklistItems: [
+      { requestIndex: 0, label: "Shut off water and drain lines", required: true, done: true },
+      { requestIndex: 0, label: "Replace cartridge and supply lines", required: true, done: true },
+      { requestIndex: 0, label: "Test for leaks and wipe down cabinet", required: false, done: true },
+      { requestIndex: 4, label: "Sand first coat smooth", required: true, done: true },
+      { requestIndex: 4, label: "Apply second coat of mud", required: true, done: false },
+      { requestIndex: 4, label: "Sand and paint to match", required: false, done: false },
+      { requestIndex: 4, label: "Clean up dust and debris", required: false, done: true },
+      { requestIndex: 5, label: "Anchor shelving to wall studs", required: true, done: false },
+      { requestIndex: 5, label: "Label shelf zones", required: false, done: false },
+    ],
+
+    // Signature: Marcus Johnson signed off the completed faucet job.
+    // Hand-written SVG scribble path, as the app captures strokes.
+    signatures: [
+      { requestIndex: 0, signerName: "Marcus Johnson", dayOffset: -13, hourUTC: 16, minuteUTC: 5,
+        signatureData: '<svg xmlns="http://www.w3.org/2000/svg" width="220" height="80" viewBox="0 0 220 80"><path d="M12 52 C 28 18, 38 20, 44 48 S 62 22, 74 44 S 96 30, 108 50 S 132 24, 146 46 S 172 34, 186 48 S 204 40, 212 44" fill="none" stroke="#111111" stroke-width="2.5" stroke-linecap="round"/></svg>' },
     ],
   };
 }

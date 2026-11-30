@@ -60,6 +60,18 @@ import {
   estimateTemplates,
   InsertEstimateTemplate,
   EstimateTemplate,
+  jobTimeEntries,
+  InsertJobTimeEntry,
+  JobTimeEntry,
+  jobChecklistItems,
+  InsertJobChecklistItem,
+  JobChecklistItem,
+  jobPhotos,
+  InsertJobPhoto,
+  JobPhoto,
+  jobSignatures,
+  InsertJobSignature,
+  JobSignature,
 } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 import {
@@ -2304,4 +2316,173 @@ export async function deleteEstimateTemplate(id: number) {
   if (!db) throw new Error("Database not available");
 
   await db.delete(estimateTemplates).where(eq(estimateTemplates.id, id));
+}
+
+// ============ PHASE 3 — FIELD OPERATIONS ============
+// Time entries, checklists, photos and signatures. All access control
+// (who may act on which job) lives in the router; these functions are
+// plain data access. Time entries are append-only history — `correct`
+// (admin only, via updateJobTimeEntry) is the sole mutation, and the
+// router stamps no audit row beyond the entry itself (keep it simple
+// per the Phase 3 scope; the entry's `at`/`note` are the record).
+// Pure time math (state derivation, worked minutes) lives in
+// server/timeMath.ts so it stays usable without the db module.
+
+export async function createJobTimeEntry(data: InsertJobTimeEntry) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const result = await db.insert(jobTimeEntries).values(data);
+  return result[0].insertId;
+}
+
+export async function getJobTimeEntries(jobId: number): Promise<JobTimeEntry[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db.select().from(jobTimeEntries).where(eq(jobTimeEntries.jobId, jobId)).orderBy(jobTimeEntries.at, jobTimeEntries.id);
+}
+
+export async function getJobTimeEntryById(id: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db.select().from(jobTimeEntries).where(eq(jobTimeEntries.id, id)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function updateJobTimeEntry(id: number, data: Partial<InsertJobTimeEntry>) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.update(jobTimeEntries).set(data).where(eq(jobTimeEntries.id, id));
+}
+
+export async function getTimeEntriesByTechnician(technicianId: number): Promise<JobTimeEntry[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db
+    .select()
+    .from(jobTimeEntries)
+    .where(eq(jobTimeEntries.technicianId, technicianId))
+    .orderBy(jobTimeEntries.at, jobTimeEntries.id);
+}
+
+export async function createJobChecklistItem(data: InsertJobChecklistItem) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const result = await db.insert(jobChecklistItems).values(data);
+  return result[0].insertId;
+}
+
+export async function getJobChecklistItems(jobId: number): Promise<JobChecklistItem[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db
+    .select()
+    .from(jobChecklistItems)
+    .where(eq(jobChecklistItems.jobId, jobId))
+    .orderBy(jobChecklistItems.sortOrder, jobChecklistItems.id);
+}
+
+export async function getJobChecklistItemById(id: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db.select().from(jobChecklistItems).where(eq(jobChecklistItems.id, id)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function updateJobChecklistItem(id: number, data: Partial<InsertJobChecklistItem>) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.update(jobChecklistItems).set(data).where(eq(jobChecklistItems.id, id));
+}
+
+export async function deleteJobChecklistItem(id: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.delete(jobChecklistItems).where(eq(jobChecklistItems.id, id));
+}
+
+/** Required items on a job that are not done — the completion gate. */
+export async function getIncompleteRequiredChecklistItems(jobId: number): Promise<JobChecklistItem[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db
+    .select()
+    .from(jobChecklistItems)
+    .where(
+      and(
+        eq(jobChecklistItems.jobId, jobId),
+        eq(jobChecklistItems.required, true),
+        eq(jobChecklistItems.done, false),
+      ),
+    );
+}
+
+export async function createJobPhoto(data: InsertJobPhoto) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const result = await db.insert(jobPhotos).values(data);
+  return result[0].insertId;
+}
+
+export async function getJobPhotos(jobId: number): Promise<JobPhoto[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db.select().from(jobPhotos).where(eq(jobPhotos.jobId, jobId)).orderBy(jobPhotos.createdAt, jobPhotos.id);
+}
+
+export async function getJobPhotoById(id: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db.select().from(jobPhotos).where(eq(jobPhotos.id, id)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function getJobPhotoByStorageKey(storageKey: string) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db.select().from(jobPhotos).where(eq(jobPhotos.storageKey, storageKey)).limit(1);
+  return result.length > 0 ? result[0] : undefined;
+}
+
+export async function deleteJobPhoto(id: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.delete(jobPhotos).where(eq(jobPhotos.id, id));
+}
+
+export async function createJobSignature(data: InsertJobSignature) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const result = await db.insert(jobSignatures).values(data);
+  return result[0].insertId;
+}
+
+/** The latest signature for a job, or undefined when none exists. */
+export async function getJobSignatureByJobId(jobId: number) {
+  const db = await getDb();
+  if (!db) return undefined;
+
+  const result = await db
+    .select()
+    .from(jobSignatures)
+    .where(eq(jobSignatures.jobId, jobId))
+    .orderBy(desc(jobSignatures.signedAt), desc(jobSignatures.id))
+    .limit(1);
+  return result.length > 0 ? result[0] : undefined;
 }
