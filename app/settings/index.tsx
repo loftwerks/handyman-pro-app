@@ -6,6 +6,7 @@ import { ScreenContainer } from "@/components/screen-container";
 import { IconSymbol } from "@/components/ui/icon-symbol";
 import { useColors } from "@/hooks/use-colors";
 import { trpc } from "@/lib/trpc";
+import { isBusinessAdmin, useMe } from "@/lib/phase8";
 
 interface FormFieldProps {
   label: string;
@@ -43,6 +44,8 @@ export default function SettingsScreen() {
   const router = useRouter();
   const colors = useColors();
   const utils = trpc.useUtils();
+  const { role } = useMe();
+  const showAdminLinks = isBusinessAdmin(role);
 
   const { data: settings, isLoading } = trpc.settings.get.useQuery();
 
@@ -212,6 +215,101 @@ export default function SettingsScreen() {
           <View className="flex-1">
             <Text className="text-base font-medium text-foreground">Service Categories</Text>
             <Text className="text-sm text-muted">Manage service types</Text>
+          </View>
+          <IconSymbol name="chevron.right" size={20} color={colors.muted} />
+        </Pressable>
+
+        {/* Phase 8 — business, team, onboarding, billing (admin only) */}
+        {showAdminLinks ? (
+          <>
+            <Pressable
+              onPress={() => router.push("/settings/business-profile" as any)}
+              style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+              className="flex-row items-center bg-surface rounded-xl p-4 border border-border mb-3"
+            >
+              <View className="w-10 h-10 rounded-full bg-primary/10 items-center justify-center mr-3">
+                <IconSymbol name="person.fill" size={20} color={colors.primary} />
+              </View>
+              <View className="flex-1">
+                <Text className="text-base font-medium text-foreground">Business Profile</Text>
+                <Text className="text-sm text-muted">Name, branding, timezone, contact</Text>
+              </View>
+              <IconSymbol name="chevron.right" size={20} color={colors.muted} />
+            </Pressable>
+
+            <Pressable
+              onPress={() => router.push("/settings/team" as any)}
+              style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+              className="flex-row items-center bg-surface rounded-xl p-4 border border-border mb-3"
+            >
+              <View className="w-10 h-10 rounded-full bg-primary/10 items-center justify-center mr-3">
+                <IconSymbol name="person.2.fill" size={20} color={colors.primary} />
+              </View>
+              <View className="flex-1">
+                <Text className="text-base font-medium text-foreground">Team</Text>
+                <Text className="text-sm text-muted">Invite members, roles, audit log</Text>
+              </View>
+              <IconSymbol name="chevron.right" size={20} color={colors.muted} />
+            </Pressable>
+
+            <Pressable
+              onPress={() => router.push("/onboarding" as any)}
+              style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+              className="flex-row items-center bg-surface rounded-xl p-4 border border-border mb-3"
+            >
+              <View className="w-10 h-10 rounded-full bg-primary/10 items-center justify-center mr-3">
+                <IconSymbol name="checkmark.circle.fill" size={20} color={colors.primary} />
+              </View>
+              <View className="flex-1">
+                <Text className="text-base font-medium text-foreground">Onboarding Checklist</Text>
+                <Text className="text-sm text-muted">Finish setting up your business</Text>
+              </View>
+              <IconSymbol name="chevron.right" size={20} color={colors.muted} />
+            </Pressable>
+
+            <Pressable
+              onPress={() => router.push("/settings/billing" as any)}
+              style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+              className="flex-row items-center bg-surface rounded-xl p-4 border border-border mb-3"
+            >
+              <View className="w-10 h-10 rounded-full bg-primary/10 items-center justify-center mr-3">
+                <IconSymbol name="creditcard.fill" size={20} color={colors.primary} />
+              </View>
+              <View className="flex-1">
+                <Text className="text-base font-medium text-foreground">Billing &amp; Plan</Text>
+                <Text className="text-sm text-muted">Trial, plans, subscription</Text>
+              </View>
+              <IconSymbol name="chevron.right" size={20} color={colors.muted} />
+            </Pressable>
+          </>
+        ) : null}
+
+        <Pressable
+          onPress={() => router.push("/legal/privacy" as any)}
+          style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+          className="flex-row items-center bg-surface rounded-xl p-4 border border-border mb-3"
+        >
+          <View className="w-10 h-10 rounded-full bg-primary/10 items-center justify-center mr-3">
+            <IconSymbol name="doc.text.fill" size={20} color={colors.primary} />
+          </View>
+          <View className="flex-1">
+            <Text className="text-base font-medium text-foreground">Privacy Policy</Text>
+            <Text className="text-sm text-muted">How your data is handled</Text>
+          </View>
+          <IconSymbol name="chevron.right" size={20} color={colors.muted} />
+        </Pressable>
+
+        <Pressable
+          onPress={() => router.push("/legal/terms" as any)}
+          style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+          className="flex-row items-center bg-surface rounded-xl p-4 border border-border mb-3"
+        >
+          <View className="w-10 h-10 rounded-full bg-primary/10 items-center justify-center mr-3">
+            <IconSymbol name="doc.text.fill" size={20} color={colors.primary} />
+          </View>
+          <View className="flex-1">
+            <Text className="text-base font-medium text-foreground">Terms of Service</Text>
+            <Text className="text-sm text-muted">Trial, billing and fair use</Text>
           </View>
           <IconSymbol name="chevron.right" size={20} color={colors.muted} />
         </Pressable>

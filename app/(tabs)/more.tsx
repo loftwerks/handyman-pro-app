@@ -4,6 +4,7 @@ import { useRouter } from "expo-router";
 import { ScreenContainer } from "@/components/screen-container";
 import { IconSymbol } from "@/components/ui/icon-symbol";
 import { useColors } from "@/hooks/use-colors";
+import { useMe } from "@/lib/phase8";
 
 interface MenuItemProps {
   title: string;
@@ -58,6 +59,9 @@ function MenuSection({ title, children }: MenuSectionProps) {
 export default function MoreScreen() {
   const router = useRouter();
   const colors = useColors();
+  // Platform console is visible ONLY to platform_admin users — business
+  // users must never see this entry point (design §5).
+  const { isPlatformAdmin } = useMe();
 
   return (
     <ScreenContainer className="px-4">
@@ -75,6 +79,12 @@ export default function MoreScreen() {
             subtitle="Manage your team members"
             icon="person.fill"
             onPress={() => router.push("/technicians" as any)}
+          />
+          <MenuItem
+            title="Team & Invites"
+            subtitle="Roles, invites, deactivation, audit log"
+            icon="person.2.fill"
+            onPress={() => router.push("/settings/team" as any)}
           />
           <MenuItem
             title="GPS Tracking"
@@ -122,6 +132,12 @@ export default function MoreScreen() {
             icon="creditcard.fill"
             onPress={() => router.push("/payments" as any)}
           />
+          <MenuItem
+            title="Billing & Plan"
+            subtitle="Trial, plans and subscription"
+            icon="creditcard.fill"
+            onPress={() => router.push("/settings/billing" as any)}
+          />
         </MenuSection>
 
         {/* Customer Portal */}
@@ -160,7 +176,25 @@ export default function MoreScreen() {
             icon="link"
             onPress={() => router.push("/integrations" as any)}
           />
+          <MenuItem
+            title="Onboarding Checklist"
+            subtitle="Finish setting up your business"
+            icon="doc.text.fill"
+            onPress={() => router.push("/onboarding" as any)}
+          />
         </MenuSection>
+
+        {/* Platform console — platform_admin only, never shown to business users. */}
+        {isPlatformAdmin ? (
+          <MenuSection title="Platform">
+            <MenuItem
+              title="Platform Console"
+              subtitle="All businesses, plans and suspensions"
+              icon="chart.bar.fill"
+              onPress={() => router.push("/platform" as any)}
+            />
+          </MenuSection>
+        ) : null}
 
         <View className="h-24" />
       </ScrollView>

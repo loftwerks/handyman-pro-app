@@ -191,6 +191,9 @@ export default function DashboardScreen() {
   const { data: stats, isLoading: statsLoading, refetch: refetchStats } = trpc.dashboard.stats.useQuery();
   const { data: todayJobs, isLoading: jobsLoading, refetch: refetchJobs } = trpc.dashboard.todayJobs.useQuery();
   const { data: clients } = trpc.clients.list.useQuery();
+  // Phase 8: business name for the dashboard header — settings.get is
+  // per-business and readable by all staff roles.
+  const { data: businessSettings } = trpc.settings.get.useQuery(undefined, { retry: false });
   const { data: schedulerStatus } = trpc.system.schedulerStatus.useQuery();
   const { data: overdueInvoices, refetch: refetchOverdue } = trpc.invoices.overdue.useQuery();
   const { data: unanswered } = trpc.estimates.unanswered.useQuery();
@@ -300,6 +303,9 @@ export default function DashboardScreen() {
           <View>
             <Text className="text-2xl font-bold text-foreground">Dashboard</Text>
             <Text className="text-base text-muted mt-1">
+              {businessSettings?.businessName
+                ? `${businessSettings.businessName} · `
+                : ""}
               {new Date().toLocaleDateString("en-US", {
                 weekday: "long",
                 month: "long",
