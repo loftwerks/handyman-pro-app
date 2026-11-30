@@ -17,6 +17,9 @@
 
 export const STAFF_PASSWORD = "DemoPass123!";
 export const PORTAL_PASSWORD = "ClientPass123!";
+/** Phase 8 — platform admin (DEV-ONLY, no business). See seed-demo.ts §10b. */
+export const PLATFORM_ADMIN_EMAIL = "platform@handypro.dev";
+export const PLATFORM_PASSWORD=<redacted>
 
 export const TAX_RATE_PCT = 6;
 
@@ -31,7 +34,7 @@ export const EXPECTED_COUNTS = {
   auditLog: 0,
   businessSettings: 2,
   serviceCategories: 12,
-  users: 7, // b1: 1 owner admin + 4 technicians; b2: 1 owner + 1 technician
+  users: 8, // b1: 1 owner + 4 technicians; b2: 1 owner + 1 technician; + 1 platform admin (businessId null)
   technicians: 5,
   clients: 13,
   portalAccounts: 3,
@@ -423,7 +426,7 @@ export function buildSeedData(now: Date): SeedData {
       { name: "General Repairs", description: "Yard work, handyman jobs and odd repairs", icon: "tool", color: "#059669" },
     ],
 
-    owner: { openId: "demo-owner", name: "Dana Owner", email: "owner@demo.handyman", role: "admin" },
+    owner: { openId: "demo-owner", name: "Dana Owner", email: "owner@demo.handyman", role: "owner" },
 
     technicianUsers: [
       { openId: "demo-tech-1", name: "Andre Whitfield", email: "tech1@demo.handyman", role: "technician" },

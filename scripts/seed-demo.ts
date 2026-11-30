@@ -70,6 +70,8 @@ import {
   invoiceTotals,
   isDevDatabaseUrl,
   PORTAL_PASSWORD,
+  PLATFORM_ADMIN_EMAIL,
+  PLATFORM_PASSWORD,
   recurringNextServiceDate,
   STAFF_PASSWORD,
   startOfToday,
@@ -828,6 +830,20 @@ async function main(): Promise<void> {
       .where(eq(clients.id, b2ClientIds[i]));
   }
 
+  // --- 10b. Phase 8 — platform admin (DEV-ONLY). No business: businessId
+  // null, role platform_admin. The platform console only. Password is a
+  // documented demo login — never use outside this local dev database.
+  const platformPasswordHash = await hashPassword(PLATFORM_PASSWORD);
+  await conn.insert(users).values({
+    businessId: null,
+    openId: "demo-platform-admin",
+    name: "Platform Admin",
+    email: PLATFORM_ADMIN_EMAIL,
+    role: "platform_admin",
+    loginMethod: "password",
+    passwordHash: platformPasswordHash,
+  });
+
   // --- 11. Verify + report counts. ---
   const tables: { label: string; table: any; sqlName: string }[] = [
     { label: "businesses", table: businesses, sqlName: "businesses" },
@@ -882,8 +898,9 @@ async function main(): Promise<void> {
   console.log(`[seed]   has nextServiceDate = start of today (${startOfToday(now).toISOString()}), so the`);
   console.log("[seed]   scheduler will generate a job from it on the server's next tick.");
   console.log("[seed] Demo logins (DEV-ONLY — local dev database only):");
-  console.log(`[seed]   Owner (admin):        owner@demo.handyman / ${STAFF_PASSWORD}`);
+  console.log(`[seed]   Owner:                owner@demo.handyman / ${STAFF_PASSWORD}`);
   console.log(`[seed]   Owner (business 2):   owner2@demo.handyman / ${STAFF_PASSWORD} (Harbor City Handyman)`);
+  console.log(`[seed]   Platform admin:       ${PLATFORM_ADMIN_EMAIL} / ${PLATFORM_PASSWORD} (DEV-ONLY, no business)`);
   console.log(`[seed]   Technician (b2):      tech2-1@demo.handyman / ${STAFF_PASSWORD} (Miguel Santos)`);
   console.log(`[seed]   Portal client (b2):   maya.chen@example.com / ${PORTAL_PASSWORD} (Maya Chen)`);
   for (let i = 0; i < data.technicianUsers.length; i++) {
