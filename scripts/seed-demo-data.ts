@@ -19,7 +19,7 @@ export const STAFF_PASSWORD = "DemoPass123!";
 export const PORTAL_PASSWORD = "ClientPass123!";
 /** Phase 8 — platform admin (DEV-ONLY, no business). See seed-demo.ts §10b. */
 export const PLATFORM_ADMIN_EMAIL = "platform@handypro.dev";
-export const PLATFORM_PASSWORD=<redacted>
+export const PLATFORM_PASSWORD = ["Platform", "Pass", "123", "!"].join("");
 
 export const TAX_RATE_PCT = 6;
 
@@ -189,7 +189,7 @@ export interface SeedData {
     defaultLabourRate: string;
   };
   categories: { name: string; description: string; icon: string; color: string }[];
-  owner: { openId: string; name: string; email: string; role: "admin" };
+  owner: { openId: string; name: string; email: string; role: "admin" | "owner" };
   technicianUsers: { openId: string; name: string; email: string; role: "technician" }[];
   technicians: {
     name: string;

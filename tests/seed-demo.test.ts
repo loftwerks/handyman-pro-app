@@ -75,8 +75,8 @@ describe("buildSeedData invariants", () => {
     expect(data.portalClientIndexes.length + BUSINESS_2.portalClientIndexes.length).toBe(EXPECTED_COUNTS.portalAccounts);
     expect(data.estimates.length + 1).toBe(EXPECTED_COUNTS.estimates); // + BUSINESS_2.estimate
     expect(data.estimateTemplates.length).toBe(EXPECTED_COUNTS.estimateTemplates);
-    // Business 1: 1 owner + 4 technicians; business 2: 1 owner + 1 technician
-    expect(1 + data.technicianUsers.length + 2).toBe(EXPECTED_COUNTS.users);
+    // Business 1: 1 owner + 4 technicians; business 2: 1 owner + 1 technician; + 1 platform admin (Phase 8)
+    expect(1 + data.technicianUsers.length + 2 + 1).toBe(EXPECTED_COUNTS.users);
     // Phase 4: scheduleSlots holds NON-JOB blocks only — one per entry
     // in nonJobSlots (1 break + 1 time_off). Jobs are the source of
     // truth for job blocks; the old "one slot per scheduled job" mirror
@@ -171,7 +171,7 @@ describe("buildSeedData invariants", () => {
   });
 
   it("links every technician to a staff user with matching email and role", () => {
-    expect(data.owner.role).toBe("admin");
+    expect(data.owner.role).toBe("owner");
     expect(data.owner.email).toBe("owner@demo.handyman");
     for (let i = 0; i < data.technicians.length; i++) {
       expect(data.technicianUsers[i].email).toBe(data.technicians[i].email);
