@@ -24,6 +24,7 @@ import {
   refundStripePayment,
 } from "./stripe";
 import { deleteJobPhotoFile, saveJobPhoto } from "./jobPhotos";
+import { clientsToCsv, parseClientCsv } from "./crm";
 import {
   computeWorkedMinutes,
   deriveClockState,
@@ -40,6 +41,41 @@ import {
   zonedTimeToUtc,
   type ScheduleWarning,
 } from "./scheduling";
+
+// ---------- Phase 5 — public booking rate limit ----------
+// In-memory per-IP rate limit for the public booking form: max 5
+// submissions per IP per hour. The map is process-local (one server),
+// which is enough for a public enquiry form; a multi-instance deploy
+// would need a shared store. Reset is exported for tests.
+const BOOKING_RATE_LIMIT_MAX = 5;
+const BOOKING_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
+const bookingSubmissionsByIp = new Map<string, number[]>();
+
+export function __resetBookingRateLimits(): void {
+  bookingSubmissionsByIp.clear();
+}
+
+function getRequestIp(ctx: { req?: unknown }): string {
+  const req = ctx.req as { ip?: unknown; headers?: Record<string, unknown> } | undefined;
+  if (typeof req?.ip === "string" && req.ip) return req.ip;
+  const forwarded = req?.headers?.["x-forwarded-for"];
+  if (typeof forwarded === "string" && forwarded) return forwarded.split(",")[0]?.trim() || "unknown";
+  return "unknown";
+}
+
+function checkBookingRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const recent = (bookingSubmissionsByIp.get(ip) ?? []).filter(
+    (t) => now - t < BOOKING_RATE_LIMIT_WINDOW_MS,
+  );
+  if (recent.length >= BOOKING_RATE_LIMIT_MAX) {
+    bookingSubmissionsByIp.set(ip, recent);
+    return false;
+  }
+  recent.push(now);
+  bookingSubmissionsByIp.set(ip, recent);
+  return true;
+}
 
 // ---------- Auth scoping helpers (Phase 0) ----------
 
@@ -477,7 +513,10 @@ export const appRouter = router({
       .input(z.object({ search: z.string().optional() }).optional())
       .query(({ input }) => db.getClients(input?.search)),
 
-    get: protectedProcedure.input(z.object({ id: z.number() })).query(({ input }) => db.getClientById(input.id)),
+    get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ input }) => {
+      // Null, never undefined, for a missing client (Phase 3 lesson).
+      return (await db.getClientById(input.id)) ?? null;
+    }),
 
     create: adminProcedure
       .input(
@@ -490,6 +529,8 @@ export const appRouter = router({
           state: z.string().optional().nullable(),
           zipCode: z.string().optional().nullable(),
           notes: z.string().optional().nullable(),
+          // Phase 5 (CRM): free-form segment, e.g. residential / commercial / vip.
+          segment: z.string().max(50).optional().nullable(),
         })
       )
       .mutation(({ input }) => db.createClient(input)),
@@ -506,6 +547,7 @@ export const appRouter = router({
           state: z.string().optional().nullable(),
           zipCode: z.string().optional().nullable(),
           notes: z.string().optional().nullable(),
+          segment: z.string().max(50).optional().nullable(),
         })
       )
       .mutation(({ input }) => {
@@ -514,6 +556,309 @@ export const appRouter = router({
       }),
 
     delete: adminProcedure.input(z.object({ id: z.number() })).mutation(({ input }) => db.deleteClient(input.id)),
+
+    // --- Phase 5 (CRM): the full client record in ONE call. ---
+    // client + properties + tags + notes + jobs + estimates + invoices
+    // + payments + communications + reviews. NOT_FOUND when the client
+    // does not exist — never undefined (Phase 3 lesson), and never null
+    // (the client screen types the result as a non-null detail object).
+    detail: protectedProcedure
+      .input(z.object({ id: z.number() }))
+      .query(async ({ input }) => {
+        const detail = await db.getClientDetail(input.id);
+        if (!detail) throw new TRPCError({ code: "NOT_FOUND", message: "Client not found" });
+        return detail;
+      }),
+
+    // --- Phase 5 (CRM): properties ---
+    createProperty: adminProcedure
+      .input(
+        z.object({
+          clientId: z.number(),
+          // Address is required; the label is optional and defaults to
+          // the address when omitted.
+          label: z.string().min(1).max(255).optional(),
+          address: z.string().min(1),
+          city: z.string().max(100).optional().nullable(),
+          state: z.string().max(50).optional().nullable(),
+          zipCode: z.string().max(20).optional().nullable(),
+          // Free-form property type, e.g. "house", "duplex".
+          propertyType: z.string().max(100).optional().nullable(),
+          isPrimary: z.boolean().optional(),
+        })
+      )
+      .mutation(({ input }) =>
+        db.createClientProperty({ ...input, label: input.label ?? input.address }),
+      ),
+
+    updateProperty: adminProcedure
+      .input(
+        z.object({
+          id: z.number(),
+          label: z.string().min(1).max(255).optional(),
+          address: z.string().optional().nullable(),
+          city: z.string().max(100).optional().nullable(),
+          state: z.string().max(50).optional().nullable(),
+          zipCode: z.string().max(20).optional().nullable(),
+          propertyType: z.string().max(100).optional().nullable(),
+          isPrimary: z.boolean().optional(),
+        })
+      )
+      .mutation(({ input }) => {
+        const { id, ...data } = input;
+        return db.updateClientProperty(id, data);
+      }),
+
+    deleteProperty: adminProcedure
+      .input(z.object({ id: z.number() }))
+      .mutation(({ input }) => db.deleteClientProperty(input.id)),
+
+    // --- Phase 5 (CRM): tags + notes + segment ---
+    tags: protectedProcedure.query(() => db.getClientTags()),
+
+    createTag: adminProcedure
+      .input(z.object({ name: z.string().min(1).max(100), color: z.string().max(20).optional().nullable() }))
+      .mutation(({ input }) => db.createClientTag(input)),
+
+    addTag: adminProcedure
+      .input(z.object({ clientId: z.number(), tagId: z.number() }))
+      .mutation(({ input }) => db.addClientTag(input.clientId, input.tagId)),
+
+    removeTag: adminProcedure
+      .input(z.object({ clientId: z.number(), tagId: z.number() }))
+      .mutation(({ input }) => db.removeClientTag(input.clientId, input.tagId)),
+
+    addNote: adminProcedure
+      .input(z.object({ clientId: z.number(), body: z.string().trim().min(1).max(5000) }))
+      .mutation(({ ctx, input }) => db.createClientNote({ ...input, authorUserId: ctx.user.id })),
+
+    setSegment: adminProcedure
+      .input(z.object({ id: z.number(), segment: z.string().max(50).nullable() }))
+      .mutation(({ input }) => db.updateClient(input.id, { segment: input.segment })),
+
+    // --- Phase 5 (CRM): client list import / export ---
+    // Export returns { csv }. Import validates every row, skips
+    // duplicates by email, and never crashes on a bad row — bad rows
+    // are reported in `errors` with their line number.
+    exportCsv: adminProcedure.query(async () => {
+      const list = await db.getClients();
+      return {
+        csv: clientsToCsv(
+          list.map((c) => ({
+            name: c.name,
+            email: c.email,
+            phone: c.phone,
+            address: c.address,
+            city: c.city,
+            state: c.state,
+            zipCode: c.zipCode,
+            segment: c.segment,
+            notes: c.notes,
+          })),
+        ),
+      };
+    }),
+
+    importCsv: adminProcedure
+      .input(z.object({ csv: z.string().min(1).max(1_000_000) }))
+      .mutation(async ({ input }) => {
+        const { rows, errors } = parseClientCsv(input.csv);
+        let created = 0;
+        // Rows rejected at parse time count as skipped too.
+        let skipped = errors.length;
+        const seenEmails = new Set<string>();
+        for (const row of rows) {
+          try {
+            if (row.email) {
+              const key = row.email.toLowerCase();
+              if (seenEmails.has(key)) {
+                skipped++;
+                errors.push(`Line ${row.line}: duplicate email "${row.email}" in file`);
+                continue;
+              }
+              seenEmails.add(key);
+              const existing = await db.getClientByEmail(row.email);
+              if (existing) {
+                skipped++;
+                continue;
+              }
+            }
+            await db.createClient({
+              name: row.name,
+              email: row.email,
+              phone: row.phone,
+              address: row.address,
+              city: row.city,
+              state: row.state,
+              zipCode: row.zipCode,
+              segment: row.segment,
+              notes: row.notes,
+            });
+            created++;
+          } catch (err) {
+            skipped++;
+            errors.push(`Line ${row.line}: ${(err as Error).message ?? "could not import row"}`);
+          }
+        }
+        return { created, skipped, errors };
+      }),
+  }),
+
+  // Phase 5 (CRM) — lead pipeline (staff).
+  leads: router({
+    list: protectedProcedure
+      .input(
+        z
+          .object({
+            status: z.enum(["new", "contacted", "quoted", "won", "lost"]).optional(),
+          })
+          .optional()
+      )
+      .query(({ input }) => db.getLeadRows(input?.status)),
+
+    get: protectedProcedure
+      .input(z.object({ id: z.number() }))
+      .query(({ input }) => db.getLeadRowById(input.id)),
+
+    create: protectedProcedure
+      .input(
+        z.object({
+          name: z.string().min(1).max(255),
+          email: z.string().email().optional().nullable(),
+          phone: z.string().max(20).optional().nullable(),
+          serviceCategoryId: z.number().optional().nullable(),
+          // Free-text service name from the staff add-lead form; resolved
+          // to a category by name when it matches one.
+          service: z.string().trim().max(100).optional(),
+          // Staff-created leads are always source "manual".
+          source: z.enum(["manual"]).optional(),
+          message: z.string().max(5000).optional().nullable(),
+          preferredDate: z
+            .string()
+            .regex(/^\d{4}-\d{2}-\d{2}$/, "preferredDate must be YYYY-MM-DD")
+            .optional()
+            .nullable(),
+          preferredTimeWindow: z.string().max(50).optional().nullable(),
+        })
+      )
+      .mutation(async ({ input }) => {
+        const { service, source: _source, serviceCategoryId, ...rest } = input;
+        let resolvedCategoryId = serviceCategoryId ?? null;
+        if (resolvedCategoryId === null && service) {
+          resolvedCategoryId = await db.resolveServiceCategoryId(service);
+        }
+        return db.createLead({
+          ...rest,
+          serviceCategoryId: resolvedCategoryId,
+          source: "manual",
+          status: "new",
+          preferredDate: input.preferredDate ? new Date(input.preferredDate) : null,
+        });
+      }),
+
+    updateStatus: protectedProcedure
+      .input(
+        z.object({
+          id: z.number(),
+          status: z.enum(["new", "contacted", "quoted", "won", "lost"]),
+        })
+      )
+      .mutation(async ({ input }) => {
+        const updated = await db.updateLead(input.id, { status: input.status });
+        if (!updated) throw new TRPCError({ code: "NOT_FOUND", message: "Lead not found" });
+        return updated;
+      }),
+
+    // Admin only: creates or links the client, creates a portal
+    // account with a staff-set initial password (returned ONCE),
+    // creates a service request from the lead, marks the lead won.
+    convert: adminProcedure
+      .input(z.object({ id: z.number(), clientId: z.number().optional() }))
+      .mutation(async ({ input }) => {
+        try {
+          return await db.convertLead(input.id, { clientId: input.clientId ?? null });
+        } catch (err) {
+          const message = (err as Error).message ?? "";
+          if (message.includes("not found")) {
+            throw new TRPCError({ code: "NOT_FOUND", message });
+          }
+          if (message.includes("already won")) {
+            throw new TRPCError({ code: "BAD_REQUEST", message });
+          }
+          throw err;
+        }
+      }),
+  }),
+
+  // Phase 5 (CRM) — public online booking. SECURITY BOUNDARY: no auth,
+  // so responses carry no staff/internal data and errors are generic.
+  // services lists id+name only; submit creates a lead and returns
+  // { leadId } only. Per-IP rate limit: 5 submissions/hour (429 beyond).
+  booking: router({
+    services: publicProcedure.query(async () => {
+      const categories = await db.getServiceCategories();
+      return categories
+        .filter((c) => c.isActive)
+        .map((c) => ({ id: c.id, name: c.name }));
+    }),
+
+    submit: publicProcedure
+      .input(
+        z.object({
+          name: z.string().trim().min(1).max(255),
+          email: z.string().trim().email().max(320),
+          phone: z.string().trim().max(20).optional(),
+          serviceCategoryId: z.number().optional(),
+          // Aliases used by the public booking form: `serviceId` is the
+          // chosen service category id, `preferredWindow` the chosen
+          // time window ("Morning" / "Afternoon" / "Evening" / "Any time"
+          // or an HH:MM window). Both spellings are accepted.
+          serviceId: z.number().optional(),
+          message: z.string().trim().max(5000).optional(),
+          preferredDate: z
+            .string()
+            .regex(/^\d{4}-\d{2}-\d{2}$/, "preferredDate must be YYYY-MM-DD")
+            .optional(),
+          preferredTimeWindow: z.string().trim().max(50).optional(),
+          preferredWindow: z.string().trim().max(50).optional(),
+        })
+      )
+      .mutation(async ({ ctx, input }) => {
+        if (!checkBookingRateLimit(getRequestIp(ctx))) {
+          throw new TRPCError({
+            code: "TOO_MANY_REQUESTS",
+            message: "Too many booking requests. Please try again later.",
+          });
+        }
+        const serviceCategoryId = input.serviceCategoryId ?? input.serviceId ?? null;
+        const preferredTimeWindow = input.preferredTimeWindow ?? input.preferredWindow ?? null;
+        if (serviceCategoryId !== null) {
+          const categories = await db.getServiceCategories();
+          if (!categories.some((c) => c.id === serviceCategoryId)) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid service selected" });
+          }
+        }
+        try {
+          const leadId = await db.createLead({
+            source: "booking",
+            name: input.name,
+            email: input.email,
+            phone: input.phone ?? null,
+            serviceCategoryId,
+            message: input.message ?? null,
+            preferredDate: input.preferredDate ? new Date(input.preferredDate) : null,
+            preferredTimeWindow,
+            status: "new",
+          });
+          return { leadId };
+        } catch {
+          // Generic: never leak internal/DB detail to a public caller.
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Something went wrong. Please try again later.",
+          });
+        }
+      }),
   }),
 
   // Technicians
@@ -736,6 +1081,8 @@ export const appRouter = router({
           const result = await db.updateServiceRequest(id, allowed);
           if (rest.status && rest.status !== currentRequest.status) {
             await db.notifyStatusUpdate(id, rest.status);
+            // Phase 5: a job that just completed triggers the review request.
+            if (rest.status === "completed") await db.requestReviewForJob(id);
           }
           return result;
         }
@@ -810,6 +1157,8 @@ export const appRouter = router({
         // Send notification for status change
         if (input.status && currentRequest && input.status !== currentRequest.status) {
           await db.notifyStatusUpdate(id, input.status);
+          // Phase 5: a job that just completed triggers the review request.
+          if (input.status === "completed") await db.requestReviewForJob(id);
         }
 
         return result;

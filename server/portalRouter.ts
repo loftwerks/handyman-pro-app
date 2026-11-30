@@ -283,6 +283,173 @@ export const portalRouter = router({
     return request;
   }),
 
+  // --- Phase 5 (CRM): completed portal ---------------------------------
+  // Every procedure below is scoped to the caller's own clientId via
+  // portalProcedure — another client's data is never reachable here.
+
+  // Upcoming jobs: new/scheduled/in-progress jobs with a date, soonest first.
+  myAppointments: portalProcedure.query(async ({ ctx }) => {
+    const clientId = (ctx as PortalContext).portalClient.clientId;
+    const jobs = await db.getServiceRequests({ clientId });
+    return jobs
+      .filter(
+        (job) =>
+          job.scheduledDate !== null &&
+          (job.status === "new" || job.status === "scheduled" || job.status === "in_progress"),
+      )
+      .sort(
+        (a, b) =>
+          new Date(a.scheduledDate as Date).getTime() - new Date(b.scheduledDate as Date).getTime(),
+      );
+  }),
+
+  // Completed jobs with their photos (Phase 3 photo gap, portal side).
+  myServiceHistory: portalProcedure.query(async ({ ctx }) => {
+    const clientId = (ctx as PortalContext).portalClient.clientId;
+    const jobs = await db.getServiceRequests({ clientId });
+    const completed = jobs.filter((job) => job.status === "completed");
+    return Promise.all(
+      completed.map(async (job) => ({ ...job, photos: await db.getJobPhotos(job.id) })),
+    );
+  }),
+
+  // Portal-channel messages with the business, newest first.
+  // Direction is presented from the CUSTOMER's perspective (the portal
+  // is the customer's view): a message the customer sent is "outbound",
+  // a message from the business is "inbound". The stored log keeps the
+  // business's perspective, so the values are flipped here — the staff
+  // detail view reads the stored rows, the portal reads these.
+  myMessages: portalProcedure.query(async ({ ctx }) => {
+    const clientId = (ctx as PortalContext).portalClient.clientId;
+    const all = await db.getClientCommunications(clientId);
+    return all
+      .filter((row) => row.channel === "portal")
+      .map((row) => ({
+        ...row,
+        direction: row.direction === "outbound" ? "inbound" : "outbound",
+      }));
+  }),
+
+  // Message the business. Stored as an inbound portal communication,
+  // visible to staff via clients.detail; the office is notified in-app.
+  sendMessage: portalProcedure
+    .input(
+      z.object({
+        subject: z.string().trim().min(1).max(255).optional().nullable(),
+        body: z.string().trim().min(1).max(5000),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const { clientId, client } = (ctx as PortalContext).portalClient;
+      const id = await db.logCommunication({
+        clientId,
+        channel: "portal",
+        direction: "inbound",
+        subject: input.subject ?? null,
+        body: input.body,
+        relatedType: null,
+        relatedId: null,
+        status: "sent",
+      });
+      await db.createNotification({
+        recipientType: "admin",
+        recipientId: OFFICE_ADMIN_USER_ID,
+        type: "status_update",
+        title: "New portal message",
+        message: `Message from ${client.name} (${client.email ?? "no email"}): ${input.body.slice(0, 200)}`,
+        relatedEntityType: "client",
+        relatedEntityId: clientId,
+      });
+      if (id === null) {
+        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Could not send message" });
+      }
+      return (await db.getClientCommunicationById(id)) ?? { id };
+    }),
+
+  // All communication history for the caller (estimates, invoices,
+  // reminders, portal messages, review requests).
+  myCommunications: portalProcedure.query(({ ctx }) =>
+    db.getClientCommunications((ctx as PortalContext).portalClient.clientId),
+  ),
+
+  // Submit a review for one of the caller's OWN completed jobs only.
+  // One review per job; a second review is rejected.
+  submitReview: portalProcedure
+    .input(
+      z.object({
+        serviceRequestId: z.number(),
+        rating: z.number().int().min(1).max(5),
+        feedback: z.string().trim().max(5000).optional().nullable(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const clientId = (ctx as PortalContext).portalClient.clientId;
+      const job = await db.getServiceRequestById(input.serviceRequestId);
+      if (!job) {
+        throw new TRPCError({ code: "NOT_FOUND", message: "Request not found" });
+      }
+      if (job.clientId !== clientId) forbidden();
+      if (job.status !== "completed") {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Only completed jobs can be reviewed",
+        });
+      }
+      const existing = await db.getReviewByServiceRequestId(input.serviceRequestId);
+      if (existing) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "This job already has a review" });
+      }
+      const id = await db.createClientReview({
+        clientId,
+        serviceRequestId: input.serviceRequestId,
+        rating: input.rating,
+        feedback: input.feedback ?? null,
+      });
+      await db.logCommunication({
+        clientId,
+        channel: "portal",
+        direction: "inbound",
+        subject: "Review submitted",
+        body: `Customer left a ${input.rating}/5 review for job #${input.serviceRequestId}${input.feedback ? `: ${input.feedback}` : ""}.`,
+        relatedType: "serviceRequest",
+        relatedId: input.serviceRequestId,
+        status: "sent",
+      });
+      return { id, clientId, serviceRequestId: input.serviceRequestId, rating: input.rating, feedback: input.feedback ?? null };
+    }),
+
+  // Edit the caller's own contact details (name/email/phone/address).
+  // When the email changes, the portal account's login email is kept
+  // in sync so the customer can still sign in with the new address.
+  updateContact: portalProcedure
+    .input(
+      z.object({
+        name: z.string().trim().min(1).max(255).optional(),
+        email: z.string().trim().email().max(320).optional(),
+        phone: z.string().trim().max(20).optional().nullable(),
+        address: z.string().optional().nullable(),
+        city: z.string().max(100).optional().nullable(),
+        state: z.string().max(50).optional().nullable(),
+        zipCode: z.string().max(20).optional().nullable(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const { clientId, accountId, client } = (ctx as PortalContext).portalClient;
+      const { email, ...rest } = input;
+      // Snapshot the old email BEFORE the update: the client row must
+      // not be compared after it has been overwritten.
+      const previousEmail = client.email;
+      await db.updateClient(clientId, { ...rest, ...(email !== undefined ? { email } : {}) });
+      if (email !== undefined && email !== previousEmail) {
+        try {
+          await portalDb.updatePortalAccountEmail(accountId, email);
+        } catch (error) {
+          console.error(`[Portal] Failed to sync portal account email for client ${clientId}:`, error);
+        }
+      }
+      return (await db.getClientById(clientId)) ?? null;
+    }),
+
   myInvoices: portalProcedure.query(({ ctx }) =>
     db.getInvoices({ clientId: (ctx as PortalContext).portalClient.clientId }),
   ),
@@ -472,7 +639,7 @@ export const portalRouter = router({
         notes: z.string().optional().nullable(),
       }),
     )
-    .mutation(({ ctx, input }) => {
+    .mutation(async ({ ctx, input }) => {
       // clientId is forced to the caller's own id — a portal caller can
       // never create a request for another client.
       const data = {
@@ -480,7 +647,33 @@ export const portalRouter = router({
         clientId: (ctx as PortalContext).portalClient.clientId,
         scheduledDate: input.scheduledDate ? new Date(input.scheduledDate) : null,
       };
-      return db.createServiceRequest(data);
+      const requestId = await db.createServiceRequest(data);
+      // Phase 5: the portal request form feeds the lead pipeline — a
+      // lead (source "portal") linked to the client and the new request,
+      // unless one already exists for this request. Best-effort: a lead
+      // failure must never lose the customer's request itself.
+      try {
+        const existing = await db.getLeadByServiceRequestId(requestId);
+        if (!existing) {
+          const { client } = (ctx as PortalContext).portalClient;
+          await db.createLead({
+            source: "portal",
+            name: client.name,
+            email: client.email ?? null,
+            phone: client.phone ?? null,
+            serviceCategoryId: input.categoryId ?? null,
+            message: input.description ?? input.title,
+            preferredDate: input.scheduledDate ? new Date(input.scheduledDate) : null,
+            preferredTimeWindow: input.scheduledStartTime ?? null,
+            status: "new",
+            clientId: (ctx as PortalContext).portalClient.clientId,
+            serviceRequestId: requestId,
+          });
+        }
+      } catch (error) {
+        console.error(`[Portal] Failed to create lead for request ${requestId}:`, error);
+      }
+      return requestId;
     }),
 
   requestReset: publicProcedure.input(z.object({ email: z.string().email() })).mutation(async ({ input }) => {

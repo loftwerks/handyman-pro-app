@@ -76,6 +76,13 @@ export async function updatePortalPassword(accountId: number, passwordHash: stri
     .where(eq(portalAccounts.id, accountId));
 }
 
+/** Change a portal account's login email (kept in sync when the client edits their contact email). */
+export async function updatePortalAccountEmail(accountId: number, email: string): Promise<void> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  await db.update(portalAccounts).set({ email }).where(eq(portalAccounts.id, accountId));
+}
+
 /** Accounts with a live (unexpired) reset token, newest first. */
 export async function listPendingResetAccounts(): Promise<PortalAccount[]> {
   const db = await getDb();

@@ -11,6 +11,9 @@ import { stripeWebhookHandler } from "../stripe";
 import { sdk } from "./sdk";
 import * as db from "../db";
 import { resolveJobPhotoPath } from "../jobPhotos";
+import { verifyPortalToken } from "./portalAuth";
+import { PORTAL_COOKIE_NAME } from "../portalRouter";
+import { parse as parseCookieHeader } from "cookie";
 
 function isPortAvailable(port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -76,33 +79,62 @@ async function startServer() {
   // sdk.authenticateRequest — cookie or Bearer token), and a technician
   // may only fetch photos of jobs assigned to their own technician
   // record. Admins may fetch any job photo; any other role gets 403.
+  // Phase 5 — a portal session is also accepted: a portal JWT (Bearer
+  // token or portal_session cookie) may fetch ONLY photos whose job
+  // belongs to that portal client's own jobs. Never serve a photo to a
+  // portal account that doesn't own the job.
   // The photo row is looked up by storageKey so a made-up key 404s
   // instead of leaking a directory listing or a file outside the
   // uploads dir (resolveJobPhotoPath also rejects traversal keys).
   app.get("/api/uploads/:key", async (req, res) => {
-    let user;
-    try {
-      // authenticateRequest takes the Express request: cookie or Bearer token.
-      user = await sdk.authenticateRequest(req);
-    } catch {
-      res.sendStatus(401);
-      return;
-    }
     const photo = await db.getJobPhotoByStorageKey(req.params.key);
     if (!photo) {
       res.sendStatus(404);
       return;
     }
-    if (user.role === "technician") {
-      const job = await db.getServiceRequestById(photo.jobId);
-      const tech = await db.getTechnicianByUserId(user.id);
-      if (!job || !tech || job.technicianId !== tech.id) {
+    let user;
+    try {
+      // authenticateRequest takes the Express request: cookie or Bearer token.
+      user = await sdk.authenticateRequest(req);
+    } catch {
+      user = null;
+    }
+    if (user) {
+      if (user.role === "technician") {
+        const job = await db.getServiceRequestById(photo.jobId);
+        const tech = await db.getTechnicianByUserId(user.id);
+        if (!job || !tech || job.technicianId !== tech.id) {
+          res.sendStatus(403);
+          return;
+        }
+      } else if (user.role !== "admin") {
         res.sendStatus(403);
         return;
       }
-    } else if (user.role !== "admin") {
-      res.sendStatus(403);
-      return;
+    } else {
+      // No staff session — try a portal session (Bearer token,
+      // x-portal-token header, or portal_session cookie).
+      let portalToken: string | null = null;
+      const authHeader = req.headers.authorization;
+      if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
+        portalToken = authHeader.slice("Bearer ".length).trim();
+      }
+      if (!portalToken && typeof req.headers["x-portal-token"] === "string") {
+        portalToken = req.headers["x-portal-token"] as string;
+      }
+      if (!portalToken && typeof req.headers.cookie === "string") {
+        portalToken = parseCookieHeader(req.headers.cookie)[PORTAL_COOKIE_NAME] ?? null;
+      }
+      const portalClientId = await verifyPortalToken(portalToken);
+      if (portalClientId === null) {
+        res.sendStatus(401);
+        return;
+      }
+      const job = await db.getServiceRequestById(photo.jobId);
+      if (!job || job.clientId !== portalClientId) {
+        res.sendStatus(403);
+        return;
+      }
     }
     let filePath: string;
     try {
