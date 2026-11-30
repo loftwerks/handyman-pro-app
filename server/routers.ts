@@ -627,6 +627,7 @@ export const appRouter = router({
             name: user.name,
             email: user.email,
             role: user.role,
+            businessId: user.businessId,
           },
         } as const;
       }),
