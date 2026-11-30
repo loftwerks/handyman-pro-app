@@ -34,6 +34,11 @@ import { trpc } from "@/lib/trpc";
 import { DayTimeline } from "@/components/day-timeline";
 import { AssignJobModal, UnassignedQueue } from "@/components/unassigned-queue";
 import {
+  integrationEntry,
+  integrationStatusLabel,
+  useIntegrationStatus,
+} from "@/lib/phase7";
+import {
   addDays,
   addMonths,
   localDateKey,
@@ -177,6 +182,12 @@ export default function ScheduleScreen() {
 
   const me = trpc.auth.me.useQuery();
   const isAdmin = me.data?.role === "admin";
+
+  // Phase 7: Google Calendar sync state for the schedule header. The
+  // per-job badges live in DayTimeline (calendarSync field on the job
+  // row, rendered only when the backend attaches it).
+  const { entries: integrationEntries, routerAvailable } = useIntegrationStatus();
+  const calendarEntry = integrationEntry(integrationEntries, "google_calendar");
 
   const weekDatesList = useMemo(() => weekDates(weekStart), [weekStart]);
   const today = new Date();
@@ -390,6 +401,17 @@ export default function ScheduleScreen() {
           {viewButton("Week", "week")}
           {viewButton("Day", "day")}
         </View>
+
+        {/* Phase 7: calendar sync state. "Not connected" is the honest
+            state until Google Calendar is configured; per-job badges
+            appear on the day view only when the backend reports them. */}
+        <Text className="text-xs text-muted px-1 mb-3">
+          {!routerAvailable
+            ? "Google Calendar status unavailable — integrations API not deployed yet."
+            : calendarEntry
+              ? `Google Calendar: ${integrationStatusLabel(calendarEntry.status, calendarEntry.liveVerifiedAt)}${calendarEntry.status === "not_configured" ? " — jobs are not synced to calendars" : ""}`
+              : "Google Calendar: status unknown."}
+        </Text>
 
         {/* Week navigation (week view only — month/day have their own) */}
         {view === "week" && (

@@ -32,6 +32,7 @@ import {
   useClockMutations,
   useTimeSummary,
 } from "@/lib/field-ops";
+import { JobIntegrationBadges } from "@/components/integration-status-badge";
 
 function localDateKey(date: Date): string {
   const y = date.getFullYear();
@@ -194,6 +195,20 @@ export default function TechnicianDayScreen() {
           <Text className="text-sm text-muted mb-3">
             {myJobs.length} job{myJobs.length === 1 ? "" : "s"} today
           </Text>
+          {/* Phase 7: day route view (ordered stops + travel times when
+              Maps is connected; honest fallback otherwise). */}
+          <Pressable
+            onPress={() =>
+              router.push(
+                `/integrations/route?date=${todayKey}&technicianId=${ownTechId}` as any,
+              )
+            }
+            style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+            className="bg-primary/10 py-3 rounded-xl items-center mb-3 flex-row justify-center"
+          >
+            <IconSymbol name="map.fill" size={18} color={colors.primary} />
+            <Text className="text-sm font-semibold text-primary ml-2">View Route</Text>
+          </Pressable>
           {myJobs.map((job) => {
             const client = getClient(job.clientId);
             return (
@@ -212,6 +227,9 @@ export default function TechnicianDayScreen() {
                   {job.address && (
                     <Text className="text-sm text-foreground mt-2">{job.address}</Text>
                   )}
+                  {/* Phase 7: per-job calendar sync / address validation
+                      — renders only when the backend attached the fields. */}
+                  <JobIntegrationBadges job={job} />
                   <Text className="text-xs text-muted mt-1 capitalize">
                     {job.status.replace("_", " ")} · {job.priority} priority
                   </Text>

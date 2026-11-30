@@ -51,6 +51,7 @@ import {
   type ScheduleJob,
   type ScheduleSlotItem,
 } from "@/lib/schedule";
+import { JobIntegrationBadges } from "@/components/integration-status-badge";
 
 export const PX_PER_HOUR = 72;
 const SNAP_MINUTES = 15;
@@ -300,6 +301,11 @@ function DraggableJobBlock(props: DraggableJobBlockProps) {
               {job.address}
             </Text>
           )}
+          {/* Phase 7: per-job calendar sync / address validation badges.
+              Rendered only when the backend attached the fields — the
+              component returns null otherwise, so tall cards are
+              unchanged until the backend reports them. */}
+          {shownHeight > 56 && <JobIntegrationBadges job={job} />}
         </View>
         {/* Resize handle: bottom strip with its own responder. */}
         <View

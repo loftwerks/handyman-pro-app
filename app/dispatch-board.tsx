@@ -49,6 +49,7 @@ import {
   type DispatchBoardJob,
   type DispatchBoardResult,
 } from "@/lib/schedule";
+import { JobIntegrationBadges } from "@/components/integration-status-badge";
 
 // react-native-maps has no web implementation: its native codegen specs
 // crash the web SSR route validation. Load it only on native; on web
@@ -342,6 +343,20 @@ export default function DispatchBoardScreen() {
                           {lateCount} LATE
                         </Text>
                       )}
+                      {/* Phase 7: day route view for this technician. */}
+                      {day.jobs.length > 0 && (
+                        <Pressable
+                          onPress={() =>
+                            router.push(
+                              `/integrations/route?date=${dateKey}&technicianId=${day.technicianId}` as any,
+                            )
+                          }
+                          style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+                          className="bg-primary/10 px-3 py-1 rounded-full mt-1"
+                        >
+                          <Text className="text-xs font-semibold text-primary">Route</Text>
+                        </Pressable>
+                      )}
                     </View>
                   </View>
 
@@ -372,6 +387,10 @@ export default function DispatchBoardScreen() {
                             {job.clientName ?? "Unknown Client"}
                             {job.address ? ` · ${job.address}` : ""}
                           </Text>
+                          {/* Phase 7: per-job calendar sync / address
+                              validation — renders only when the backend
+                              attached the fields. */}
+                          <JobIntegrationBadges job={job} />
                         </View>
                         <View className="items-end ml-2">
                           <Text className="text-xs text-muted">
