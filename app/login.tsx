@@ -97,6 +97,17 @@ export default function LoginScreen() {
           <Text className={`text-base font-semibold ${canSubmit ? "text-white" : "text-muted"}`}>Sign in</Text>
         )}
       </Pressable>
+
+      <Pressable
+        onPress={() => router.push("/signup" as any)}
+        style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+        className="mt-4 items-center"
+      >
+        <Text className="text-base text-primary font-medium">Create a business account</Text>
+      </Pressable>
+      <Text className="text-sm text-muted text-center mt-2">
+        Start a 14-day free trial — no card required.
+      </Text>
     </ScreenContainer>
   );
 }

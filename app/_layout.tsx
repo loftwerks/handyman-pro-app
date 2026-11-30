@@ -32,22 +32,32 @@ export const unstable_settings = {
  * Staff login gate (Phase 0). Unauthenticated users are sent to /login,
  * except on the login screen itself, the OAuth callback, /portal/*
  * (the customer portal has its own auth flow, owned by the portal engineer),
- * and /book (the public online booking page, Phase 5 — it must load with
- * no session at all; a public page that bounces to login is a fail).
+ * /book (the public online booking page, Phase 5 — it must load with
+ * no session at all; a public page that bounces to login is a fail),
+ * /signup and /invite (public Phase 8 flows — creating a business and
+ * accepting a team invitation), and /legal/* (public Privacy/Terms).
  */
 function AuthGate({ children }: { children: ReactNode }) {
   const { user, loading, refresh } = useAuth();
   const segments = useSegments();
   const segment = segments[0] ?? "";
-  const isExempt = segment === "login" || segment === "portal" || segment === "oauth" || segment === "book";
+  const isExempt =
+    segment === "login" ||
+    segment === "portal" ||
+    segment === "oauth" ||
+    segment === "book" ||
+    segment === "signup" ||
+    segment === "invite" ||
+    segment === "legal";
 
   const prevSegmentRef = useRef(segment);
   useEffect(() => {
     const prev = prevSegmentRef.current;
     prevSegmentRef.current = segment;
-    // After a successful login the route leaves /login; re-check the session
-    // so the gate sees the new user without a full reload.
-    if (prev === "login" && segment !== "login" && !user) {
+    // After a successful login (or signup / invite accept) the route
+    // leaves the public auth screen; re-check the session so the gate
+    // sees the new user without a full reload.
+    if ((prev === "login" || prev === "signup" || prev === "invite") && segment !== prev && !user) {
       refresh();
     }
   }, [segment, user, refresh]);
