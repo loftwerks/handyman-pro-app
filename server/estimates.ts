@@ -69,6 +69,16 @@ export const estimateLineItemSchema = z.object({
   unitPrice: z.number().min(0, "Unit price cannot be negative").max(1_000_000),
   /** Optional (add-on) items are shown to the customer but excluded from the totals. */
   optional: z.boolean().optional().default(false),
+  /**
+   * Phase 6 (price book): the price book item this line was priced
+   * from. `unitPrice` is always the SNAPSHOT price stored on the
+   * estimate — when an estimate is created from a template, the
+   * router re-resolves the CURRENT price book price into unitPrice,
+   * so a price change flows into new quotes without editing the
+   * template. A line with no priceBookItemId behaves exactly as
+   * before (free-form price).
+   */
+  priceBookItemId: z.number().int().positive().optional().nullable(),
 });
 
 /**
@@ -87,6 +97,8 @@ export type EstimateLineItemInput = {
   quantity: number;
   unitPrice: number;
   optional?: boolean;
+  /** Phase 6: price book item this line was priced from (snapshot price in unitPrice). */
+  priceBookItemId?: number | null;
 };
 
 /**

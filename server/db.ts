@@ -95,6 +95,12 @@ import {
   InsertClientReview,
   ClientReview,
   portalAccounts,
+  priceBookItems,
+  InsertPriceBookItem,
+  PriceBookItem,
+  jobCostEntries,
+  InsertJobCostEntry,
+  JobCostEntry,
 } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 import {
@@ -3279,4 +3285,142 @@ export async function requestReviewForJob(serviceRequestId: number): Promise<voi
     relatedId: serviceRequestId,
     status: "queued",
   });
+}
+
+// ============ PRICE BOOK + JOB COSTING (Phase 6) ============
+// Price book items are soft-deactivated (active=false), never hard
+// deleted while an estimate references them — deletePriceBookItem
+// refuses when any estimate or template line item references the id,
+// so history can never point at a vanished price. Job cost entries
+// are hard-deleted (admin / owning technician only, enforced in the
+// router); labour is derived from time entries, never stored here.
+
+export async function getPriceBookItems(filters?: {
+  search?: string;
+  category?: string;
+  type?: string;
+  activeOnly?: boolean;
+}): Promise<PriceBookItem[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  const conditions = [];
+  if (filters?.category) conditions.push(eq(priceBookItems.category, filters.category));
+  if (filters?.type) conditions.push(eq(priceBookItems.type, filters.type as "service" | "material"));
+  if (filters?.activeOnly) conditions.push(eq(priceBookItems.active, true));
+  if (filters?.search) {
+    const term = `%${filters.search}%`;
+    conditions.push(
+      or(like(priceBookItems.name, term), like(priceBookItems.description, term)) as never,
+    );
+  }
+  const rows =
+    conditions.length > 0
+      ? await db.select().from(priceBookItems).where(and(...conditions)).orderBy(priceBookItems.category, priceBookItems.name)
+      : await db.select().from(priceBookItems).orderBy(priceBookItems.category, priceBookItems.name);
+  return rows;
+}
+
+/** Single-row price book getter — null on a miss, never undefined (Phase 3 lesson). */
+export async function getPriceBookItemById(id: number): Promise<PriceBookItem | null> {
+  const db = await getDb();
+  if (!db) return null;
+
+  const result = await db.select().from(priceBookItems).where(eq(priceBookItems.id, id)).limit(1);
+  return result.length > 0 ? result[0] : null;
+}
+
+export async function createPriceBookItem(data: InsertPriceBookItem) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const result = await db.insert(priceBookItems).values(data);
+  return result[0].insertId;
+}
+
+export async function updatePriceBookItem(id: number, data: Partial<InsertPriceBookItem>) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.update(priceBookItems).set(data).where(eq(priceBookItems.id, id));
+}
+
+/**
+ * Delete a price book item. Refuses when any estimate or template line
+ * item references it (the reference is stored in the line-item JSON,
+ * so the check reads every row's parsed items) — deactivate instead.
+ * Returns true when deleted, false when blocked by references.
+ */
+export async function deletePriceBookItem(id: number): Promise<boolean> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const [allEstimates, allTemplates] = await Promise.all([
+    db.select({ lineItems: estimates.lineItems }).from(estimates),
+    db.select({ lineItems: estimateTemplates.lineItems }).from(estimateTemplates),
+  ]);
+  const referenced = [...allEstimates, ...allTemplates].some((row) =>
+    parseEstimateLineItems(row.lineItems).some((item) => item.priceBookItemId === id),
+  );
+  if (referenced) return false;
+  await db.delete(priceBookItems).where(eq(priceBookItems.id, id));
+  return true;
+}
+
+export async function getJobCostEntries(jobId: number): Promise<JobCostEntry[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db
+    .select()
+    .from(jobCostEntries)
+    .where(eq(jobCostEntries.jobId, jobId))
+    .orderBy(jobCostEntries.createdAt, jobCostEntries.id);
+}
+
+/** Single-row job-cost getter — null on a miss, never undefined (Phase 3 lesson). */
+export async function getJobCostEntryById(id: number): Promise<JobCostEntry | null> {
+  const db = await getDb();
+  if (!db) return null;
+
+  const result = await db.select().from(jobCostEntries).where(eq(jobCostEntries.id, id)).limit(1);
+  return result.length > 0 ? result[0] : null;
+}
+
+export async function createJobCostEntry(data: InsertJobCostEntry) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  const result = await db.insert(jobCostEntries).values(data);
+  return result[0].insertId;
+}
+
+export async function updateJobCostEntry(id: number, data: Partial<InsertJobCostEntry>) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.update(jobCostEntries).set(data).where(eq(jobCostEntries.id, id));
+}
+
+export async function deleteJobCostEntry(id: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+
+  await db.delete(jobCostEntries).where(eq(jobCostEntries.id, id));
+}
+
+/** All time entries, oldest first — for technician performance + margin reports. */
+export async function getAllJobTimeEntries(): Promise<JobTimeEntry[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db.select().from(jobTimeEntries).orderBy(jobTimeEntries.at, jobTimeEntries.id);
+}
+
+/** All client reviews — for technician performance ratings. */
+export async function getAllClientReviews(): Promise<ClientReview[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db.select().from(clientReviews).orderBy(desc(clientReviews.createdAt), desc(clientReviews.id));
 }

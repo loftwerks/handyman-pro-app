@@ -41,6 +41,17 @@ import {
   zonedTimeToUtc,
   type ScheduleWarning,
 } from "./scheduling";
+import {
+  computeJobMargin,
+  jobsBySource,
+  jobsByStatus,
+  outstandingBalances,
+  quoteConversion,
+  recurringRevenue,
+  revenueByPeriod,
+  rowsToCsv,
+  technicianPerformance,
+} from "./reports";
 
 // ---------- Phase 5 — public booking rate limit ----------
 // In-memory per-IP rate limit for the public booking form: max 5
@@ -174,6 +185,122 @@ async function getEstimateOrThrow(id: number) {
   const estimate = await db.getEstimateById(id);
   if (!estimate) throw new TRPCError({ code: "NOT_FOUND", message: "Estimate not found" });
   return estimate;
+}
+
+// ---------- Phase 6 — price book resolution ----------
+
+/**
+ * Resolve line-item prices from the CURRENT price book. A line that
+ * references a price book item gets its unitPrice replaced by the
+ * item's current unitPrice (the snapshot stored on the estimate);
+ * free-form lines pass through untouched.
+ *
+ * Strict mode (estimates.create / update): a missing or inactive
+ * referenced item is a BAD_REQUEST — the caller explicitly priced from
+ * an item that no longer exists. Lenient mode (createFromTemplate):
+ * the template's own stored price is kept as the fallback, so a
+ * template never breaks because one item was deactivated.
+ */
+async function resolvePriceBookPrices(
+  items: EstimateLineItem[],
+  opts: { strict: boolean },
+): Promise<EstimateLineItem[]> {
+  const out: EstimateLineItem[] = [];
+  for (const item of items) {
+    if (item.priceBookItemId == null) {
+      out.push(item);
+      continue;
+    }
+    const pb = await db.getPriceBookItemById(item.priceBookItemId);
+    if (!pb || !pb.active) {
+      if (opts.strict) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: pb
+            ? `Price book item ${item.priceBookItemId} ("${pb.name}") is inactive`
+            : `Price book item ${item.priceBookItemId} not found`,
+        });
+      }
+      out.push(item);
+      continue;
+    }
+    out.push({ ...item, unitPrice: parseFloat(pb.unitPrice) });
+  }
+  return out;
+}
+
+/** "YYYY-MM-DD" date-range input shared by every reports procedure. */
+const dateRangeInput = z.object({
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "startDate must be YYYY-MM-DD"),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "endDate must be YYYY-MM-DD"),
+  compareStartDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "compareStartDate must be YYYY-MM-DD").optional(),
+  compareEndDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "compareEndDate must be YYYY-MM-DD").optional(),
+});
+
+function assertDateRange(input: {
+  startDate: string;
+  endDate: string;
+  compareStartDate?: string;
+  compareEndDate?: string;
+}): void {
+  if (input.endDate < input.startDate) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: `endDate ${input.endDate} is before startDate ${input.startDate}` });
+  }
+  if ((input.compareStartDate === undefined) !== (input.compareEndDate === undefined)) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: "compareStartDate and compareEndDate must be given together",
+    });
+  }
+  if (
+    input.compareStartDate !== undefined &&
+    input.compareEndDate !== undefined &&
+    input.compareEndDate < input.compareStartDate
+  ) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: `compareEndDate ${input.compareEndDate} is before compareStartDate ${input.compareStartDate}`,
+    });
+  }
+}
+
+/** Business timezone for reports (businessSettings, default America/New_York). */
+async function getReportTimezone(): Promise<string> {
+  const settings = await db.getBusinessSettings();
+  return settings?.timezone ?? "America/New_York";
+}
+
+/**
+ * Job-origin maps for jobsBySource: leads linked to jobs, estimates
+ * converted into jobs, recurring instances that generated jobs.
+ */
+async function getJobSourceMaps(): Promise<{
+  leadSourceByJobId: Map<number, string>;
+  convertedJobIds: Set<number>;
+  recurringJobIds: Set<number>;
+}> {
+  const [allLeads, allEstimates, instances] = await Promise.all([
+    db.getLeads(),
+    db.getEstimates(),
+    db.getRecurringServiceInstances(),
+  ]);
+  return {
+    leadSourceByJobId: new Map(
+      allLeads
+        .filter((l) => l.serviceRequestId != null)
+        .map((l) => [l.serviceRequestId as number, l.source]),
+    ),
+    convertedJobIds: new Set(
+      allEstimates
+        .filter((e) => e.convertedServiceRequestId != null)
+        .map((e) => e.convertedServiceRequestId as number),
+    ),
+    recurringJobIds: new Set(
+      instances
+        .filter((i) => i.serviceRequestId != null)
+        .map((i) => i.serviceRequestId as number),
+    ),
+  };
 }
 
 /** Technician record id linked to the calling staff user (via technicians.userId), or null. */
@@ -504,6 +631,62 @@ export const appRouter = router({
         return jobs.filter((job) => job.technicianId === techId);
       }
       return jobs;
+    }),
+
+    /**
+     * Phase 6 — rebuilt dashboard data, all period-based in the BUSINESS
+     * timezone: this month's revenue vs last month's, overdue exposure,
+     * unanswered quotes, and today's schedule at a glance. dashboard.stats
+     * is untouched (its period totals stay as they are).
+     */
+    overview: protectedProcedure.query(async ({ ctx }) => {
+      const timezone = await getReportTimezone();
+      const now = new Date();
+      const todayKey = dateKeyInZone(now, timezone);
+      const [year, month] = todayKey.split("-").map(Number);
+      // First/last calendar day of this month and last month, in the business timezone.
+      const monthRange = (y: number, m: number): { startDate: string; endDate: string } => {
+        const first = `${y}-${String(m).padStart(2, "0")}-01`;
+        const next = m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, "0")}-01`;
+        const lastDay = new Date(Date.UTC(Number(next.slice(0, 4)), Number(next.slice(5, 7)) - 1, 0)).getUTCDate();
+        return { startDate: first, endDate: `${y}-${String(m).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}` };
+      };
+      const thisMonth = monthRange(year, month);
+      const lastMonth = month === 1 ? monthRange(year - 1, 12) : monthRange(year, month - 1);
+      const [invoices, overdue, unanswered] = await Promise.all([
+        db.getInvoices(),
+        db.getOverdueInvoices(),
+        db.getUnansweredEstimates(),
+      ]);
+      const thisMonthRevenue = revenueByPeriod(invoices, thisMonth.startDate, thisMonth.endDate, timezone);
+      const lastMonthRevenue = revenueByPeriod(invoices, lastMonth.startDate, lastMonth.endDate, timezone);
+      const overdueBalanceCents = overdue.reduce(
+        (sum, inv) =>
+          sum + Math.round((Number(inv.total) - Number(inv.amountPaid)) * 100),
+        0,
+      );
+      const window = dayWindowInZone(todayKey, timezone);
+      let todayJobsRaw = await db.getServiceRequestsInRange(window.start, window.end);
+      if (ctx.user.role === "technician") {
+        const techId = await getOwnTechnicianId(ctx.user);
+        todayJobsRaw = todayJobsRaw.filter((job) => job.technicianId === techId);
+      }
+      const todayJobs = await Promise.all(todayJobsRaw.map((job) => withClient(job)));
+      const thisCents = Math.round(Number(thisMonthRevenue.revenue) * 100);
+      const lastCents = Math.round(Number(lastMonthRevenue.revenue) * 100);
+      return {
+        timezone,
+        today: todayKey,
+        revenueThisMonth: thisMonthRevenue.revenue,
+        revenueLastMonth: lastMonthRevenue.revenue,
+        revenueDelta: ((thisCents - lastCents) / 100).toFixed(2),
+        revenueDeltaPercent: lastCents === 0 ? null : Number((((thisCents - lastCents) / lastCents) * 100).toFixed(1)),
+        overdueCount: overdue.length,
+        overdueBalance: (overdueBalanceCents / 100).toFixed(2),
+        unansweredCount: unanswered.length,
+        unansweredEstimates: unanswered,
+        todayJobs,
+      };
     }),
   }),
 
@@ -2046,7 +2229,10 @@ export const appRouter = router({
     get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ input }) => getEstimateOrThrow(input.id)),
 
     create: adminProcedure.input(estimateFieldsInput).mutation(async ({ input }) => {
-      const { items, totals } = totalsForEstimateInput(input);
+      // Phase 6: lines referencing a price book item are priced from
+      // the CURRENT price book price (snapshot), not the caller's price.
+      const resolvedItems = await resolvePriceBookPrices(input.lineItems, { strict: true });
+      const { items, totals } = totalsForEstimateInput({ ...input, lineItems: resolvedItems });
       const estimateNumber = await db.generateEstimateNumber();
       return db.createEstimate({
         ...estimateDbFields(input),
@@ -2079,7 +2265,11 @@ export const appRouter = router({
       const data: Partial<InsertEstimate> = { ...estimateDbFields(rest) };
       if (moneyChanged) {
         const merged = {
-          lineItems: fields.lineItems ?? ((current.lineItems as EstimateLineItem[] | null) ?? []),
+          lineItems:
+            fields.lineItems !== undefined
+              ? // Phase 6: re-price referenced lines from the current price book.
+                await resolvePriceBookPrices(fields.lineItems, { strict: true })
+              : ((current.lineItems as EstimateLineItem[] | null) ?? []),
           discountAmount: fields.discountAmount ?? parseFloat(current.discountAmount),
           taxRate: fields.taxRate ?? parseFloat(current.taxRate),
           depositAmount: fields.depositAmount ?? parseFloat(current.depositAmount),
@@ -2172,7 +2362,13 @@ export const appRouter = router({
         const { templateId, ...fields } = input;
         const template = await db.getEstimateTemplateById(templateId);
         if (!template) throw new TRPCError({ code: "NOT_FOUND", message: "Estimate template not found" });
-        const items = (template.lineItems ?? []).map((item) => estimateLineItemSchema.parse(item));
+        // Phase 6 (the DoD hinge): template lines that reference a price
+        // book item are priced from the CURRENT price book price, so a
+        // price change flows into new quotes without editing the
+        // template. Lines with no reference, or whose item is missing /
+        // inactive, keep the template's stored price.
+        const rawItems = (template.lineItems ?? []).map((item) => estimateLineItemSchema.parse(item));
+        const items = await resolvePriceBookPrices(rawItems, { strict: false });
         const taxRate = parseFloat(template.taxRate);
         const totals = computeEstimateTotals(items, {
           discountAmount: fields.discountAmount ?? 0,
@@ -2453,6 +2649,432 @@ export const appRouter = router({
     getByJob: protectedProcedure.input(z.object({ jobId: z.number() })).query(async ({ ctx, input }) => {
       await getJobReadableByStaff(ctx, input.jobId);
       return db.getJobSignatureByJobId(input.jobId);
+    }),
+  }),
+
+  // Price book (Phase 6) — structured services/materials with standard
+  // prices. Admin CRUD; staff list/search. Deleting a referenced item
+  // is refused (returns {deleted:false}) — deactivate it instead, so
+  // estimate history can never point at a vanished price.
+  priceBook: router({
+    list: protectedProcedure
+      .input(
+        z
+          .object({
+            search: z.string().optional(),
+            category: z.string().optional(),
+            type: z.enum(["service", "material"]).optional(),
+            activeOnly: z.boolean().optional(),
+          })
+          .optional(),
+      )
+      .query(({ input }) => db.getPriceBookItems(input ?? {})),
+
+    get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ input }) => {
+      // Null, never undefined, for a missing item (Phase 3 lesson).
+      return (await db.getPriceBookItemById(input.id)) ?? null;
+    }),
+
+    create: adminProcedure
+      .input(
+        z.object({
+          type: z.enum(["service", "material"]),
+          name: z.string().min(1).max(255),
+          description: z.string().optional().nullable(),
+          unit: z.string().max(50).optional(),
+          unitPrice: z.number().min(0).max(1_000_000),
+          labourRate: z.number().min(0).max(10000).optional().nullable(),
+          markupPercent: z.number().min(0).max(1000).optional().nullable(),
+          category: z.string().max(100).optional().nullable(),
+          active: z.boolean().optional(),
+        }),
+      )
+      .mutation(async ({ input }) => {
+        const id = await db.createPriceBookItem({
+          type: input.type,
+          name: input.name,
+          description: input.description ?? null,
+          unit: input.unit ?? "each",
+          unitPrice: input.unitPrice.toFixed(2),
+          labourRate: input.labourRate != null ? input.labourRate.toFixed(2) : null,
+          markupPercent: input.markupPercent != null ? input.markupPercent.toFixed(2) : null,
+          category: input.category ?? null,
+          active: input.active ?? true,
+        });
+        return db.getPriceBookItemById(id);
+      }),
+
+    update: adminProcedure
+      .input(
+        z.object({
+          id: z.number(),
+          type: z.enum(["service", "material"]).optional(),
+          name: z.string().min(1).max(255).optional(),
+          description: z.string().optional().nullable(),
+          unit: z.string().max(50).optional(),
+          unitPrice: z.number().min(0).max(1_000_000).optional(),
+          labourRate: z.number().min(0).max(10000).optional().nullable(),
+          markupPercent: z.number().min(0).max(1000).optional().nullable(),
+          category: z.string().max(100).optional().nullable(),
+          active: z.boolean().optional(),
+        }),
+      )
+      .mutation(async ({ input }) => {
+        const { id, unitPrice, labourRate, markupPercent, ...rest } = input;
+        const existing = await db.getPriceBookItemById(id);
+        if (!existing) throw new TRPCError({ code: "NOT_FOUND", message: "Price book item not found" });
+        await db.updatePriceBookItem(id, {
+          ...rest,
+          ...(unitPrice !== undefined ? { unitPrice: unitPrice.toFixed(2) } : {}),
+          ...(labourRate !== undefined
+            ? { labourRate: labourRate != null ? labourRate.toFixed(2) : null }
+            : {}),
+          ...(markupPercent !== undefined
+            ? { markupPercent: markupPercent != null ? markupPercent.toFixed(2) : null }
+            : {}),
+        });
+        return db.getPriceBookItemById(id);
+      }),
+
+    delete: adminProcedure
+      .input(z.object({ id: z.number() }))
+      .mutation(async ({ input }) => {
+        const existing = await db.getPriceBookItemById(input.id);
+        if (!existing) throw new TRPCError({ code: "NOT_FOUND", message: "Price book item not found" });
+        const deleted = await db.deletePriceBookItem(input.id);
+        return { deleted, referenced: !deleted };
+      }),
+  }),
+
+  // Job costing (Phase 6) — manual material/other costs per job, plus
+  // the margin endpoint. LABOUR is derived from Phase 3 time entries,
+  // never stored: kind "labour" is rejected on add/update so it can
+  // never double-count. Admins act on any job; a technician only on
+  // jobs assigned to their own technician record.
+  jobCosts: router({
+    list: protectedProcedure.input(z.object({ jobId: z.number() })).query(async ({ ctx, input }) => {
+      await getJobReadableByStaff(ctx, input.jobId);
+      return db.getJobCostEntries(input.jobId);
+    }),
+
+    get: protectedProcedure.input(z.object({ id: z.number() })).query(async ({ ctx, input }) => {
+      const entry = await db.getJobCostEntryById(input.id);
+      if (!entry) return null;
+      await getJobReadableByStaff(ctx, entry.jobId);
+      return entry;
+    }),
+
+    add: protectedProcedure
+      .input(
+        z.object({
+          jobId: z.number(),
+          kind: z.enum(["material", "other"]),
+          description: z.string().min(1).max(255),
+          quantity: z.number().positive().max(10000).optional(),
+          unitCost: z.number().min(0).max(1_000_000),
+          technicianId: z.number().optional().nullable(),
+        }),
+      )
+      .mutation(async ({ ctx, input }) => {
+        await getJobWritableByStaff(ctx, input.jobId);
+        const quantity = input.quantity ?? 1;
+        const totalCost = Math.round(quantity * input.unitCost * 100) / 100;
+        const id = await db.createJobCostEntry({
+          jobId: input.jobId,
+          kind: input.kind,
+          description: input.description,
+          quantity: quantity.toFixed(2),
+          unitCost: input.unitCost.toFixed(2),
+          totalCost: totalCost.toFixed(2),
+          technicianId: input.technicianId ?? null,
+        });
+        return db.getJobCostEntryById(id);
+      }),
+
+    update: protectedProcedure
+      .input(
+        z.object({
+          id: z.number(),
+          kind: z.enum(["material", "other"]).optional(),
+          description: z.string().min(1).max(255).optional(),
+          quantity: z.number().positive().max(10000).optional(),
+          unitCost: z.number().min(0).max(1_000_000).optional(),
+          technicianId: z.number().optional().nullable(),
+        }),
+      )
+      .mutation(async ({ ctx, input }) => {
+        const entry = await db.getJobCostEntryById(input.id);
+        if (!entry) throw new TRPCError({ code: "NOT_FOUND", message: "Job cost entry not found" });
+        await getJobWritableByStaff(ctx, entry.jobId);
+        const { id, quantity, unitCost, ...rest } = input;
+        const newQuantity = quantity ?? parseFloat(entry.quantity);
+        const newUnitCost = unitCost ?? parseFloat(entry.unitCost);
+        const totalCost = Math.round(newQuantity * newUnitCost * 100) / 100;
+        await db.updateJobCostEntry(id, {
+          ...rest,
+          quantity: newQuantity.toFixed(2),
+          unitCost: newUnitCost.toFixed(2),
+          totalCost: totalCost.toFixed(2),
+        });
+        return db.getJobCostEntryById(id);
+      }),
+
+    remove: protectedProcedure.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
+      const entry = await db.getJobCostEntryById(input.id);
+      if (!entry) throw new TRPCError({ code: "NOT_FOUND", message: "Job cost entry not found" });
+      await getJobWritableByStaff(ctx, entry.jobId);
+      await db.deleteJobCostEntry(input.id);
+      return { deleted: true };
+    }),
+
+    margin: protectedProcedure.input(z.object({ jobId: z.number() })).query(async ({ ctx, input }) => {
+      const job = await getJobReadableByStaff(ctx, input.jobId);
+      const [invoices, timeEntries, costEntries, technicians, settings] = await Promise.all([
+        db.getInvoices(),
+        db.getJobTimeEntries(input.jobId),
+        db.getJobCostEntries(input.jobId),
+        db.getTechnicians(),
+        db.getBusinessSettings(),
+      ]);
+      return computeJobMargin({
+        jobId: input.jobId,
+        job,
+        invoices,
+        timeEntries,
+        costEntries,
+        technicians,
+        defaultLabourRate: settings?.defaultLabourRate ?? null,
+      });
+    }),
+  }),
+
+  // Reports (Phase 6) — all queries take explicit "YYYY-MM-DD" date
+  // ranges and compute in the business timezone. Every report has a
+  // sibling *Csv procedure returning {csv}. accountantExport (admin
+  // only) dumps the underlying data for the business's accountant.
+  reports: router({
+    revenueByPeriod: protectedProcedure.input(dateRangeInput).query(async ({ input }) => {
+      assertDateRange(input);
+      const timezone = await getReportTimezone();
+      const invoices = await db.getInvoices();
+      return revenueByPeriod(
+        invoices,
+        input.startDate,
+        input.endDate,
+        timezone,
+        input.compareStartDate && input.compareEndDate
+          ? { startDate: input.compareStartDate, endDate: input.compareEndDate }
+          : null,
+      );
+    }),
+
+    revenueByPeriodCsv: protectedProcedure.input(dateRangeInput).query(async ({ input }) => {
+      assertDateRange(input);
+      const timezone = await getReportTimezone();
+      const invoices = await db.getInvoices();
+      const result = revenueByPeriod(
+        invoices,
+        input.startDate,
+        input.endDate,
+        timezone,
+        input.compareStartDate && input.compareEndDate
+          ? { startDate: input.compareStartDate, endDate: input.compareEndDate }
+          : null,
+      );
+      return {
+        csv: rowsToCsv(
+          ["startDate", "endDate", "revenue", "invoiceCount", "comparisonStartDate", "comparisonEndDate", "comparisonRevenue", "comparisonInvoiceCount", "delta", "deltaPercent"],
+          [[
+            result.startDate,
+            result.endDate,
+            result.revenue,
+            result.invoiceCount,
+            result.comparison?.startDate ?? null,
+            result.comparison?.endDate ?? null,
+            result.comparison?.revenue ?? null,
+            result.comparison?.invoiceCount ?? null,
+            result.comparison?.delta ?? null,
+            result.comparison?.deltaPercent ?? null,
+          ]],
+        ),
+      };
+    }),
+
+    jobsByStatus: protectedProcedure.query(async () => {
+      const jobs = await db.getServiceRequests();
+      return jobsByStatus(jobs);
+    }),
+
+    jobsByStatusCsv: protectedProcedure.query(async () => {
+      const jobs = await db.getServiceRequests();
+      const rows = jobsByStatus(jobs);
+      return { csv: rowsToCsv(["status", "count"], rows.map((r) => [r.status, r.count])) };
+    }),
+
+    jobsBySource: protectedProcedure.query(async () => {
+      const [jobs, maps] = await Promise.all([db.getServiceRequests(), getJobSourceMaps()]);
+      return jobsBySource(jobs, maps.leadSourceByJobId, maps.convertedJobIds, maps.recurringJobIds);
+    }),
+
+    jobsBySourceCsv: protectedProcedure.query(async () => {
+      const [jobs, maps] = await Promise.all([db.getServiceRequests(), getJobSourceMaps()]);
+      const rows = jobsBySource(jobs, maps.leadSourceByJobId, maps.convertedJobIds, maps.recurringJobIds);
+      return { csv: rowsToCsv(["source", "count"], rows.map((r) => [r.source, r.count])) };
+    }),
+
+    quoteConversion: protectedProcedure.input(dateRangeInput).query(async ({ input }) => {
+      assertDateRange(input);
+      const timezone = await getReportTimezone();
+      const estimates = await db.getEstimates();
+      return quoteConversion(estimates, input.startDate, input.endDate, timezone);
+    }),
+
+    quoteConversionCsv: protectedProcedure.input(dateRangeInput).query(async ({ input }) => {
+      assertDateRange(input);
+      const timezone = await getReportTimezone();
+      const estimates = await db.getEstimates();
+      const result = quoteConversion(estimates, input.startDate, input.endDate, timezone);
+      return {
+        csv: rowsToCsv(
+          ["startDate", "endDate", "created", "sent", "approved", "converted", "declined", "expired", "conversionRatePercent"],
+          [[result.startDate, result.endDate, result.created, result.sent, result.approved, result.converted, result.declined, result.expired, result.conversionRate]],
+        ),
+      };
+    }),
+
+    technicianPerformance: protectedProcedure.query(async () => {
+      const [technicians, jobs, timeEntries, invoices, reviews] = await Promise.all([
+        db.getTechnicians(),
+        db.getServiceRequests(),
+        db.getAllJobTimeEntries(),
+        db.getInvoices(),
+        db.getAllClientReviews(),
+      ]);
+      return technicianPerformance(technicians, jobs, timeEntries, invoices, reviews);
+    }),
+
+    technicianPerformanceCsv: protectedProcedure.query(async () => {
+      const [technicians, jobs, timeEntries, invoices, reviews] = await Promise.all([
+        db.getTechnicians(),
+        db.getServiceRequests(),
+        db.getAllJobTimeEntries(),
+        db.getInvoices(),
+        db.getAllClientReviews(),
+      ]);
+      const rows = technicianPerformance(technicians, jobs, timeEntries, invoices, reviews);
+      return {
+        csv: rowsToCsv(
+          ["technicianId", "technicianName", "jobs", "completedJobs", "hours", "revenue", "reviewCount", "averageRating"],
+          rows.map((r) => [r.technicianId, r.technicianName, r.jobs, r.completedJobs, r.hours, r.revenue, r.reviewCount, r.averageRating]),
+        ),
+      };
+    }),
+
+    outstandingBalances: protectedProcedure.query(async () => {
+      const [invoices, clients] = await Promise.all([db.getInvoices(), db.getClients()]);
+      return outstandingBalances(invoices, new Map(clients.map((c) => [c.id, c.name])));
+    }),
+
+    outstandingBalancesCsv: protectedProcedure.query(async () => {
+      const [invoices, clients] = await Promise.all([db.getInvoices(), db.getClients()]);
+      const result = outstandingBalances(invoices, new Map(clients.map((c) => [c.id, c.name])));
+      return {
+        csv: rowsToCsv(
+          ["invoiceId", "invoiceNumber", "clientId", "clientName", "total", "amountPaid", "balanceDue", "dueDate", "status", "daysOverdue"],
+          result.rows.map((r) => [r.invoiceId, r.invoiceNumber, r.clientId, r.clientName, r.total, r.amountPaid, r.balanceDue, r.dueDate, r.status, r.daysOverdue]),
+        ),
+      };
+    }),
+
+    recurringRevenue: protectedProcedure.input(dateRangeInput).query(async ({ input }) => {
+      assertDateRange(input);
+      const timezone = await getReportTimezone();
+      const [invoices, maps, services] = await Promise.all([
+        db.getInvoices(),
+        getJobSourceMaps(),
+        db.getRecurringServices(),
+      ]);
+      return recurringRevenue(invoices, maps.recurringJobIds, services, input.startDate, input.endDate, timezone);
+    }),
+
+    recurringRevenueCsv: protectedProcedure.input(dateRangeInput).query(async ({ input }) => {
+      assertDateRange(input);
+      const timezone = await getReportTimezone();
+      const [invoices, maps, services] = await Promise.all([
+        db.getInvoices(),
+        getJobSourceMaps(),
+        db.getRecurringServices(),
+      ]);
+      const result = recurringRevenue(invoices, maps.recurringJobIds, services, input.startDate, input.endDate, timezone);
+      const rows: (string | number | null)[][] = [
+        ["summary", result.startDate, result.endDate, result.revenue, result.invoiceCount, null, null, null, result.estimatedMonthlyRecurringRevenue],
+        ...result.activeServices.map((s) => ["activeService", null, null, null, null, s.title, s.frequency, s.estimatedCost, null] as (string | number | null)[]),
+      ];
+      return {
+        csv: rowsToCsv(
+          ["section", "startDate", "endDate", "revenue", "invoiceCount", "title", "frequency", "estimatedCost", "estimatedMonthlyRecurringRevenue"],
+          rows,
+        ),
+      };
+    }),
+
+    accountantExport: adminProcedure.query(async () => {
+      const [clients, invoices, payments, jobs] = await Promise.all([
+        db.getClients(),
+        db.getInvoices(),
+        db.getPayments(),
+        db.getServiceRequests(),
+      ]);
+      return {
+        clientsCsv: clientsToCsv(clients),
+        invoicesCsv: rowsToCsv(
+          ["id", "invoiceNumber", "clientId", "serviceRequestId", "subtotal", "taxAmount", "total", "amountPaid", "status", "dueDate", "paidAt", "createdAt"],
+          invoices.map((inv) => [
+            inv.id,
+            inv.invoiceNumber,
+            inv.clientId,
+            inv.serviceRequestId,
+            inv.subtotal,
+            inv.taxAmount,
+            inv.total,
+            inv.amountPaid,
+            inv.status,
+            inv.dueDate ? new Date(inv.dueDate).toISOString() : null,
+            inv.paidAt ? new Date(inv.paidAt).toISOString() : null,
+            new Date(inv.createdAt).toISOString(),
+          ]),
+        ),
+        paymentsCsv: rowsToCsv(
+          ["id", "invoiceId", "clientId", "amount", "method", "source", "status", "transactionId", "processedAt", "createdAt"],
+          payments.map((p) => [
+            p.id,
+            p.invoiceId,
+            p.clientId,
+            p.amount,
+            p.method,
+            p.source,
+            p.status,
+            p.transactionId,
+            p.processedAt ? new Date(p.processedAt).toISOString() : null,
+            new Date(p.createdAt).toISOString(),
+          ]),
+        ),
+        jobsCsv: rowsToCsv(
+          ["id", "clientId", "title", "status", "priority", "technicianId", "scheduledDate", "estimatedCost", "actualCost", "createdAt"],
+          jobs.map((j) => [
+            j.id,
+            j.clientId,
+            j.title,
+            j.status,
+            j.priority,
+            j.technicianId,
+            j.scheduledDate ? new Date(j.scheduledDate).toISOString() : null,
+            j.estimatedCost,
+            j.actualCost,
+            new Date(j.createdAt).toISOString(),
+          ]),
+        ),
+      };
     }),
   }),
 });

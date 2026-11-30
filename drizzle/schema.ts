@@ -552,6 +552,11 @@ export const businessSettings = mysqlTable("businessSettings", {
   // when an invoice first goes overdue, then again only after this many
   // days since the last reminder.
   overdueReminderDays: int("overdueReminderDays").default(7).notNull(),
+  // Phase 6 (job costing): default billable labour rate ($/hour) used
+  // when a technician has no per-technician hourlyRate. Null = no
+  // default; labour cost then falls back to 0 and is flagged as
+  // "unrated" in the margin response.
+  defaultLabourRate: decimal("defaultLabourRate", { precision: 8, scale: 2 }),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 });
 
@@ -727,6 +732,63 @@ export const estimates = mysqlTable("estimates", {
 
 export type Estimate = typeof estimates.$inferSelect;
 export type InsertEstimate = typeof estimates.$inferInsert;
+
+/**
+ * Price book (Phase 6) — a structured list of services and materials
+ * with standard prices, labour rates and mark-ups, so pricing is
+ * consistent across technicians. Estimate line items and estimate
+ * templates may reference a row via `priceBookItemId` (stored in the
+ * line-item JSON); the price is SNAPSHOTTED into the estimate's
+ * unitPrice at creation, and re-resolved from the CURRENT price book
+ * price whenever an estimate is created from a template — so a price
+ * change flows into new quotes without editing templates one by one.
+ * `labourRate` is the billable $/hour for a service item (null for
+ * materials); `markupPercent` is the standard mark-up applied to a
+ * material's cost (null when not applicable). `active=false` hides an
+ * item from new quotes without deleting history that references it.
+ */
+export const priceBookItems = mysqlTable("priceBookItems", {
+  id: int("id").autoincrement().primaryKey(),
+  type: mysqlEnum("type", ["service", "material"]).notNull(),
+  name: varchar("name", { length: 255 }).notNull(),
+  description: text("description"),
+  unit: varchar("unit", { length: 50 }).default("each").notNull(),
+  unitPrice: decimal("unitPrice", { precision: 10, scale: 2 }).notNull(),
+  labourRate: decimal("labourRate", { precision: 8, scale: 2 }),
+  markupPercent: decimal("markupPercent", { precision: 5, scale: 2 }),
+  category: varchar("category", { length: 100 }),
+  active: boolean("active").default(true).notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type PriceBookItem = typeof priceBookItems.$inferSelect;
+export type InsertPriceBookItem = typeof priceBookItems.$inferInsert;
+
+/**
+ * Job cost entries (Phase 6) — manual costs recorded against a job:
+ * materials bought, other out-of-pocket costs. LABOUR is NOT stored
+ * here: it is derived from Phase 3 time entries × the labour rate
+ * (see server/reports.ts computeJobMargin), so time corrections flow
+ * into margin automatically and labour can never double-count.
+ * `totalCost` is stored (quantity × unitCost, computed by the caller)
+ * so the row is self-contained for the accountant export.
+ */
+export const jobCostEntries = mysqlTable("jobCostEntries", {
+  id: int("id").autoincrement().primaryKey(),
+  jobId: int("jobId").notNull().references(() => serviceRequests.id),
+  kind: mysqlEnum("kind", ["labour", "material", "other"]).notNull(),
+  description: varchar("description", { length: 255 }).notNull(),
+  quantity: decimal("quantity", { precision: 10, scale: 2 }).default("1.00").notNull(),
+  unitCost: decimal("unitCost", { precision: 10, scale: 2 }).notNull(),
+  totalCost: decimal("totalCost", { precision: 10, scale: 2 }).notNull(),
+  technicianId: int("technicianId"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+
+export type JobCostEntry = typeof jobCostEntries.$inferSelect;
+export type InsertJobCostEntry = typeof jobCostEntries.$inferInsert;
 
 /**
  * Reusable estimate templates (Phase 1) — common jobs quoted repeatedly.
