@@ -7,6 +7,7 @@ import { verifyPassword } from "./_core/passwords";
 import { sdk } from "./_core/sdk";
 import { systemRouter } from "./_core/systemRouter";
 import { tenancyRouter, businessesRouter, teamRouter } from "./tenancyRouter";
+import { billingRouter, platformRouter } from "./billingRouter";
 import { portalRouter } from "./portalRouter";
 import { adminProcedure, protectedProcedure, publicProcedure, router } from "./_core/trpc";
 import { ctxBusinessId, isBusinessAdmin } from "./tenancy";
@@ -26,6 +27,7 @@ import {
   refundStripePayment,
 } from "./stripe";
 import { deleteJobPhotoFile, saveJobPhoto } from "./jobPhotos";
+import { assertWithinPlanLimits } from "./billing";
 import { clientsToCsv, parseClientCsv } from "./crm";
 import {
   computeWorkedMinutes,
@@ -599,6 +601,9 @@ export const appRouter = router({
   tenancy: tenancyRouter,
   businesses: businessesRouter,
   team: teamRouter,
+  // Phase 8 — billing + platform admin.
+  billing: billingRouter,
+  platform: platformRouter,
   portal: portalRouter,
   // Phase 7 — integrations (QuickBooks, Google Calendar, Twilio SMS,
   // SendGrid email, Google Maps). Admin-only for settings/status.
@@ -733,7 +738,12 @@ export const appRouter = router({
           segment: z.string().max(50).optional().nullable(),
         })
       )
-      .mutation(({ ctx, input }) => db.createClient({ ...input, businessId: ctxBusinessId(ctx) })),
+      .mutation(async ({ ctx, input }) => {
+        // Phase 8 — plan limits: the Starter/Trial plan allows 100 clients.
+        const businessId = ctxBusinessId(ctx);
+        await assertWithinPlanLimits(businessId, "clients");
+        return db.createClient({ ...input, businessId });
+      }),
 
     update: adminProcedure
       .input(
@@ -1088,7 +1098,12 @@ export const appRouter = router({
           hourlyRate: z.string().optional().nullable(),
         })
       )
-      .mutation(({ ctx, input }) => db.createTechnician({ ...input, businessId: ctxBusinessId(ctx) })),
+      .mutation(async ({ ctx, input }) => {
+        // Phase 8 — plan limits: the Starter/Trial plan allows 3 technicians.
+        const businessId = ctxBusinessId(ctx);
+        await assertWithinPlanLimits(businessId, "technicians");
+        return db.createTechnician({ ...input, businessId });
+      }),
 
     update: adminProcedure
       .input(

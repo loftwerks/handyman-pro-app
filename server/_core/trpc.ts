@@ -71,6 +71,44 @@ const requireUser = t.middleware(async (opts) => {
 
 export const protectedProcedure = t.procedure.use(requireUser);
 
+/**
+ * Phase 8 — platform admin middleware: the caller must be signed in,
+ * active, role platform_admin, and attached to NO business (businessId
+ * null). Platform admins must never reach a business procedure, and
+ * business users must never reach a platform procedure.
+ */
+export const platformAdminProcedure = t.procedure.use(
+  t.middleware(async (opts) => {
+    const { ctx, next } = opts;
+
+    if (!ctx.user) {
+      throw new TRPCError({ code: "UNAUTHORIZED", message: UNAUTHED_ERR_MSG });
+    }
+
+    if (ctx.user.isActive === false) {
+      throw new TRPCError({
+        code: "UNAUTHORIZED",
+        message: "Account deactivated",
+      });
+    }
+
+    if (ctx.user.role !== "platform_admin" || ctx.user.businessId != null) {
+      throw new TRPCError({
+        code: "FORBIDDEN",
+        message: "Platform admin access only",
+      });
+    }
+
+    return next({
+      ctx: {
+        ...ctx,
+        user: ctx.user,
+      },
+    });
+  }),
+);
+
+
 export const adminProcedure = t.procedure.use(
   t.middleware(async (opts) => {
     const { ctx, next } = opts;

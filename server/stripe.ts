@@ -2,6 +2,7 @@ import Stripe from "stripe";
 import type { Request, Response } from "express";
 import { TRPCError } from "@trpc/server";
 import * as db from "./db";
+import { applySubscriptionEvent, applySubscriptionInvoiceEvent } from "./billing";
 import type { Invoice } from "../drizzle/schema";
 
 /**
@@ -475,6 +476,22 @@ export async function applyStripeEvent(event: Stripe.Event): Promise<WebhookAppl
         await recomputeInvoicePaidAmount(payment.businessId, payment.invoiceId);
       }
       return { applied: true, reason: "charge.refunded" };
+    }
+
+    // Phase 8 — billing subscriptions. The webhook is the source of
+    // truth for plan/status: a subscription event flips the business
+    // row (trialing/active/past_due+grace/cancelled). See server/billing.ts.
+    case "customer.subscription.created":
+    case "customer.subscription.updated":
+    case "customer.subscription.deleted": {
+      const sub = event.data.object as Stripe.Subscription;
+      return applySubscriptionEvent(sub, event.id, event.type);
+    }
+
+    case "invoice.paid":
+    case "invoice.payment_failed": {
+      const invoice = event.data.object as Stripe.Invoice;
+      return applySubscriptionInvoiceEvent(invoice, event.type, event.id);
     }
 
     default:

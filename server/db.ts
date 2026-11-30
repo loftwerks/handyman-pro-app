@@ -1,5 +1,6 @@
 import { eq, desc, and, gte, lte, gt, sql, like, or, isNull, inArray, ne } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
+import type { MySqlTable } from "drizzle-orm/mysql-core";
 import mysql from "mysql2";
 import { Expo } from "expo-server-sdk";
 import type { ExpoPushMessage, ExpoPushTicket } from "expo-server-sdk";
@@ -3992,4 +3993,302 @@ export async function getAuditLog(businessId: number, limit = 100): Promise<Audi
     .where(eq(auditLog.businessId, businessId))
     .orderBy(desc(auditLog.createdAt), desc(auditLog.id))
     .limit(limit);
+}
+
+/** Platform-level audit view: all businesses, newest first. No PII is stored in audit details. */
+export async function getPlatformAuditLog(limit = 100): Promise<AuditLogEntry[]> {
+  const db = await getDb();
+  if (!db) return [];
+  return db
+    .select()
+    .from(auditLog)
+    .orderBy(desc(auditLog.createdAt), desc(auditLog.id))
+    .limit(limit);
+}
+
+// --- Billing lookups (Phase 8) ---
+
+export async function getBusinessByStripeCustomerId(customerId: string): Promise<Business | null> {
+  const db = await getDb();
+  if (!db) return null;
+  const rows = await db.select().from(businesses).where(eq(businesses.stripeCustomerId, customerId)).limit(1);
+  return rows.length > 0 ? rows[0] : null;
+}
+
+export async function getBusinessByStripeSubscriptionId(subscriptionId: string): Promise<Business | null> {
+  const db = await getDb();
+  if (!db) return null;
+  const rows = await db
+    .select()
+    .from(businesses)
+    .where(eq(businesses.stripeSubscriptionId, subscriptionId))
+    .limit(1);
+  return rows.length > 0 ? rows[0] : null;
+}
+
+/** Counts the platform console shows (counts only — never customer PII). */
+export async function getBusinessCounts(businessId: number): Promise<{
+  users: number;
+  technicians: number;
+  clients: number;
+  jobs: number;
+  invoices: number;
+  estimates: number;
+  leads: number;
+}> {
+  const db = await getDb();
+  if (!db) return { users: 0, technicians: 0, clients: 0, jobs: 0, invoices: 0, estimates: 0, leads: 0 };
+  const countOne = async (table: MySqlTable): Promise<number> => {
+    const [rows] = await db.execute(
+      sql`select count(*) as \`count\` from ${table} where \`businessId\` = ${businessId}`,
+    );
+    const row = (rows as unknown as Array<{ count: number }>)[0];
+    return row?.count ?? 0;
+  };
+  const [usersCount, techniciansCount, clientsCount, jobsCount, invoicesCount, estimatesCount, leadsCount] =
+    await Promise.all([
+      countOne(users),
+      countOne(technicians),
+      countOne(clients),
+      countOne(serviceRequests),
+      countOne(invoices),
+      countOne(estimates),
+      countOne(leads),
+    ]);
+  return {
+    users: usersCount,
+    technicians: techniciansCount,
+    clients: clientsCount,
+    jobs: jobsCount,
+    invoices: invoicesCount,
+    estimates: estimatesCount,
+    leads: leadsCount,
+  };
+}
+
+/** Stamp the owning business on a webhook event row once it is resolved from the payload. */
+export async function setStripeWebhookEventBusinessId(eventId: string, businessId: number): Promise<void> {
+  const db = await getDb();
+  if (!db) return;
+  await db
+    .update(stripeWebhookEvents)
+    .set({ businessId })
+    .where(eq(stripeWebhookEvents.eventId, eventId));
+}
+
+// --- Tenant export / delete (Phase 8) ---
+
+/**
+ * Export every row a business owns, as a JSON bundle. Password hashes and
+ * reset tokens are stripped from user / portal rows — an export is a data
+ * portability artifact, never a credential leak. The business row itself
+ * is included under `business`.
+ */
+export async function exportBusinessData(businessId: number): Promise<Record<string, unknown[]>> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  // Plain selects per table (typed individually — drizzle tables differ).
+  const business = await getBusinessById(businessId);
+  const [
+    settingsRows,
+    userRows,
+    clientRows,
+    clientPropertyRows,
+    clientTagRows,
+    clientTagLinkRows,
+    clientNoteRows,
+    clientCommunicationRows,
+    clientReviewRows,
+    leadRows,
+    portalAccountRows,
+    technicianRows,
+    serviceCategoryRows,
+    serviceRequestRows,
+    jobTimeEntryRows,
+    jobChecklistItemRows,
+    jobPhotoRows,
+    jobSignatureRows,
+    invoiceRows,
+    paymentRows,
+    invoiceDeliveryRows,
+    invoiceReceiptRows,
+    scheduleSlotRows,
+    notificationRows,
+    notificationPreferenceRows,
+    pushTokenRows,
+    recurringServiceRows,
+    recurringServiceInstanceRows,
+    estimateRows,
+    estimateTemplateRows,
+    priceBookItemRows,
+    jobCostEntryRows,
+    integrationSettingRows,
+    integrationTokenRows,
+    integrationSyncStateRows,
+    messageDeliveryRows,
+    counterRows,
+    invitationRows,
+    auditRows,
+    webhookEventRows,
+  ] = await Promise.all([
+    db.select().from(businessSettings).where(eq(businessSettings.businessId, businessId)),
+    db.select().from(users).where(eq(users.businessId, businessId)),
+    db.select().from(clients).where(eq(clients.businessId, businessId)),
+    db.select().from(clientProperties).where(eq(clientProperties.businessId, businessId)),
+    db.select().from(clientTags).where(eq(clientTags.businessId, businessId)),
+    db.select().from(clientTagLinks).where(eq(clientTagLinks.businessId, businessId)),
+    db.select().from(clientNotes).where(eq(clientNotes.businessId, businessId)),
+    db.select().from(clientCommunications).where(eq(clientCommunications.businessId, businessId)),
+    db.select().from(clientReviews).where(eq(clientReviews.businessId, businessId)),
+    db.select().from(leads).where(eq(leads.businessId, businessId)),
+    db.select().from(portalAccounts).where(eq(portalAccounts.businessId, businessId)),
+    db.select().from(technicians).where(eq(technicians.businessId, businessId)),
+    db.select().from(serviceCategories).where(eq(serviceCategories.businessId, businessId)),
+    db.select().from(serviceRequests).where(eq(serviceRequests.businessId, businessId)),
+    db.select().from(jobTimeEntries).where(eq(jobTimeEntries.businessId, businessId)),
+    db.select().from(jobChecklistItems).where(eq(jobChecklistItems.businessId, businessId)),
+    db.select().from(jobPhotos).where(eq(jobPhotos.businessId, businessId)),
+    db.select().from(jobSignatures).where(eq(jobSignatures.businessId, businessId)),
+    db.select().from(invoices).where(eq(invoices.businessId, businessId)),
+    db.select().from(payments).where(eq(payments.businessId, businessId)),
+    db.select().from(invoiceDeliveries).where(eq(invoiceDeliveries.businessId, businessId)),
+    db.select().from(invoiceReceipts).where(eq(invoiceReceipts.businessId, businessId)),
+    db.select().from(scheduleSlots).where(eq(scheduleSlots.businessId, businessId)),
+    db.select().from(notifications).where(eq(notifications.businessId, businessId)),
+    db.select().from(notificationPreferences).where(eq(notificationPreferences.businessId, businessId)),
+    db.select().from(pushTokens).where(eq(pushTokens.businessId, businessId)),
+    db.select().from(recurringServices).where(eq(recurringServices.businessId, businessId)),
+    db.select().from(recurringServiceInstances).where(eq(recurringServiceInstances.businessId, businessId)),
+    db.select().from(estimates).where(eq(estimates.businessId, businessId)),
+    db.select().from(estimateTemplates).where(eq(estimateTemplates.businessId, businessId)),
+    db.select().from(priceBookItems).where(eq(priceBookItems.businessId, businessId)),
+    db.select().from(jobCostEntries).where(eq(jobCostEntries.businessId, businessId)),
+    db.select().from(integrationSettings).where(eq(integrationSettings.businessId, businessId)),
+    db.select().from(integrationTokens).where(eq(integrationTokens.businessId, businessId)),
+    db.select().from(integrationSyncState).where(eq(integrationSyncState.businessId, businessId)),
+    db.select().from(messageDeliveries).where(eq(messageDeliveries.businessId, businessId)),
+    db.select().from(counters).where(eq(counters.businessId, businessId)),
+    db.select().from(invitations).where(eq(invitations.businessId, businessId)),
+    db.select().from(auditLog).where(eq(auditLog.businessId, businessId)),
+    db.select().from(stripeWebhookEvents).where(eq(stripeWebhookEvents.businessId, businessId)),
+  ]);
+  const stripUserSecrets = (row: Record<string, unknown>) => {
+    const { passwordHash: _passwordHash, ...rest } = row;
+    void _passwordHash;
+    return rest;
+  };
+  const stripPortalSecrets = (row: Record<string, unknown>) => {
+    const { passwordHash: _ph, resetTokenHash: _rt, ...rest } = row;
+    void _ph;
+    void _rt;
+    return rest;
+  };
+  return {
+    business: business ? [business] : [],
+    businessSettings: settingsRows,
+    users: userRows.map((row) => stripUserSecrets(row as unknown as Record<string, unknown>)),
+    clients: clientRows,
+    clientProperties: clientPropertyRows,
+    clientTags: clientTagRows,
+    clientTagLinks: clientTagLinkRows,
+    clientNotes: clientNoteRows,
+    clientCommunications: clientCommunicationRows,
+    clientReviews: clientReviewRows,
+    leads: leadRows,
+    portalAccounts: portalAccountRows.map((row) => stripPortalSecrets(row as unknown as Record<string, unknown>)),
+    technicians: technicianRows,
+    serviceCategories: serviceCategoryRows,
+    serviceRequests: serviceRequestRows,
+    jobTimeEntries: jobTimeEntryRows,
+    jobChecklistItems: jobChecklistItemRows,
+    jobPhotos: jobPhotoRows,
+    jobSignatures: jobSignatureRows,
+    invoices: invoiceRows,
+    payments: paymentRows,
+    invoiceDeliveries: invoiceDeliveryRows,
+    invoiceReceipts: invoiceReceiptRows,
+    scheduleSlots: scheduleSlotRows,
+    notifications: notificationRows,
+    notificationPreferences: notificationPreferenceRows,
+    pushTokens: pushTokenRows,
+    recurringServices: recurringServiceRows,
+    recurringServiceInstances: recurringServiceInstanceRows,
+    estimates: estimateRows,
+    estimateTemplates: estimateTemplateRows,
+    priceBookItems: priceBookItemRows,
+    jobCostEntries: jobCostEntryRows,
+    integrationSettings: integrationSettingRows,
+    integrationTokens: integrationTokenRows,
+    integrationSyncState: integrationSyncStateRows,
+    messageDeliveries: messageDeliveryRows,
+    counters: counterRows,
+    invitations: invitationRows,
+    auditLog: auditRows,
+    stripeWebhookEvents: webhookEventRows,
+  };
+}
+
+/**
+ * Delete a whole tenant transactionally. Children first (MySQL FKs have
+ * no ON DELETE CASCADE on most tables), the businesses row last. The
+ * caller cancels the Stripe subscription first and writes the audit
+ * entry afterwards (an audit row written inside this transaction would
+ * be deleted with the rest).
+ */
+export async function deleteTenantData(businessId: number): Promise<void> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  await db.transaction(async (tx) => {
+    const wipe = async (table: MySqlTable) =>
+      tx.execute(sql`delete from ${table} where \`businessId\` = ${businessId}`);
+    // Job children (FK jobId -> serviceRequests).
+    await wipe(jobTimeEntries);
+    await wipe(jobChecklistItems);
+    await wipe(jobPhotos);
+    await wipe(jobSignatures);
+    await wipe(jobCostEntries);
+    // Invoice children (FK invoiceId -> invoices).
+    await wipe(payments);
+    await wipe(invoiceDeliveries);
+    await wipe(invoiceReceipts);
+    // Estimates (FK clientId -> clients, convertedServiceRequestId -> serviceRequests).
+    await wipe(estimates);
+    // Recurring instances (FK serviceRequestId -> serviceRequests).
+    await wipe(recurringServiceInstances);
+    // Client children (FK clientId -> clients).
+    await wipe(clientProperties);
+    await wipe(clientTagLinks);
+    await wipe(clientNotes);
+    await wipe(clientCommunications);
+    await wipe(clientReviews);
+    await wipe(portalAccounts);
+    await wipe(leads);
+    await wipe(messageDeliveries);
+    // Invoices, then jobs.
+    await wipe(invoices);
+    await wipe(serviceRequests);
+    await wipe(recurringServices);
+    await wipe(scheduleSlots);
+    // Messaging / integrations / misc.
+    await wipe(notifications);
+    await wipe(notificationPreferences);
+    await wipe(pushTokens);
+    await wipe(integrationTokens);
+    await wipe(integrationSyncState);
+    await wipe(integrationSettings);
+    await wipe(estimateTemplates);
+    await wipe(priceBookItems);
+    await wipe(counters);
+    await wipe(clientTags);
+    // Parents.
+    await wipe(clients);
+    await wipe(technicians);
+    await wipe(serviceCategories);
+    await wipe(invitations);
+    await wipe(auditLog);
+    await wipe(businessSettings);
+    await wipe(stripeWebhookEvents);
+    await wipe(users);
+    await tx.delete(businesses).where(eq(businesses.id, businessId));
+  });
 }

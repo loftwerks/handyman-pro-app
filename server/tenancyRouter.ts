@@ -25,6 +25,7 @@ import { sdk } from "./_core/sdk";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { COOKIE_NAME, ONE_YEAR_MS } from "../shared/const.js";
 import * as db from "./db";
+import { getStripeClient, isStripeConfigured } from "./stripe";
 import type { Business, User } from "../drizzle/schema";
 
 const SIGNUP_RATE_LIMIT_MAX = 5;
@@ -297,6 +298,96 @@ export const businessesRouter = router({
   // updateProfile below is the same handler under the explicit name.
   profile: adminProcedure.input(profileInput).mutation(async ({ ctx, input }) => profileHandler(ctx, input)),
   updateProfile: adminProcedure.input(profileInput).mutation(async ({ ctx, input }) => profileHandler(ctx, input)),
+
+  /**
+   * Phase 8 — tenant export (owner only). JSON bundle of every row the
+   * business owns; password hashes and reset tokens are stripped (see
+   * db.exportBusinessData). Audit-logged.
+   */
+  exportData: adminProcedure.mutation(async ({ ctx }) => {
+    const businessId = ctxBusinessId(ctx);
+    if (ctx.user.role !== "owner") {
+      throw new TRPCError({
+        code: "FORBIDDEN",
+        message: "Only the business owner can export tenant data",
+      });
+    }
+    const business = await db.getBusinessById(businessId);
+    if (!business) throw new TRPCError({ code: "NOT_FOUND", message: "Business not found" });
+    const tables = await db.exportBusinessData(businessId);
+    await db.logAudit({
+      businessId,
+      actorUserId: ctx.user.id,
+      action: "business.exported",
+      entityType: "business",
+      entityId: businessId,
+      details: { slug: business.slug },
+    });
+    return {
+      business: { id: business.id, name: business.name, slug: business.slug, plan: business.plan },
+      exportedAt: new Date(),
+      tables,
+    };
+  }),
+
+  /**
+   * Phase 8 — tenant delete (owner only). Cancels the Stripe
+   * subscription immediately, then deletes all business rows
+   * transactionally (FK order, db.deleteTenantData). The audit entry is
+   * written AFTER the delete (a row written inside the transaction
+   * would be deleted with the rest) and survives as an orphan row
+   * referencing the deleted business id. Platform admins may
+   * suspend/reactivate but NOT delete tenant data.
+   */
+  deleteTenant: adminProcedure
+    .input(z.object({ confirmSlug: z.string().min(1) }))
+    .mutation(async ({ ctx, input }) => {
+      const businessId = ctxBusinessId(ctx);
+      if (ctx.user.role !== "owner") {
+        throw new TRPCError({
+          code: "FORBIDDEN",
+          message: "Only the business owner can delete the business",
+        });
+      }
+      const business = await db.getBusinessById(businessId);
+      if (!business) throw new TRPCError({ code: "NOT_FOUND", message: "Business not found" });
+      if (input.confirmSlug !== business.slug) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `confirmSlug does not match this business slug ("${business.slug}") — tenant not deleted`,
+        });
+      }
+      // Cancel billing first: never delete data while Stripe keeps charging.
+      let stripeCancelled = false;
+      if (business.stripeSubscriptionId) {
+        if (!isStripeConfigured()) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message:
+              "This business has a Stripe subscription but Stripe is not configured on this server — refusing to delete while billing may continue. Configure Stripe or cancel the subscription in the Stripe dashboard first.",
+          });
+        }
+        const client = getStripeClient();
+        if (!client) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Stripe is not configured on this server." });
+        }
+        const sub = await client.subscriptions.retrieve(business.stripeSubscriptionId);
+        if (sub.status !== "canceled") {
+          await client.subscriptions.cancel(sub.id);
+        }
+        stripeCancelled = true;
+      }
+      await db.deleteTenantData(businessId);
+      await db.logAudit({
+        businessId,
+        actorUserId: ctx.user.id,
+        action: "business.deleted",
+        entityType: "business",
+        entityId: businessId,
+        details: { slug: business.slug, name: business.name, stripeCancelled },
+      });
+      return { deleted: true, slug: business.slug, stripeCancelled };
+    }),
 
   onboarding: adminProcedure.query(async ({ ctx }) => {
     const businessId = ctxBusinessId(ctx);
