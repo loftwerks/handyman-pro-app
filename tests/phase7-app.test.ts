@@ -30,10 +30,10 @@ describe("integration catalogue", () => {
   it("has exactly the five Phase 7 integrations", () => {
     expect(INTEGRATIONS.map((m) => m.id)).toEqual([
       "quickbooks",
-      "googleCalendar",
-      "sms",
-      "email",
-      "maps",
+      "google_calendar",
+      "twilio",
+      "sendgrid",
+      "google_maps",
     ]);
   });
 
@@ -46,22 +46,26 @@ describe("integration catalogue", () => {
   });
 
   it("integrationMeta finds by id, null for unknown", () => {
-    expect(integrationMeta("email")?.name).toBe("Email (SendGrid)");
-    expect(integrationMeta("nope")).toBeNull();
-    expect(isIntegrationId("maps")).toBe(true);
-    expect(isIntegrationId("stripe")).toBe(false);
+    expect(integrationMeta("sendgrid")?.name).toBe("Email (SendGrid)");
+    expect(integrationMeta("email")).toBeNull();
+    expect(isIntegrationId("google_maps")).toBe(true);
+    expect(isIntegrationId("maps")).toBe(false);
     expect(isIntegrationStatusValue("configured")).toBe(true);
     expect(isIntegrationStatusValue("connected")).toBe(false);
   });
 });
 
 describe("status labels — never a fake connected badge", () => {
-  it("integration statuses label honestly", () => {
+  it("integration statuses label honestly — configured is not connected", () => {
     expect(integrationStatusLabel("not_configured")).toBe("Not connected");
-    expect(integrationStatusLabel("configured")).toBe("Connected");
+    // Backend rule: "configured" = env present, NOT live-verified.
+    expect(integrationStatusLabel("configured")).toBe("Configured — not verified");
+    expect(integrationStatusLabel("configured", "2026-11-30T00:00:00.000Z")).toBe("Connected");
     expect(integrationStatusLabel("error")).toBe("Connection error");
     expect(integrationStatusTone("not_configured")).toBe("muted");
-    expect(integrationStatusTone("configured")).toBe("success");
+    // Only a live-verified integration earns the success tone.
+    expect(integrationStatusTone("configured")).toBe("muted");
+    expect(integrationStatusTone("configured", "2026-11-30T00:00:00.000Z")).toBe("success");
     expect(integrationStatusTone("error")).toBe("error");
   });
 
@@ -129,14 +133,15 @@ describe("parseIntegrationStatusPayload", () => {
   it("accepts a well-formed payload and orders by catalogue", () => {
     const parsed = parseIntegrationStatusPayload({
       integrations: [
-        { id: "email", status: "not_configured", detail: null, lastSyncAt: null, lastError: null, syncTarget: null },
-        { id: "quickbooks", status: "error", detail: "QB Online", lastSyncAt: "2026-11-29T00:00:00.000Z", lastError: "token expired", syncTarget: "HandyPro Demo Co." },
+        { id: "sendgrid", status: "not_configured", detail: null, lastSyncAt: null, lastError: null, syncTarget: null, liveVerifiedAt: null },
+        { id: "quickbooks", status: "configured", detail: "QB Online", lastSyncAt: "2026-11-29T00:00:00.000Z", lastError: null, syncTarget: "HandyPro Demo Co.", liveVerifiedAt: "2026-11-29T12:00:00.000Z" },
       ],
     });
     expect(parsed).not.toBeNull();
-    expect(parsed?.map((e) => e.id)).toEqual(["quickbooks", "email"]);
-    expect(parsed?.[0]?.status).toBe("error");
-    expect(parsed?.[0]?.lastError).toBe("token expired");
+    expect(parsed?.map((e) => e.id)).toEqual(["quickbooks", "sendgrid"]);
+    expect(parsed?.[0]?.status).toBe("configured");
+    expect(parsed?.[0]?.liveVerifiedAt).toBe("2026-11-29T12:00:00.000Z");
+    expect(integrationStatusLabel(parsed![0]!.status, parsed![0]!.liveVerifiedAt)).toBe("Connected");
   });
 
   it("rejects wrong shapes and unknown ids/statuses", () => {
@@ -147,7 +152,7 @@ describe("parseIntegrationStatusPayload", () => {
       parseIntegrationStatusPayload({ integrations: [{ id: "stripe", status: "configured" }] }),
     ).toBeNull();
     expect(
-      parseIntegrationStatusPayload({ integrations: [{ id: "email", status: "connected" }] }),
+      parseIntegrationStatusPayload({ integrations: [{ id: "sendgrid", status: "connected" }] }),
     ).toBeNull();
   });
 });

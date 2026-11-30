@@ -3,37 +3,60 @@
  * Twilio SMS, SendGrid email, Google Maps routing.
  *
  * BACKEND STATUS (2026-11-30, Phase 7 app start): the backend worker
- * has NOT landed the `integrations.*` router yet — there is no
- * server/integrations/ and no `integrations` key in server/routers.ts.
- * This file therefore does NOT use the typed tRPC client
- * (`trpc.integrations.*` would fail `pnpm check`: the procedure does
- * not exist in AppRouter yet). Instead it calls the same tRPC HTTP
- * endpoint the typed client uses, through a small raw adapter below
- * (same base URL, same auth headers, same batch envelope, superjson
- * decode — envelope shape verified live against the running server,
- * see the probe note in phase7-app-notes.md).
+ * has landed the service layer — server/integrations/{config, delivery,
+ * googleCalendar, maps, messages, quickbooks, sendgrid, twilio}.ts,
+ * migration 0015 (integrationSettings / integrationTokens /
+ * integrationSyncState / messageDeliveries) — but NOT the router or
+ * service wiring yet: there is no `integrations` key in
+ * server/routers.ts, so the procedures below are still NOT_FOUND on
+ * the running server. This file therefore does NOT use the typed tRPC
+ * client (`trpc.integrations.*` would fail `pnpm check`: the procedure
+ * does not exist in AppRouter yet). Instead it calls the same tRPC
+ * HTTP endpoint the typed client uses, through a small raw adapter
+ * below (same base URL, same auth headers, same batch envelope,
+ * superjson decode — envelope shape verified live against the running
+ * server, see the probe note in phase7-app-notes.md).
+ *
+ * LANDED BACKEND VOCABULARY (aligned — read server/integrations/
+ * config.ts + drizzle/schema.ts, do not re-invent):
+ * - Integration ids are the backend keys: "quickbooks" |
+ *   "google_calendar" | "twilio" | "sendgrid" | "google_maps".
+ * - Status is "not_configured" | "configured" | "error". "configured"
+ *   means required env vars are present — it is NOT "connected".
+ *   "Connected" is only claimed with a timestamped successful probe
+ *   (integrationSettings.liveVerifiedAt). The app labels configured
+ *   without liveVerifiedAt as "Configured — not verified".
+ * - Per-record sync state lives in integrationSyncState (integration,
+ *   entityType, entityId, providerId, status pending|synced|failed,
+ *   lastError, lastSyncedAt) — the source for per-job calendar sync.
+ * - Provider message attempts live in messageDeliveries (channel
+ *   email|sms, status queued|sent|delivered|failed, providerMessageId,
+ *   error); invoiceDeliveries stays the invoice-email history.
  *
  * ADAPTATION POINT: the moment the backend lands `integrations.*`,
  * swap the adapter's internals to typed `trpc.integrations.*` calls.
  * Screens only consume the hooks and types in this file, so no screen
- * changes. The contract below is what the backend must implement —
- * procedure names, inputs and shapes are fixed here first.
+ * changes. The contract below is what the backend router must
+ * implement — procedure names, inputs and shapes are fixed here first.
  *
- * CONTRACT — procedures the backend provides (all staff-only unless
- * noted; admin-only for testConnection):
+ * CONTRACT — procedures the backend router provides (all staff-only
+ * unless noted; admin-only for testConnection):
  * - integrations.status (query, no input) ->
  *   { integrations: IntegrationStatusEntry[] } — one entry per
- *   integration id in the catalogue (lib/phase7-utils.ts). `status`
- *   is "not_configured" | "configured" | "error". `detail` is a
- *   human-readable, non-secret detail (e.g. connected account /
+ *   integration id in the catalogue (lib/phase7-utils.ts). `detail`
+ *   is a human-readable, non-secret detail (e.g. connected account /
  *   sender address). `lastSyncAt` / `lastError` carry sync state
  *   where applicable (QuickBooks last sync, last failure).
+ *   `liveVerifiedAt` is the last successful probe timestamp, or
+ *   null — the only basis for showing "Connected".
  * - integrations.testConnection (mutation, { integration }) ->
  *   { integration, ok, message?, checkedAt? } — a real probe against
  *   the provider (auth check / API ping), never a canned success.
  * - integrations.dayRoute (query, { date: "YYYY-MM-DD",
  *   technicianId? }) -> DayRouteResult — ordered stops for the
- *   technician's day with travel legs from the Maps provider.
+ *   technician's day with travel legs from the Maps provider
+ *   (server/integrations/maps.ts orderStopsByMatrix: ungeocoded
+ *   stops keep input order at the end with null travel legs).
  *   When Maps is not configured the backend still returns the day's
  *   stops in scheduled order with mapsConfigured: false and
  *   orderedBy: "schedule" — travel legs are null, never invented.
@@ -49,9 +72,12 @@
  * rows (schedule.range / dispatchBoard / requests.byDate) when the
  * provider data exists; absent means "unknown", never "synced":
  * - calendarSync?: { status: "synced" | "not_configured" | "failed"
- *   | "pending", eventId?, syncedAt?, error? }
+ *   | "pending", eventId?, syncedAt?, error? } — sourced from
+ *   integrationSyncState (integration google_calendar, entityType
+ *   serviceRequest). `eventId` is the Google event id (providerId).
  * - addressValidation?: { status: "valid" | "invalid" | "unverified",
- *   formattedAddress?, latitude?, longitude?, note? }
+ *   formattedAddress?, latitude?, longitude?, note? } — from the
+ *   Maps geocoder; "invalid" only when Google returns ZERO_RESULTS.
  * Screens read these defensively (components/integration-status-badge.tsx)
  * and render nothing when the field is absent.
  *
@@ -119,6 +145,12 @@ export interface IntegrationStatusEntry {
   lastError: string | null;
   /** QuickBooks: the company / realm the sync targets, when known. */
   syncTarget: string | null;
+  /**
+   * Last time a live probe SUCCEEDED (integrationSettings.liveVerifiedAt).
+   * The ONLY basis for showing "Connected" — null means the integration
+   * may be configured but has never been verified live.
+   */
+  liveVerifiedAt: string | null;
 }
 
 export interface IntegrationStatusResult {

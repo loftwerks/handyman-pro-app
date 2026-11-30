@@ -17,12 +17,18 @@
 // Integrations catalogue
 // ---------------------------------------------------------------------------
 
+/**
+ * Integration ids — the BACKEND's keys (server/integrations/config.ts,
+ * INTEGRATION_KEYS), not display names. The router (not landed yet)
+ * will use these ids in integrations.status / testConnection, so the
+ * app must send and expect exactly these strings.
+ */
 export type IntegrationId =
   | "quickbooks"
-  | "googleCalendar"
-  | "sms"
-  | "email"
-  | "maps";
+  | "google_calendar"
+  | "twilio"
+  | "sendgrid"
+  | "google_maps";
 
 export type IntegrationStatusValue = "not_configured" | "configured" | "error";
 
@@ -50,7 +56,7 @@ export const INTEGRATIONS: IntegrationMeta[] = [
       "A QuickBooks Online account connected via OAuth. Keys are never entered here — the OAuth client id/secret live in server env and the connection is authorised in QuickBooks.",
   },
   {
-    id: "googleCalendar",
+    id: "google_calendar",
     name: "Google Calendar",
     description:
       "Creates and updates a calendar event for each scheduled job, so jobs appear on the technician's Google Calendar.",
@@ -58,7 +64,7 @@ export const INTEGRATIONS: IntegrationMeta[] = [
       "A Google account connected via OAuth. Keys are never entered here — the OAuth client id/secret live in server env and the connection is authorised in Google.",
   },
   {
-    id: "sms",
+    id: "twilio",
     name: "SMS (Twilio)",
     description:
       "Sends job reminders and confirmations to customers by text message, and logs each attempt on the client record.",
@@ -66,7 +72,7 @@ export const INTEGRATIONS: IntegrationMeta[] = [
       "A Twilio account with a phone number. The account SID, auth token and sending number live in server env — never entered here.",
   },
   {
-    id: "email",
+    id: "sendgrid",
     name: "Email (SendGrid)",
     description:
       "Sends invoices, estimates and reminders by email, and records whether each send succeeded or failed.",
@@ -74,7 +80,7 @@ export const INTEGRATIONS: IntegrationMeta[] = [
       "A SendGrid account with a verified sender address. The API key and sender address live in server env — never entered here.",
   },
   {
-    id: "maps",
+    id: "google_maps",
     name: "Maps & Routing",
     description:
       "Orders a technician's day into a driving route with travel times, and validates job addresses.",
@@ -102,11 +108,22 @@ export function isIntegrationStatusValue(
   );
 }
 
-/** Display label for an integration status — never a fake "connected". */
-export function integrationStatusLabel(status: IntegrationStatusValue): string {
+/**
+ * Display label for an integration status.
+ *
+ * Backend vocabulary (server/integrations/config.ts): "configured"
+ * means the required env vars are present — it is NOT "connected".
+ * "Connected" is only ever claimed with a timestamped successful
+ * probe (liveVerifiedAt). So a configured-but-never-verified
+ * integration reads "Configured — not verified", never "Connected".
+ */
+export function integrationStatusLabel(
+  status: IntegrationStatusValue,
+  liveVerifiedAt?: string | null,
+): string {
   switch (status) {
     case "configured":
-      return "Connected";
+      return liveVerifiedAt ? "Connected" : "Configured — not verified";
     case "error":
       return "Connection error";
     case "not_configured":
@@ -118,13 +135,15 @@ export function integrationStatusLabel(status: IntegrationStatusValue): string {
 /**
  * Tone for a status badge. Screens map tones to theme colours
  * (muted / success / error) — the tone itself carries no colour.
+ * Only a live-verified integration earns the success tone.
  */
 export function integrationStatusTone(
   status: IntegrationStatusValue,
+  liveVerifiedAt?: string | null,
 ): "muted" | "success" | "error" {
   switch (status) {
     case "configured":
-      return "success";
+      return liveVerifiedAt ? "success" : "muted";
     case "error":
       return "error";
     case "not_configured":
@@ -306,7 +325,7 @@ function asString(value: unknown): string | null {
  */
 export function parseIntegrationStatusPayload(
   value: unknown,
-): { id: IntegrationId; status: IntegrationStatusValue; detail: string | null; lastSyncAt: string | null; lastError: string | null; syncTarget: string | null }[] | null {
+): { id: IntegrationId; status: IntegrationStatusValue; detail: string | null; lastSyncAt: string | null; lastError: string | null; syncTarget: string | null; liveVerifiedAt: string | null }[] | null {
   const root = asRecord(value);
   if (!root) return null;
   const rawList = root["integrations"];
@@ -318,6 +337,7 @@ export function parseIntegrationStatusPayload(
     lastSyncAt: string | null;
     lastError: string | null;
     syncTarget: string | null;
+    liveVerifiedAt: string | null;
   }[] = [];
   for (const raw of rawList) {
     const row = asRecord(raw);
@@ -332,6 +352,7 @@ export function parseIntegrationStatusPayload(
       lastSyncAt: asString(row["lastSyncAt"]),
       lastError: asString(row["lastError"]),
       syncTarget: asString(row["syncTarget"]),
+      liveVerifiedAt: asString(row["liveVerifiedAt"]),
     });
   }
   // Catalogue order, so the screen is stable regardless of wire order.
