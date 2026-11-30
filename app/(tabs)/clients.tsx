@@ -1,4 +1,4 @@
-import { FlatList, Text, View, Pressable, TextInput, RefreshControl, ActivityIndicator } from "react-native";
+import { FlatList, Text, View, Pressable, TextInput, RefreshControl, ActivityIndicator, Alert, ScrollView } from "react-native";
 import { useRouter } from "expo-router";
 import { useState, useCallback } from "react";
 
@@ -6,6 +6,7 @@ import { ScreenContainer } from "@/components/screen-container";
 import { IconSymbol } from "@/components/ui/icon-symbol";
 import { useColors } from "@/hooks/use-colors";
 import { trpc } from "@/lib/trpc";
+import { saveTextFile } from "@/lib/save-file";
 
 interface ClientItemProps {
   id: number;
@@ -58,10 +59,55 @@ function ClientItem({ name, phone, email, totalJobs, onPress }: ClientItemProps)
 export default function ClientsScreen() {
   const router = useRouter();
   const colors = useColors();
+  const utils = trpc.useUtils();
   const [searchQuery, setSearchQuery] = useState("");
   const [refreshing, setRefreshing] = useState(false);
+  const [showImport, setShowImport] = useState(false);
+  const [importCsv, setImportCsv] = useState("");
+  const [importResult, setImportResult] = useState<{
+    created: number;
+    skipped: number;
+    errors: string[];
+  } | null>(null);
+  const [exporting, setExporting] = useState(false);
 
   const { data: clients, isLoading, refetch } = trpc.clients.list.useQuery({ search: searchQuery || undefined });
+
+  const importMutation = trpc.clients.importCsv.useMutation({
+    onSuccess: (result) => {
+      setImportResult(result);
+      void refetch();
+      void utils.clients.list.invalidate();
+    },
+    onError: (error) => {
+      Alert.alert("Import failed", error.message || "Could not import the CSV");
+    },
+  });
+
+  const handleExport = async () => {
+    setExporting(true);
+    try {
+      // exportCsv is a query (a read) that returns { csv }; fetch it
+      // imperatively so the CSV is only generated when the user taps Export.
+      const result = await utils.clients.exportCsv.fetch();
+      const fileName = `handypro-clients-${new Date().toISOString().slice(0, 10)}.csv`;
+      const saved = await saveTextFile(result.csv, fileName, "text/csv");
+      Alert.alert("Export saved", `Client list saved to ${saved.location}.`);
+    } catch (error) {
+      Alert.alert("Export failed", error instanceof Error ? error.message : "Could not export clients");
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleImport = () => {
+    if (!importCsv.trim()) {
+      Alert.alert("Nothing to import", "Paste CSV text into the box first.");
+      return;
+    }
+    setImportResult(null);
+    importMutation.mutate({ csv: importCsv });
+  };
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -103,6 +149,84 @@ export default function ClientsScreen() {
             </Pressable>
           )}
         </View>
+
+        {/* Leads / Export / Import actions */}
+        <View className="flex-row mt-3 gap-2">
+          <Pressable
+            onPress={() => router.push("/leads" as any)}
+            style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+            className="flex-1 bg-primary/10 py-2.5 rounded-full items-center"
+          >
+            <Text className="text-sm text-primary font-semibold">Leads</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => void handleExport()}
+            disabled={exporting}
+            style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+            className="flex-1 bg-primary/10 py-2.5 rounded-full items-center"
+          >
+            <Text className="text-sm text-primary font-semibold">
+              {exporting ? "Exporting…" : "Export CSV"}
+            </Text>
+          </Pressable>
+          <Pressable
+            onPress={() => setShowImport((v) => !v)}
+            style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+            className="flex-1 bg-primary/10 py-2.5 rounded-full items-center"
+          >
+            <Text className="text-sm text-primary font-semibold">Import CSV</Text>
+          </Pressable>
+        </View>
+
+        {/* Import panel: staff pastes CSV, imports, sees created/skipped/errors */}
+        {showImport && (
+          <View className="bg-surface border border-border rounded-xl p-4 mt-3">
+            <Text className="text-sm font-medium text-foreground mb-2">
+              Paste client CSV (same columns as the export: name, email, phone, address, city,
+              state, zipCode, segment, notes)
+            </Text>
+            <TextInput
+              className="bg-background border border-border rounded-xl px-3 py-2.5 text-base text-foreground min-h-[120px]"
+              value={importCsv}
+              onChangeText={setImportCsv}
+              placeholder={"name,email,phone,address,city,state,zipCode,notes\nJane Doe,jane@example.com,555-1234,…"}
+              placeholderTextColor={colors.muted}
+              multiline
+              textAlignVertical="top"
+            />
+            <Pressable
+              onPress={handleImport}
+              disabled={importMutation.isPending}
+              style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+              className="bg-primary py-3 rounded-xl items-center mt-3"
+            >
+              {importMutation.isPending ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <Text className="text-white font-semibold">Import</Text>
+              )}
+            </Pressable>
+            {importResult && (
+              <View className="mt-3">
+                <Text className="text-base text-foreground">
+                  Imported {importResult.created} client{importResult.created === 1 ? "" : "s"}
+                  {importResult.skipped > 0
+                    ? `, skipped ${importResult.skipped}`
+                    : ""}
+                </Text>
+                {importResult.errors.length > 0 && (
+                  <ScrollView className="mt-2 max-h-[120px]">
+                    {importResult.errors.map((err, i) => (
+                      <Text key={i} className="text-sm text-error mt-1">
+                        • {err}
+                      </Text>
+                    ))}
+                  </ScrollView>
+                )}
+              </View>
+            )}
+          </View>
+        )}
       </View>
 
       {/* Client List */}
