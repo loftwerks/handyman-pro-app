@@ -65,6 +65,15 @@ vi.mock("../server/db", () => {
     deleteScheduleSlot: fn(),
     getBusinessSettings: fn(),
     upsertBusinessSettings: fn(),
+    // Phase 7 — integrations: the estimates send/remind wiring calls
+    // sendEstimateEmail, which reads these (not_configured when the
+    // env is absent, as in this file).
+    getIntegrationSettings: fn(),
+    logCommunication: fn(),
+    createMessageDelivery: fn(),
+    updateMessageDeliveryStatus: fn(),
+    updateInvoiceDeliveryStatus: fn(),
+    getQueuedReminderDeliveries: fn(),
     getDashboardStats: fn(),
     getNotifications: fn(),
     getNotificationById: fn(),
@@ -528,10 +537,15 @@ describe("estimates.expire / unanswered / remind", () => {
 
   it("queues a reminder for a sent estimate, refuses a draft", async () => {
     vi.mocked(db.getEstimateById).mockResolvedValue({ ...draftEstimate, status: "sent" } as never);
+    vi.mocked(db.queueEstimateReminder).mockResolvedValue({ sent: true } as never);
+    vi.mocked(db.getClientById).mockResolvedValue({ id: 1, name: "Test Client", email: "client@example.com" } as never);
     const { ctx } = makeCtx(adminUser);
     const caller = appRouter.createCaller(ctx);
-    await caller.estimates.remind({ id: 1 });
+    const reminded = await caller.estimates.remind({ id: 1 });
     expect(db.queueEstimateReminder).toHaveBeenCalledWith(1);
+    // No email provider in this test env: the reminder is queued, and
+    // the email leg reports that honestly instead of claiming a send.
+    expect(reminded).toMatchObject({ sent: true, emailDelivery: { sent: false, reason: "not_configured" } });
     vi.mocked(db.getEstimateById).mockResolvedValue({ ...draftEstimate, status: "draft" } as never);
     await expectCode(caller.estimates.remind({ id: 1 }), "BAD_REQUEST");
   });
