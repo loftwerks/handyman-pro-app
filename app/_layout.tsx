@@ -34,6 +34,7 @@ export const unstable_settings = {
  * (the customer portal has its own auth flow, owned by the portal engineer),
  * /book (the public online booking page, Phase 5 — it must load with
  * no session at all; a public page that bounces to login is a fail),
+ * /quote (the public instant-quote page, Phase 9 — same rule as book),
  * /signup and /invite (public Phase 8 flows — creating a business and
  * accepting a team invitation), and /legal/* (public Privacy/Terms).
  */
@@ -50,6 +51,7 @@ function AuthGate({ children }: { children: ReactNode }) {
     segment === "portal" ||
     segment === "oauth" ||
     segment === "book" ||
+    segment === "quote" ||
     segment === "signup" ||
     segment === "invite" ||
     segment === "legal";
