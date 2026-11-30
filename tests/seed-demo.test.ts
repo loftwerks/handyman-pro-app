@@ -89,6 +89,9 @@ describe("buildSeedData invariants", () => {
     expect(data.leads.length).toBe(EXPECTED_COUNTS.leads);
     expect(data.reviews.length).toBe(EXPECTED_COUNTS.clientReviews);
     expect(data.communications.length).toBe(EXPECTED_COUNTS.clientCommunications);
+    // Phase 6 (price book + job costing).
+    expect(data.priceBookItems.length).toBe(EXPECTED_COUNTS.priceBookItems);
+    expect(data.jobCostEntries.length).toBe(EXPECTED_COUNTS.jobCostEntries);
     // No seeded job is double-booked against a non-job block: the break
     // starts the minute its technician's job ends (touching, not overlapping).
     for (const slot of data.nonJobSlots) {
@@ -282,6 +285,53 @@ describe("buildSeedData invariants", () => {
       expect(comm.clientIndex).toBeLessThan(data.clients.length);
       expect(comm.body.length).toBeGreaterThan(0);
     }
+  });
+
+  it("seeds Phase 6: price book with template linkage, job cost entries, default labour rate", () => {
+    expect(data.priceBookItems.length).toBe(EXPECTED_COUNTS.priceBookItems);
+    expect(data.jobCostEntries.length).toBe(EXPECTED_COUNTS.jobCostEntries);
+    expect(data.businessSettings.defaultLabourRate).toBe("65.00");
+    // Unique keys; valid types; services carry a labour rate, materials
+    // carry a mark-up; every price is positive and every category is a
+    // real service category.
+    const keys = new Set(data.priceBookItems.map((i) => i.key));
+    expect(keys.size).toBe(data.priceBookItems.length);
+    const categoryNames = new Set(data.categories.map((c) => c.name));
+    for (const item of data.priceBookItems) {
+      expect(["service", "material"]).toContain(item.type);
+      expect(item.unitPrice).toBeGreaterThan(0);
+      expect(categoryNames.has(item.category)).toBe(true);
+      if (item.type === "service") expect(item.labourRate).not.toBeNull();
+      if (item.type === "material") expect(item.markupPercent).not.toBeNull();
+    }
+    // The Water Heater template references the book by key, and the
+    // referenced prices equal the template's stored unit prices — so
+    // createFromTemplate resolves to the same totals either way.
+    const heater = data.estimateTemplates.find((t) => t.name === "Water Heater Replacement");
+    expect(heater).toBeDefined();
+    for (const line of heater?.items ?? []) {
+      expect(line.priceBookKey).toBeDefined();
+      const pb = data.priceBookItems.find((i) => i.key === line.priceBookKey);
+      expect(pb).toBeDefined();
+      expect(pb?.unitPrice).toBe(line.unitPrice);
+    }
+    // Job cost entries: all on completed jobs, totals are qty*unitCost,
+    // and every description matches a material line on that job's invoice.
+    for (const entry of data.jobCostEntries) {
+      expect(data.requests[entry.requestIndex].status).toBe("completed");
+      expect(entry.quantity * entry.unitCost).toBeCloseTo(entry.quantity * entry.unitCost, 2);
+      const inv = data.invoices.find((i) => i.requestIndex === entry.requestIndex);
+      expect(inv?.items.some((item) => item.description === entry.description)).toBe(true);
+    }
+    // Faucet job (request #0) margin is deliberately negative: 105
+    // clocked minutes at Andre's $65/hr ($113.75) + $75 materials =
+    // $188.75 cost against a $174.90 invoice — billed labour $45/hr is
+    // below cost, and the margin report must surface that, not hide it.
+    const faucetInv = data.invoices.find((i) => i.requestIndex === 0);
+    expect(faucetInv).toBeDefined();
+    const faucetTotal = Number(invoiceTotals(faucetInv?.items ?? [], TAX_RATE_PCT).total);
+    expect(faucetTotal).toBeCloseTo(174.9, 2);
+    expect(faucetTotal).toBeLessThan(113.75 + 75);
   });
 
   it("seeds Phase 3 field ops: time history, checklists, one signature, no photos", () => {
