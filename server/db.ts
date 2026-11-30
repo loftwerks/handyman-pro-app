@@ -1322,7 +1322,7 @@ export async function hasAppointmentReminderToday(serviceRequestId: number) {
 // ============ NOTIFICATION PREFERENCES FUNCTIONS ============
 export async function getNotificationPreferences(recipientType: string, recipientId: number) {
   const db = await getDb();
-  if (!db) return undefined;
+  if (!db) return null;
 
   const result = await db
     .select()
@@ -1335,7 +1335,7 @@ export async function getNotificationPreferences(recipientType: string, recipien
     )
     .limit(1);
 
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 export async function upsertNotificationPreferences(
@@ -2456,10 +2456,10 @@ export async function getJobPhotos(jobId: number): Promise<JobPhoto[]> {
 
 export async function getJobPhotoById(id: number) {
   const db = await getDb();
-  if (!db) return undefined;
+  if (!db) return null;
 
   const result = await db.select().from(jobPhotos).where(eq(jobPhotos.id, id)).limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  return result.length > 0 ? result[0] : null;
 }
 
 export async function getJobPhotoByStorageKey(storageKey: string) {
@@ -2488,7 +2488,7 @@ export async function createJobSignature(data: InsertJobSignature) {
 /** The latest signature for a job, or undefined when none exists. */
 export async function getJobSignatureByJobId(jobId: number) {
   const db = await getDb();
-  if (!db) return undefined;
+  if (!db) return null;
 
   const result = await db
     .select()
@@ -2496,5 +2496,9 @@ export async function getJobSignatureByJobId(jobId: number) {
     .where(eq(jobSignatures.jobId, jobId))
     .orderBy(desc(jobSignatures.signedAt), desc(jobSignatures.id))
     .limit(1);
-  return result.length > 0 ? result[0] : undefined;
+  // Must be null, not undefined: tRPC query procedures feed TanStack Query,
+  // which throws "Query data cannot be undefined" on an undefined result.
+  // Jobs with no signature yet (the common case on the field-ops screen)
+  // hit this on every load.
+  return result.length > 0 ? result[0] : null;
 }

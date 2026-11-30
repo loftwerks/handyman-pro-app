@@ -180,7 +180,7 @@ function installStoreMocks() {
   mockedDb.getJobPhotos.mockImplementation(async (jobId: number) =>
     [...photos.values()].filter((p) => p.jobId === jobId).sort((a, b) => a.id - b.id),
   );
-  mockedDb.getJobPhotoById.mockImplementation(async (id: number) => photos.get(id));
+  mockedDb.getJobPhotoById.mockImplementation(async (id: number) => photos.get(id) ?? null);
   mockedDb.getJobPhotoByStorageKey.mockImplementation(async (key: string) =>
     [...photos.values()].find((p) => p.storageKey === key),
   );
@@ -196,7 +196,7 @@ function installStoreMocks() {
   mockedDb.getJobSignatureByJobId.mockImplementation(async (jobId: number) => {
     const rows = [...signatures.values()].filter((s) => s.jobId === jobId);
     rows.sort((a, b) => b.signedAt.getTime() - a.signedAt.getTime() || b.id - a.id);
-    return rows[0];
+    return rows[0] ?? null;
   });
 }
 
@@ -574,7 +574,9 @@ describe("jobPhotos", () => {
 describe("jobSignatures", () => {
   it("captures a signature and returns the latest per job", async () => {
     const admin = appRouter.createCaller(ctxFor(adminUser));
-    expect(await admin.jobSignatures.getByJob({ jobId: 10 })).toBeUndefined();
+    // No signature yet: null, never undefined — TanStack Query throws on
+    // undefined (on-device crash 2026-11-29, job 5).
+    expect(await admin.jobSignatures.getByJob({ jobId: 10 })).toBeNull();
     const id = await admin.jobSignatures.capture({
       jobId: 10,
       signerName: "Marcus Johnson",
