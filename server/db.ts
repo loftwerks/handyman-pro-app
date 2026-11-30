@@ -1,5 +1,6 @@
 import { eq, desc, and, gte, lte, sql, like, or } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
+import mysql from "mysql2";
 import { Expo } from "expo-server-sdk";
 import type { ExpoPushMessage, ExpoPushTicket } from "expo-server-sdk";
 import {
@@ -93,7 +94,18 @@ let _db: ReturnType<typeof drizzle> | null = null;
 export async function getDb() {
   if (!_db && process.env.DATABASE_URL) {
     try {
-      _db = drizzle(process.env.DATABASE_URL);
+      // Pin the pool to UTC: the dev DB runs TZ=UTC (mysql-start.sh) and
+      // stores TIMESTAMP in UTC, while this process may run in any local
+      // timezone (the dev VM is America/New_York). Without this, mysql2
+      // serialises Date params in local time while MySQL interprets them
+      // in UTC — day-boundary queries (dashboard revenue periods) shift
+      // by the offset for part of each day, and TIMESTAMP reads come back
+      // shifted the same way. timezone "Z" makes params and reads UTC.
+      const pool = mysql.createPool({
+        uri: process.env.DATABASE_URL,
+        timezone: "Z",
+      });
+      _db = drizzle(pool);
     } catch (error) {
       console.warn("[Database] Failed to connect:", error);
       _db = null;
