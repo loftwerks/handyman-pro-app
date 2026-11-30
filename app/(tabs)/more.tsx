@@ -8,7 +8,7 @@ import { useColors } from "@/hooks/use-colors";
 interface MenuItemProps {
   title: string;
   subtitle?: string;
-  icon: "person.fill" | "location.fill" | "creditcard.fill" | "person.2.fill" | "gear" | "wrench.fill" | "calendar";
+  icon: "person.fill" | "location.fill" | "creditcard.fill" | "person.2.fill" | "gear" | "wrench.fill" | "calendar" | "person.badge.plus";
   onPress: () => void;
   showBadge?: boolean;
 }
@@ -114,6 +114,12 @@ export default function MoreScreen() {
 
         {/* Customer Portal */}
         <MenuSection title="Customer">
+          <MenuItem
+            title="Lead Pipeline"
+            subtitle="Enquiries from booking and portal requests"
+            icon="person.badge.plus"
+            onPress={() => router.push("/leads" as any)}
+          />
           <MenuItem
             title="Customer Portal"
             subtitle="Customer self-service"
