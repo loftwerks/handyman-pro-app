@@ -6,6 +6,9 @@ import { IconSymbol } from "@/components/ui/icon-symbol";
 import { useColors } from "@/hooks/use-colors";
 import { trpc } from "@/lib/trpc";
 import { IntegrationStatusLine } from "@/components/integration-status-badge";
+import { AiSuggestionsSection } from "@/components/ai-suggestions";
+import { FinanceToggleSection } from "@/components/finance-toggle";
+import { MeasurementsSection } from "@/components/measurements-section";
 
 const STATUS_LABELS: Record<string, string> = {
   draft: "Draft",
@@ -283,6 +286,12 @@ export default function EstimateDetailScreen() {
             />
           </View>
         </View>
+
+        {/* Phase 9 — draft suggestions (human review: apply is always an
+            explicit staff action), measurements, financing affordance. */}
+        <AiSuggestionsSection estimateId={estimateId} />
+        <MeasurementsSection estimateId={estimateId} />
+        <FinanceToggleSection type="estimate" id={estimateId} eligible={estimate.financeEligible ?? false} />
 
         {/* Status timeline */}
         <Text className="text-base font-semibold text-foreground mt-5 mb-2">Timeline</Text>

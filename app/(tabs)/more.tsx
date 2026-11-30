@@ -4,12 +4,12 @@ import { useRouter } from "expo-router";
 import { ScreenContainer } from "@/components/screen-container";
 import { IconSymbol } from "@/components/ui/icon-symbol";
 import { useColors } from "@/hooks/use-colors";
-import { useMe } from "@/lib/phase8";
+import { useMe, isBusinessAdmin } from "@/lib/phase8";
 
 interface MenuItemProps {
   title: string;
   subtitle?: string;
-  icon: "person.fill" | "location.fill" | "creditcard.fill" | "person.2.fill" | "gear" | "wrench.fill" | "calendar" | "person.badge.plus" | "doc.text.fill" | "chart.bar.fill" | "link";
+  icon: "person.fill" | "location.fill" | "creditcard.fill" | "person.2.fill" | "gear" | "wrench.fill" | "calendar" | "person.badge.plus" | "doc.text.fill" | "chart.bar.fill" | "link" | "clock.fill" | "paperplane.fill";
   onPress: () => void;
   showBadge?: boolean;
 }
@@ -61,7 +61,8 @@ export default function MoreScreen() {
   const colors = useColors();
   // Platform console is visible ONLY to platform_admin users — business
   // users must never see this entry point (design §5).
-  const { isPlatformAdmin } = useMe();
+  const { isPlatformAdmin, role } = useMe();
+  const showAdminLinks = isBusinessAdmin(role);
 
   return (
     <ScreenContainer className="px-4">
@@ -149,12 +150,36 @@ export default function MoreScreen() {
             onPress={() => router.push("/leads" as any)}
           />
           <MenuItem
+            title="Instant Quotes"
+            subtitle="Review public quote requests"
+            icon="doc.text.fill"
+            onPress={() => router.push("/instant-quotes" as any)}
+          />
+          <MenuItem
             title="Customer Portal"
             subtitle="Customer self-service"
             icon="person.2.fill"
             onPress={() => router.push("/portal" as any)}
           />
         </MenuSection>
+
+        {/* Phase 9 — automations and campaigns (admin only) */}
+        {showAdminLinks ? (
+          <MenuSection title="Growth">
+            <MenuItem
+              title="Automations"
+              subtitle="Follow-ups, review requests, win-back"
+              icon="clock.fill"
+              onPress={() => router.push("/settings/automations" as any)}
+            />
+            <MenuItem
+              title="Campaigns"
+              subtitle="Email and SMS campaigns to clients"
+              icon="paperplane.fill"
+              onPress={() => router.push("/campaigns" as any)}
+            />
+          </MenuSection>
+        ) : null}
 
         {/* Settings */}
         <MenuSection title="Settings">

@@ -281,6 +281,21 @@ export default function SettingsScreen() {
               </View>
               <IconSymbol name="chevron.right" size={20} color={colors.muted} />
             </Pressable>
+
+            <Pressable
+              onPress={() => router.push("/settings/feature-flags" as any)}
+              style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+              className="flex-row items-center bg-surface rounded-xl p-4 border border-border mb-3"
+            >
+              <View className="w-10 h-10 rounded-full bg-primary/10 items-center justify-center mr-3">
+                <IconSymbol name="gear" size={20} color={colors.primary} />
+              </View>
+              <View className="flex-1">
+                <Text className="text-base font-medium text-foreground">Feature Flags</Text>
+                <Text className="text-sm text-muted">Instant quotes, AI suggestions, automations and more</Text>
+              </View>
+              <IconSymbol name="chevron.right" size={20} color={colors.muted} />
+            </Pressable>
           </>
         ) : null}
 

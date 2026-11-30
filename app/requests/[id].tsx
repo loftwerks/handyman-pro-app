@@ -5,6 +5,7 @@ import { ScreenContainer } from "@/components/screen-container";
 import { IconSymbol } from "@/components/ui/icon-symbol";
 import { JobFieldOps } from "@/components/job-field-ops";
 import { JobCosts } from "@/components/job-costs";
+import { MeasurementsSection } from "@/components/measurements-section";
 import { useColors } from "@/hooks/use-colors";
 import { trpc } from "@/lib/trpc";
 
@@ -322,6 +323,12 @@ export default function RequestDetailScreen() {
         {/* Job costing (Phase 6): labour from time entries, materials/other
             costs, and the gross-margin summary against the invoiced total. */}
         <JobCosts jobId={requestId} />
+
+        {/* Measurements (Phase 9): fence / roof / lawn / driveway sizing
+            for this job, with add-to-estimate from the entry screen. */}
+        <View className="px-4">
+          <MeasurementsSection serviceRequestId={requestId} />
+        </View>
 
         {/* Actions */}
         <View className="px-4 py-4">

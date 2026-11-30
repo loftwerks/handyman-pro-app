@@ -121,6 +121,7 @@ export default function EditEstimateScreen() {
       initial={initial}
       submitLabel="Save Changes"
       submitting={updateMutation.isPending}
+      estimateId={estimateId}
       onSubmit={handleSubmit}
       onBack={() => router.back()}
     />

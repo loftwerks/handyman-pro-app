@@ -197,6 +197,15 @@ export default function BookScreen() {
             Tell us what you need and when works for you. We&apos;ll confirm your appointment by
             email or phone — no account needed.
           </Text>
+          <Pressable
+            onPress={() => router.push(`/quote/${businessSlug}` as never)}
+            style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+            className="mt-3"
+          >
+            <Text className="text-base text-primary font-medium">
+              Want a price first? Get an instant quote →
+            </Text>
+          </Pressable>
 
           <View className="mt-6">
             <FormField

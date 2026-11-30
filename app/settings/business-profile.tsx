@@ -22,6 +22,7 @@ import {
   planMeta,
   useBusinessProfile,
 } from "@/lib/phase8";
+import { quoteUrlForSlug } from "@/lib/phase9";
 
 function FormField({
   label,
@@ -187,6 +188,14 @@ export default function BusinessProfileScreen() {
               : `Plan: ${meta?.name ?? profile.plan}`}
           </Text>
           <Text className="text-sm text-muted mt-1">Booking link: {bookingUrlForSlug(profile.slug)}</Text>
+          <Text className="text-sm text-muted mt-1">Instant-quote link: {quoteUrlForSlug(profile.slug)}</Text>
+          <Pressable
+            onPress={() => router.push(quoteUrlForSlug(profile.slug) as never)}
+            style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+            className="mt-2"
+          >
+            <Text className="text-sm text-primary font-medium">Preview the public quote page →</Text>
+          </Pressable>
         </View>
 
         <FormField label="Business name" value={name} onChangeText={setName} placeholder="Your Company Name" />

@@ -153,6 +153,18 @@ export default function LeadsScreen() {
           })}
         </View>
 
+        {/* Phase 9: instant-quote submissions arrive as leads (source
+            instant_quote) — review them in the Instant Quotes screen. */}
+        <Pressable
+          onPress={() => router.push("/instant-quotes" as never)}
+          style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+          className="mt-2 mb-1"
+        >
+          <Text className="text-sm text-primary font-medium">
+            Review instant quotes → (public submissions awaiting staff review)
+          </Text>
+        </Pressable>
+
         {/* Manual add-lead form */}
         {showAddForm && (
           <View className="bg-surface border border-border rounded-xl p-4 mt-2">

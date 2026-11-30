@@ -1,5 +1,6 @@
 import { ScrollView, Text, View, Pressable, TextInput, ActivityIndicator } from "react-native";
 import { useState, useMemo } from "react";
+import { useRouter } from "expo-router";
 
 import { ScreenContainer } from "@/components/screen-container";
 import { IconSymbol } from "@/components/ui/icon-symbol";
@@ -479,6 +480,7 @@ export function EstimateBuilderScreen({
   submitLabel,
   submitting,
   allowTemplate,
+  estimateId,
   onSubmit,
   onBack,
 }: {
@@ -487,10 +489,18 @@ export function EstimateBuilderScreen({
   submitLabel: string;
   submitting: boolean;
   allowTemplate?: boolean;
+  /**
+   * Phase 9: when editing an existing draft, link out to the draft
+   * suggestions + measurements on the estimate detail screen and to
+   * the measurement entry screen. New estimates have no id yet, so
+   * the row is omitted there.
+   */
+  estimateId?: number;
   onSubmit: (values: EstimateFormValues) => void;
   onBack: () => void;
 }) {
   const colors = useColors();
+  const router = useRouter();
   return (
     <ScreenContainer edges={["top", "left", "right", "bottom"]}>
       <View className="flex-row items-center justify-between px-4 py-4 border-b border-border">
@@ -504,6 +514,22 @@ export function EstimateBuilderScreen({
         <Text className="text-lg font-semibold text-foreground">{title}</Text>
         <View className="w-10" />
       </View>
+      {estimateId !== undefined ? (
+        <View className="flex-row gap-4 px-4 pt-3">
+          <Pressable
+            onPress={() => router.push(`/estimates/${estimateId}` as never)}
+            style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+          >
+            <Text className="text-sm text-primary font-medium">Draft suggestions &amp; measurements →</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => router.push(`/measurements/new?estimateId=${estimateId}` as never)}
+            style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+          >
+            <Text className="text-sm text-primary font-medium">+ Add measurement</Text>
+          </Pressable>
+        </View>
+      ) : null}
       <View className="flex-1 px-4 pt-4">
         <EstimateBuilder
           initial={initial}

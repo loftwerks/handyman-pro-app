@@ -11,6 +11,7 @@ import {
   DeliveryStatusBadge,
   IntegrationStatusLine,
 } from "@/components/integration-status-badge";
+import { FinanceToggleSection } from "@/components/finance-toggle";
 
 export default function InvoiceDetailScreen() {
   const router = useRouter();
@@ -413,6 +414,11 @@ export default function InvoiceDetailScreen() {
             <Text className="text-base text-foreground">{invoice.notes}</Text>
           </View>
         )}
+
+        {/* Financing (Phase 9): flag only — no provider is connected. */}
+        <View className="px-4 py-4 border-b border-border">
+          <FinanceToggleSection type="invoice" id={invoiceId} eligible={invoice.financeEligible ?? false} />
+        </View>
 
         {/* Actions */}
         <View className="px-4 py-4">
