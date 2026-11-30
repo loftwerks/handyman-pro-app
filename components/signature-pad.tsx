@@ -64,15 +64,21 @@ export function SignaturePad({ onSave, saving }: SignaturePadProps) {
       },
       onPanResponderMove: (event) => addPoint(event),
       onPanResponderRelease: () => {
-        if (currentStroke.current.length > 0) {
-          setStrokes((prev) => [...prev, currentStroke.current]);
-          currentStroke.current = [];
+        // Snapshot the stroke BEFORE clearing the ref: setStrokes' updater
+        // runs after this handler returns, so reading currentStroke.current
+        // inside it would see the already-cleared [] and commit an empty
+        // stroke — the drawing vanished on finger lift and Save sent "".
+        const finished = currentStroke.current;
+        currentStroke.current = [];
+        if (finished.length > 0) {
+          setStrokes((prev) => [...prev, finished]);
         }
       },
       onPanResponderTerminate: () => {
-        if (currentStroke.current.length > 0) {
-          setStrokes((prev) => [...prev, currentStroke.current]);
-          currentStroke.current = [];
+        const finished = currentStroke.current;
+        currentStroke.current = [];
+        if (finished.length > 0) {
+          setStrokes((prev) => [...prev, finished]);
         }
       },
     })
