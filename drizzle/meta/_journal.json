@@ -120,6 +120,13 @@
       "when": 1796022482906,
       "tag": "0016_green_thunderbolt",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "5",
+      "when": 1796032016650,
+      "tag": "0017_eminent_power_man",
+      "breakpoints": true
     }
   ]
 }

@@ -127,7 +127,11 @@ export type InsertClientNote = typeof clientNotes.$inferInsert;
 export const leads = mysqlTable("leads", {
   id: int("id").autoincrement().primaryKey(),
   businessId: int("businessId").notNull(),
-  source: mysqlEnum("source", ["booking", "portal", "manual"]).notNull(),
+  // Phase 9 — "instant_quote" is the source for leads created by a
+  // public instant-quote submission (instantQuotes.submit). It is NOT a
+  // booking: hasBookingLead() still counts only source "booking", so an
+  // instant quote never completes the onboarding firstBooking step.
+  source: mysqlEnum("source", ["booking", "portal", "manual", "instant_quote"]).notNull(),
   name: varchar("name", { length: 255 }).notNull(),
   email: varchar("email", { length: 320 }),
   phone: varchar("phone", { length: 20 }),
@@ -432,6 +436,10 @@ export const invoices = mysqlTable("invoices", {
   // the total (percentage wins when both are set). Both default to "off".
   depositAmount: decimal("depositAmount", { precision: 10, scale: 2 }).default("0.00").notNull(),
   depositPercentage: decimal("depositPercentage", { precision: 5, scale: 2 }).default("0.00").notNull(),
+  // Phase 9 (financing affordance): staff-marked eligibility for a
+  // financing offer. No provider exists — this is a flag only, never an
+  // offer or terms. See server/phase9Router.ts (finance.*).
+  financeEligible: boolean("financeEligible").default(false).notNull(),
   notes: text("notes"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
@@ -809,6 +817,10 @@ export const estimates = mysqlTable("estimates", {
   declineReason: text("declineReason"),
   changeRequestMessage: text("changeRequestMessage"),
   changeRequestedAt: timestamp("changeRequestedAt"),
+  // Phase 9 (financing affordance): staff-marked eligibility for a
+  // financing offer. No provider exists — this is a flag only, never an
+  // offer or terms. See server/phase9Router.ts (finance.*).
+  financeEligible: boolean("financeEligible").default(false).notNull(),
   convertedServiceRequestId: int("convertedServiceRequestId").references(() => serviceRequests.id),
   deliveryStatus: varchar("deliveryStatus", { length: 50 }),
   deliveryNote: text("deliveryNote"),
@@ -1111,3 +1123,306 @@ export const auditLog = mysqlTable(
 
 export type AuditLogEntry = typeof auditLog.$inferSelect;
 export type InsertAuditLogEntry = typeof auditLog.$inferInsert;
+
+// ---------------------------------------------------------------------------
+// Phase 9 — differentiation: feature flags, instant quotes, AI-assisted
+// estimating, measurements, automations, marketing campaigns, financing.
+// Every table carries businessId; every single-row getter in
+// server/phase9.ts filters by it and returns null on a miss.
+// ---------------------------------------------------------------------------
+
+/** Phase 9 feature flags. A missing row means ENABLED (default-on): a
+ * new business gets every Phase 9 feature until an admin turns one off.
+ * `featureFlags.update` upserts the row. */
+export const FEATURE_FLAG_NAMES = [
+  "instant_quotes",
+  "ai_assist",
+  "measurements",
+  "automations",
+  "campaigns",
+  "financing",
+] as const;
+export type FeatureFlagName = (typeof FEATURE_FLAG_NAMES)[number];
+
+export const businessFeatureFlags = mysqlTable(
+  "businessFeatureFlags",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    feature: mysqlEnum("feature", [...FEATURE_FLAG_NAMES]).notNull(),
+    enabled: boolean("enabled").default(true).notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [
+    index("businessFeatureFlags_businessId_idx").on(table.businessId),
+    uniqueIndex("businessFeatureFlags_business_feature_unique").on(table.businessId, table.feature),
+  ],
+);
+
+export type BusinessFeatureFlag = typeof businessFeatureFlags.$inferSelect;
+export type InsertBusinessFeatureFlag = typeof businessFeatureFlags.$inferInsert;
+
+/**
+ * Phase 9 — instant-quote flow (a public questionnaire for one service
+ * category). `questions` is JSON: array of {key, label, type:
+ * choice|number|text, options?: [{value, label, priceDelta?,
+ * priceBookItemId?}], required}. A choice option is priced from its
+ * referenced price book item's CURRENT unitPrice when the item exists
+ * and is active; otherwise priceDelta (or 0) is used and the fallback
+ * is noted in the stored quote answers — a price is never invented.
+ */
+export const instantQuoteFlows = mysqlTable(
+  "instantQuoteFlows",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    serviceCategoryId: int("serviceCategoryId"),
+    name: varchar("name", { length: 255 }).notNull(),
+    active: boolean("active").default(true).notNull(),
+    questions: json("questions").$type<
+      {
+        key: string;
+        label: string;
+        type: "choice" | "number" | "text";
+        options?: { value: string; label: string; priceDelta?: number; priceBookItemId?: number }[];
+        required: boolean;
+      }[]
+    >(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [index("instantQuoteFlows_businessId_idx").on(table.businessId)],
+);
+
+export type InstantQuoteFlow = typeof instantQuoteFlows.$inferSelect;
+export type InsertInstantQuoteFlow = typeof instantQuoteFlows.$inferInsert;
+
+/**
+ * Phase 9 — one public instant-quote submission. The indicative range
+ * is computed at submit time from the flow's price rules (see
+ * server/instantQuotes.ts). `answers` is the submitted answers object;
+ * when a referenced price book item was missing/inactive at pricing
+ * time, a `_pricingNotes` array is merged in — the fallback is part of
+ * the stored record, never silent. `status` is the staff review state:
+ * pending_review -> approved (a draft estimate is created) or dismissed;
+ * approved -> converted once the work is booked.
+ */
+export const instantQuotes = mysqlTable(
+  "instantQuotes",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    flowId: int("flowId").notNull().references(() => instantQuoteFlows.id),
+    leadId: int("leadId").references(() => leads.id),
+    estimateId: int("estimateId").references(() => estimates.id),
+    customerName: varchar("customerName", { length: 255 }).notNull(),
+    customerEmail: varchar("customerEmail", { length: 320 }).notNull(),
+    customerPhone: varchar("customerPhone", { length: 20 }),
+    answers: json("answers").$type<Record<string, unknown>>(),
+    indicativeLow: decimal("indicativeLow", { precision: 10, scale: 2 }).notNull(),
+    indicativeHigh: decimal("indicativeHigh", { precision: 10, scale: 2 }).notNull(),
+    status: mysqlEnum("status", ["pending_review", "approved", "converted", "dismissed"])
+      .default("pending_review")
+      .notNull(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [index("instantQuotes_businessId_idx").on(table.businessId)],
+);
+
+export type InstantQuote = typeof instantQuotes.$inferSelect;
+export type InsertInstantQuote = typeof instantQuotes.$inferInsert;
+
+/**
+ * Phase 9 — AI-assisted estimating: one suggested line-item set for an
+ * estimate (or a service request). `provider` is honest: 'deterministic'
+ * means the rule-based generator in server/aiAssist.ts (keyword match
+ * against the current price book) — deterministic output is NEVER
+ * labelled AI output; 'llm' means a real provider call succeeded.
+ * `generatedBy` is the API-facing form ('deterministic-rules' | 'llm').
+ * Applying is a HUMAN action (aiAssist.apply): the items are appended
+ * to the estimate and totals recomputed server-side.
+ */
+export const estimateDraftSuggestions = mysqlTable(
+  "estimateDraftSuggestions",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    estimateId: int("estimateId").references(() => estimates.id),
+    serviceRequestId: int("serviceRequestId").references(() => serviceRequests.id),
+    source: mysqlEnum("source", ["notes", "photo", "manual"]).default("notes").notNull(),
+    provider: mysqlEnum("provider", ["deterministic", "llm"]).default("deterministic").notNull(),
+    suggestedItems: json("suggestedItems").$type<
+      { description: string; quantity: number; unitPrice: number; priceBookItemId?: number | null }[]
+    >(),
+    status: mysqlEnum("status", ["pending", "applied", "dismissed"]).default("pending").notNull(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  (table) => [index("estimateDraftSuggestions_businessId_idx").on(table.businessId)],
+);
+
+export type EstimateDraftSuggestion = typeof estimateDraftSuggestions.$inferSelect;
+export type InsertEstimateDraftSuggestion = typeof estimateDraftSuggestions.$inferInsert;
+
+/**
+ * Phase 9 — measurements. Pure math lives in server/measurements.ts
+ * (rectangle area, perimeter, slope-adjusted roof area; 2-decimal
+ * rounding; every supplied dimension must be > 0). `computedAreaSqFt`
+ * is null for linear-only measurements (fence/perimeter).
+ * `source: "satellite"` rows store CALLER-SUPPLIED pre-computed values
+ * only — the live satellite fetch is NOT built (see
+ * measurements.satelliteStatus); `source: "photo"` stores the caller's
+ * measurements with a `photoNote` — no pixel math is attempted.
+ */
+export const measurements = mysqlTable(
+  "measurements",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    estimateId: int("estimateId").references(() => estimates.id),
+    serviceRequestId: int("serviceRequestId").references(() => serviceRequests.id),
+    kind: mysqlEnum("kind", ["fence", "roof", "lawn", "driveway", "other"]).notNull(),
+    label: varchar("label", { length: 255 }).notNull(),
+    inputs: json("inputs").$type<{
+      lengthFt?: number;
+      widthFt?: number;
+      heightFt?: number;
+      perimeterFt?: number;
+      slopeFactor?: number;
+      referenceObjectLengthFt?: number;
+    }>(),
+    computedAreaSqFt: decimal("computedAreaSqFt", { precision: 10, scale: 2 }),
+    computedQuantity: decimal("computedQuantity", { precision: 10, scale: 2 }).notNull(),
+    unit: mysqlEnum("unit", ["sq_ft", "linear_ft", "each"]).default("sq_ft").notNull(),
+    source: mysqlEnum("source", ["manual", "photo", "satellite"]).default("manual").notNull(),
+    photoNote: text("photoNote"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  (table) => [index("measurements_businessId_idx").on(table.businessId)],
+);
+
+export type Measurement = typeof measurements.$inferSelect;
+export type InsertMeasurement = typeof measurements.$inferInsert;
+
+/**
+ * Phase 9 — automation rules. One row per rule type per business
+ * (created lazily by ensureAutomationRules, called from the scheduler
+ * tick and automations.rules). `config` is JSON: {delayDays,
+ * maxSends?, template?, windowDays?} — windowDays is the winback
+ * lookback (default 180). Rules run in the per-business scheduler tick
+ * (server/recurring-scheduler.ts) after the existing reminder work;
+ * every action is recorded in automationRuns (the per-day dedupe key).
+ */
+export const AUTOMATION_RULE_TYPES = [
+  "unanswered_quote",
+  "review_request",
+  "recurring_reminder",
+  "overdue",
+  "winback",
+] as const;
+export type AutomationRuleType = (typeof AUTOMATION_RULE_TYPES)[number];
+
+export const automationRules = mysqlTable(
+  "automationRules",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    type: mysqlEnum("type", [...AUTOMATION_RULE_TYPES]).notNull(),
+    enabled: boolean("enabled").default(true).notNull(),
+    config: json("config").$type<{
+      delayDays?: number;
+      maxSends?: number;
+      template?: string;
+      windowDays?: number;
+    }>(),
+    lastRunAt: timestamp("lastRunAt"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [
+    index("automationRules_businessId_idx").on(table.businessId),
+    uniqueIndex("automationRules_business_type_unique").on(table.businessId, table.type),
+  ],
+);
+
+export type AutomationRule = typeof automationRules.$inferSelect;
+export type InsertAutomationRule = typeof automationRules.$inferInsert;
+
+/**
+ * Phase 9 — automation run log. One row per attempted action; the
+ * (ruleId, targetType, targetId, action, calendar day) tuple is the
+ * dedupe key that stops a rule from acting on the same target twice in
+ * one day. `status` is honest: "queued" means logged/queued with no
+ * provider send (nothing is ever pretended-sent), "sent" only after a
+ * real provider send, "skipped" when a rule deliberately took no
+ * action, "failed" with the error in `detail`.
+ */
+export const automationRuns = mysqlTable(
+  "automationRuns",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    ruleId: int("ruleId").notNull().references(() => automationRules.id),
+    targetType: varchar("targetType", { length: 50 }).notNull(),
+    targetId: int("targetId").notNull(),
+    action: varchar("action", { length: 100 }).notNull(),
+    status: mysqlEnum("status", ["queued", "sent", "skipped", "failed"]).default("queued").notNull(),
+    detail: text("detail"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  (table) => [index("automationRuns_businessId_idx").on(table.businessId)],
+);
+
+export type AutomationRun = typeof automationRuns.$inferSelect;
+export type InsertAutomationRun = typeof automationRuns.$inferInsert;
+
+/**
+ * Phase 9 — marketing campaigns. `tagId` null means "all clients of
+ * the business"; otherwise the Phase 5 tag segment. Sending is a HUMAN
+ * action (campaigns.send): one campaignDeliveries row per client per
+ * channel, sent via the Phase 7 delivery layer. When no provider is
+ * configured the rows are status "not_configured" with the honest
+ * reason and the campaign still flips to sent with a `deliveryNote`
+ * saying so — delivery is never pretended.
+ */
+export const campaigns = mysqlTable(
+  "campaigns",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    name: varchar("name", { length: 255 }).notNull(),
+    tagId: int("tagId").references(() => clientTags.id),
+    subject: varchar("subject", { length: 255 }).notNull(),
+    body: text("body").notNull(),
+    status: mysqlEnum("status", ["draft", "scheduled", "sent"]).default("draft").notNull(),
+    scheduledAt: timestamp("scheduledAt"),
+    sentAt: timestamp("sentAt"),
+    deliveryNote: text("deliveryNote"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [index("campaigns_businessId_idx").on(table.businessId)],
+);
+
+export type Campaign = typeof campaigns.$inferSelect;
+export type InsertCampaign = typeof campaigns.$inferInsert;
+
+export const campaignDeliveries = mysqlTable(
+  "campaignDeliveries",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    campaignId: int("campaignId").notNull().references(() => campaigns.id),
+    businessId: int("businessId").notNull(),
+    clientId: int("clientId").notNull().references(() => clients.id),
+    channel: mysqlEnum("channel", ["email", "sms"]).notNull(),
+    status: mysqlEnum("status", ["queued", "sent", "failed", "not_configured"])
+      .default("queued")
+      .notNull(),
+    error: text("error"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  (table) => [index("campaignDeliveries_businessId_idx").on(table.businessId)],
+);
+
+export type CampaignDelivery = typeof campaignDeliveries.$inferSelect;
+export type InsertCampaignDelivery = typeof campaignDeliveries.$inferInsert;
