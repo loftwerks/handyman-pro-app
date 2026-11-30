@@ -89,14 +89,15 @@ export interface IntegrationStatus {
 }
 
 export async function getIntegrationStatus(
+  businessId: number,
   integration: IntegrationKey,
   opts?: ServiceOptions,
 ): Promise<IntegrationStatus> {
   const env = envOf(opts);
   const cfg = getEnvConfig(integration, env);
-  const settings = await db.getIntegrationSettings(integration);
+  const settings = await db.getIntegrationSettings(businessId, integration);
   const token = integration === "quickbooks" || integration === "google_calendar"
-    ? await db.getIntegrationToken(integration)
+    ? await db.getIntegrationToken(businessId, integration)
     : null;
   let status: IntegrationStatusValue = "not_configured";
   if (cfg.configured) {
@@ -124,10 +125,10 @@ export async function getIntegrationStatus(
   };
 }
 
-export async function getAllIntegrationStatuses(opts?: ServiceOptions): Promise<IntegrationStatus[]> {
+export async function getAllIntegrationStatuses(businessId: number, opts?: ServiceOptions): Promise<IntegrationStatus[]> {
   const keys: IntegrationKey[] = ["quickbooks", "google_calendar", "twilio", "sendgrid", "google_maps"];
   const out: IntegrationStatus[] = [];
-  for (const key of keys) out.push(await getIntegrationStatus(key, opts));
+  for (const key of keys) out.push(await getIntegrationStatus(businessId, key, opts));
   return out;
 }
 
@@ -142,10 +143,11 @@ export interface UpdateIntegrationSettingsInput {
 
 /** Update the NON-SECRET settings for one integration. Secrets are never accepted here. */
 export async function updateIntegrationSettings(
+  businessId: number,
   integration: IntegrationKey,
   input: UpdateIntegrationSettingsInput,
 ): Promise<IntegrationSettings | null> {
-  return db.upsertIntegrationSettings(integration, {
+  return db.upsertIntegrationSettings(businessId, integration, {
     ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
     ...(input.senderName !== undefined ? { senderName: input.senderName } : {}),
     ...(input.senderEmail !== undefined ? { senderEmail: input.senderEmail } : {}),
@@ -156,9 +158,9 @@ export async function updateIntegrationSettings(
 }
 
 /** Default reminder lead time (hours) from integration settings; null when neither integration sets one. */
-export async function getDefaultReminderLeadHours(): Promise<number | null> {
+export async function getDefaultReminderLeadHours(businessId: number): Promise<number | null> {
   for (const key of ["sendgrid", "twilio"] as IntegrationKey[]) {
-    const settings = await db.getIntegrationSettings(key);
+    const settings = await db.getIntegrationSettings(businessId, key);
     if (settings?.reminderLeadHours != null) return settings.reminderLeadHours;
   }
   return null;
@@ -177,12 +179,13 @@ export interface TestConnectionResult {
 }
 
 async function recordProbe(
+  businessId: number,
   integration: IntegrationKey,
   ok: boolean,
   error: string | null,
 ): Promise<void> {
   const now = new Date();
-  await db.upsertIntegrationSettings(integration, {
+  await db.upsertIntegrationSettings(businessId, integration, {
     lastTestAt: now,
     lastTestStatus: ok ? "ok" : "failed",
     lastTestError: error,
@@ -197,6 +200,7 @@ async function recordProbe(
  * failed probe — incomplete setup is not an error).
  */
 export async function testConnection(
+  businessId: number,
   integration: IntegrationKey,
   opts?: ServiceOptions,
 ): Promise<TestConnectionResult> {
@@ -205,7 +209,7 @@ export async function testConnection(
   const cfg = getEnvConfig(integration, env);
   if (!cfg.configured) {
     const detail = `Not configured: missing ${cfg.missingEnvVars.join(", ")} in the server environment.`;
-    await recordProbe(integration, false, detail);
+    await recordProbe(businessId, integration, false, detail);
     return { ok: false, integration, status: "not_configured", detail, liveVerifiedAt: null };
   }
 
@@ -230,16 +234,16 @@ export async function testConnection(
       if (!result) throw new Error("Google Maps probe address returned no results.");
       detail = `Google Maps geocoding works (probe: ${result.formattedAddress}).`;
     } else if (integration === "quickbooks") {
-      const token = await getValidQuickBooksToken(opts);
+      const token = await getValidQuickBooksToken(businessId, opts);
       const company = await qbProbeCompany({ ...token, fetchImpl, env });
       detail = `QuickBooks reachable (${company}, ${quickBooksEnvironment(env)}).`;
     } else {
-      const token = await getValidGoogleToken(opts);
+      const token = await getValidGoogleToken(businessId, opts);
       const count = await googleProbeCalendarList({ accessToken: token.accessToken, fetchImpl });
       detail = `Google Calendar reachable (${count} calendar(s) listed).`;
     }
-    await recordProbe(integration, true, null);
-    const status = await getIntegrationStatus(integration, opts);
+    await recordProbe(businessId, integration, true, null);
+    const status = await getIntegrationStatus(businessId, integration, opts);
     return { ok: true, integration, status: "configured", detail, liveVerifiedAt: status.liveVerifiedAt };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -252,7 +256,7 @@ export async function testConnection(
         liveVerifiedAt: null,
       };
     }
-    await recordProbe(integration, false, message);
+    await recordProbe(businessId, integration, false, message);
     return { ok: false, integration, status: "error", detail: message, liveVerifiedAt: null };
   }
 }
@@ -277,7 +281,7 @@ export function getGoogleAuthUrl(state: string, opts?: ServiceOptions): string |
   return buildGoogleAuthUrl({ clientId, redirectUri, state });
 }
 
-export async function handleQuickBooksCallback(code: string, opts?: ServiceOptions): Promise<{ realmId: string | null }> {
+export async function handleQuickBooksCallback(businessId: number, code: string, opts?: ServiceOptions): Promise<{ realmId: string | null }> {
   const env = envOf(opts);
   const fetchImpl = opts?.fetchImpl ?? fetch;
   const tokens = await exchangeQuickBooksCode({
@@ -288,7 +292,7 @@ export async function handleQuickBooksCallback(code: string, opts?: ServiceOptio
     fetchImpl,
   });
   const realmId = tokens.realmId ?? (env.QUICKBOOKS_REALM_ID as string | undefined) ?? null;
-  await db.upsertIntegrationToken("quickbooks", {
+  await db.upsertIntegrationToken(businessId, "quickbooks", {
     accessToken: tokens.access_token,
     refreshToken: tokens.refresh_token,
     tokenType: tokens.token_type,
@@ -299,7 +303,7 @@ export async function handleQuickBooksCallback(code: string, opts?: ServiceOptio
   return { realmId };
 }
 
-export async function handleGoogleCallback(code: string, opts?: ServiceOptions): Promise<void> {
+export async function handleGoogleCallback(businessId: number, code: string, opts?: ServiceOptions): Promise<void> {
   const env = envOf(opts);
   const fetchImpl = opts?.fetchImpl ?? fetch;
   const tokens = await exchangeGoogleCode({
@@ -309,8 +313,8 @@ export async function handleGoogleCallback(code: string, opts?: ServiceOptions):
     clientSecret: env.GOOGLE_CLIENT_SECRET as string,
     fetchImpl,
   });
-  const existing = await db.getIntegrationToken("google_calendar");
-  await db.upsertIntegrationToken("google_calendar", {
+  const existing = await db.getIntegrationToken(businessId, "google_calendar");
+  await db.upsertIntegrationToken(businessId, "google_calendar", {
     accessToken: tokens.access_token,
     // Google only returns a refresh token on the first consent; keep the stored one when absent.
     refreshToken: tokens.refresh_token ?? existing?.refreshToken ?? null,
@@ -322,12 +326,12 @@ export async function handleGoogleCallback(code: string, opts?: ServiceOptions):
 }
 
 /** Valid QuickBooks credentials (refreshing the access token when expired). Throws oauth_not_completed / not_configured. */
-export async function getValidQuickBooksToken(opts?: ServiceOptions): Promise<QbApiOptions> {
+export async function getValidQuickBooksToken(businessId: number, opts?: ServiceOptions): Promise<QbApiOptions> {
   const env = envOf(opts);
   const fetchImpl = opts?.fetchImpl ?? fetch;
   const cfg = getEnvConfig("quickbooks", env);
   if (!cfg.configured) throw new Error(`not_configured: missing ${cfg.missingEnvVars.join(", ")}`);
-  const stored = await db.getIntegrationToken("quickbooks");
+  const stored = await db.getIntegrationToken(businessId, "quickbooks");
   if (!stored) throw new Error("oauth_not_completed: QuickBooks OAuth has not been completed — connect QuickBooks first (no live account is linked yet).");
   const realmId = stored.realmId ?? (env.QUICKBOOKS_REALM_ID as string | undefined);
   if (!realmId) throw new Error("oauth_not_completed: QuickBooks realm (company) id is unknown — complete the OAuth flow first.");
@@ -339,7 +343,7 @@ export async function getValidQuickBooksToken(opts?: ServiceOptions): Promise<Qb
       clientSecret: env.QUICKBOOKS_CLIENT_SECRET as string,
       fetchImpl,
     });
-    await db.upsertIntegrationToken("quickbooks", {
+    await db.upsertIntegrationToken(businessId, "quickbooks", {
       accessToken: fresh.access_token,
       refreshToken: fresh.refresh_token,
       tokenType: fresh.token_type,
@@ -354,12 +358,12 @@ export async function getValidQuickBooksToken(opts?: ServiceOptions): Promise<Qb
 }
 
 /** Valid Google access token (refreshing when expired). Throws oauth_not_completed / not_configured. */
-export async function getValidGoogleToken(opts?: ServiceOptions): Promise<{ accessToken: string }> {
+export async function getValidGoogleToken(businessId: number, opts?: ServiceOptions): Promise<{ accessToken: string }> {
   const env = envOf(opts);
   const fetchImpl = opts?.fetchImpl ?? fetch;
   const cfg = getEnvConfig("google_calendar", env);
   if (!cfg.configured) throw new Error(`not_configured: missing ${cfg.missingEnvVars.join(", ")}`);
-  const stored = await db.getIntegrationToken("google_calendar");
+  const stored = await db.getIntegrationToken(businessId, "google_calendar");
   if (!stored) throw new Error("oauth_not_completed: Google Calendar OAuth has not been completed — connect Google Calendar first.");
   const expired = !stored.expiresAt || stored.expiresAt.getTime() - Date.now() < 60_000;
   if (expired && stored.refreshToken) {
@@ -369,7 +373,7 @@ export async function getValidGoogleToken(opts?: ServiceOptions): Promise<{ acce
       clientSecret: env.GOOGLE_CLIENT_SECRET as string,
       fetchImpl,
     });
-    await db.upsertIntegrationToken("google_calendar", {
+    await db.upsertIntegrationToken(businessId, "google_calendar", {
       accessToken: fresh.access_token,
       refreshToken: fresh.refresh_token ?? stored.refreshToken,
       tokenType: fresh.token_type,
@@ -383,8 +387,8 @@ export async function getValidGoogleToken(opts?: ServiceOptions): Promise<{ acce
   return { accessToken: stored.accessToken };
 }
 
-export async function disconnectIntegration(integration: "quickbooks" | "google_calendar"): Promise<void> {
-  await db.deleteIntegrationToken(integration);
+export async function disconnectIntegration(businessId: number, integration: "quickbooks" | "google_calendar"): Promise<void> {
+  await db.deleteIntegrationToken(businessId, integration);
 }
 
 // ---------------------------------------------------------------------------
@@ -401,41 +405,41 @@ export interface SyncResult {
 }
 
 /** Ensure the HandyPro client exists in QuickBooks; returns the QB customer Id. */
-async function ensureQbCustomer(clientId: number, token: QbApiOptions, opts?: ServiceOptions): Promise<string> {
-  const existing = await db.getSyncState("quickbooks", "customer", clientId);
+async function ensureQbCustomer(businessId: number, clientId: number, token: QbApiOptions, opts?: ServiceOptions): Promise<string> {
+  const existing = await db.getSyncState(businessId, "quickbooks", "customer", clientId);
   if (existing?.status === "synced" && existing.providerId) return existing.providerId;
-  const client = await db.getClientById(clientId);
+  const client = await db.getClientById(businessId, clientId);
   if (!client) throw new Error(`Client ${clientId} not found`);
   const fetchImpl = opts?.fetchImpl ?? fetch;
   const qbId = await qbCreateCustomer({ ...token, customer: clientToQuickBooks(client), fetchImpl });
-  await db.upsertSyncState("quickbooks", "customer", clientId, { providerId: qbId, status: "synced", lastError: null });
+  await db.upsertSyncState(businessId, "quickbooks", "customer", clientId, { providerId: qbId, status: "synced", lastError: null });
   return qbId;
 }
 
 /** Sync one invoice to QuickBooks (creating the QB customer first when needed). Idempotent: a synced invoice is returned, not re-created. */
-export async function syncInvoiceToQuickBooks(invoiceId: number, opts?: ServiceOptions): Promise<SyncResult> {
+export async function syncInvoiceToQuickBooks(businessId: number, invoiceId: number, opts?: ServiceOptions): Promise<SyncResult> {
   const env = envOf(opts);
   const cfg = getEnvConfig("quickbooks", env);
   if (!cfg.configured) return { synced: false, reason: "not_configured" };
-  const settings = await db.getIntegrationSettings("quickbooks");
+  const settings = await db.getIntegrationSettings(businessId, "quickbooks");
   if (settings && !settings.enabled) return { synced: false, reason: "disabled" };
-  const existing = await db.getSyncState("quickbooks", "invoice", invoiceId);
+  const existing = await db.getSyncState(businessId, "quickbooks", "invoice", invoiceId);
   if (existing?.status === "synced" && existing.providerId) {
     return { synced: true, providerId: existing.providerId };
   }
   let token: QbApiOptions;
   try {
-    token = await getValidQuickBooksToken(opts);
+    token = await getValidQuickBooksToken(businessId, opts);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (message.startsWith("oauth_not_completed")) return { synced: false, reason: "oauth_not_completed" };
     return { synced: false, reason: "error", error: message };
   }
-  const invoice = await db.getInvoiceById(invoiceId);
+  const invoice = await db.getInvoiceById(businessId, invoiceId);
   if (!invoice) return { synced: false, reason: "error", error: `Invoice ${invoiceId} not found` };
-  await db.upsertSyncState("quickbooks", "invoice", invoiceId, { status: "pending", lastError: null });
+  await db.upsertSyncState(businessId, "quickbooks", "invoice", invoiceId, { status: "pending", lastError: null });
   try {
-    const qbCustomerId = await ensureQbCustomer(invoice.clientId, token, opts);
+    const qbCustomerId = await ensureQbCustomer(businessId, invoice.clientId, token, opts);
     const config = (settings?.configJson as Record<string, string> | null) ?? null;
     const qbInvoice = invoiceToQuickBooks({
       invoice,
@@ -444,55 +448,55 @@ export async function syncInvoiceToQuickBooks(invoiceId: number, opts?: ServiceO
     });
     const fetchImpl = opts?.fetchImpl ?? fetch;
     const qbId = await qbCreateInvoice({ ...token, invoice: qbInvoice, fetchImpl });
-    await db.upsertSyncState("quickbooks", "invoice", invoiceId, { providerId: qbId, status: "synced", lastError: null });
+    await db.upsertSyncState(businessId, "quickbooks", "invoice", invoiceId, { providerId: qbId, status: "synced", lastError: null });
     return { synced: true, providerId: qbId };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    await db.upsertSyncState("quickbooks", "invoice", invoiceId, { status: "failed", lastError: message });
+    await db.upsertSyncState(businessId, "quickbooks", "invoice", invoiceId, { status: "failed", lastError: message });
     return { synced: false, reason: "error", error: message };
   }
 }
 
 /** Sync one payment to QuickBooks. The invoice must already be synced (its QB Id is the link). */
-export async function syncPaymentToQuickBooks(paymentId: number, opts?: ServiceOptions): Promise<SyncResult> {
+export async function syncPaymentToQuickBooks(businessId: number, paymentId: number, opts?: ServiceOptions): Promise<SyncResult> {
   const env = envOf(opts);
   const cfg = getEnvConfig("quickbooks", env);
   if (!cfg.configured) return { synced: false, reason: "not_configured" };
-  const settings = await db.getIntegrationSettings("quickbooks");
+  const settings = await db.getIntegrationSettings(businessId, "quickbooks");
   if (settings && !settings.enabled) return { synced: false, reason: "disabled" };
-  const existing = await db.getSyncState("quickbooks", "payment", paymentId);
+  const existing = await db.getSyncState(businessId, "quickbooks", "payment", paymentId);
   if (existing?.status === "synced" && existing.providerId) {
     return { synced: true, providerId: existing.providerId };
   }
-  const payments = await db.getPayments();
+  const payments = await db.getPayments(businessId);
   const payment = payments.find((p) => p.id === paymentId);
   if (!payment) return { synced: false, reason: "error", error: `Payment ${paymentId} not found` };
-  const invoiceState = await db.getSyncState("quickbooks", "invoice", payment.invoiceId);
+  const invoiceState = await db.getSyncState(businessId, "quickbooks", "invoice", payment.invoiceId);
   if (!invoiceState?.providerId) {
     return { synced: false, reason: "error", error: `Invoice ${payment.invoiceId} is not synced to QuickBooks yet — sync the invoice first.` };
   }
-  const customerState = await db.getSyncState("quickbooks", "customer", payment.clientId);
+  const customerState = await db.getSyncState(businessId, "quickbooks", "customer", payment.clientId);
   if (!customerState?.providerId) {
     return { synced: false, reason: "error", error: `Client ${payment.clientId} is not synced to QuickBooks yet.` };
   }
   let token: QbApiOptions;
   try {
-    token = await getValidQuickBooksToken(opts);
+    token = await getValidQuickBooksToken(businessId, opts);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (message.startsWith("oauth_not_completed")) return { synced: false, reason: "oauth_not_completed" };
     return { synced: false, reason: "error", error: message };
   }
-  await db.upsertSyncState("quickbooks", "payment", paymentId, { status: "pending", lastError: null });
+  await db.upsertSyncState(businessId, "quickbooks", "payment", paymentId, { status: "pending", lastError: null });
   try {
     const fetchImpl = opts?.fetchImpl ?? fetch;
     const qbPayment = paymentToQuickBooks(payment, customerState.providerId, invoiceState.providerId);
     const qbId = await qbCreatePayment({ ...token, payment: qbPayment, fetchImpl });
-    await db.upsertSyncState("quickbooks", "payment", paymentId, { providerId: qbId, status: "synced", lastError: null });
+    await db.upsertSyncState(businessId, "quickbooks", "payment", paymentId, { providerId: qbId, status: "synced", lastError: null });
     return { synced: true, providerId: qbId };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    await db.upsertSyncState("quickbooks", "payment", paymentId, { status: "failed", lastError: message });
+    await db.upsertSyncState(businessId, "quickbooks", "payment", paymentId, { status: "failed", lastError: message });
     return { synced: false, reason: "error", error: message };
   }
 }
@@ -506,37 +510,39 @@ function googleCalendarId(opts?: ServiceOptions): string {
   return env.GOOGLE_CALENDAR_ID ?? "primary";
 }
 
-export async function getGoogleCalendarIdSetting(): Promise<string | null> {
-  const settings = await db.getIntegrationSettings("google_calendar");
+export async function getGoogleCalendarIdSetting(businessId: number): Promise<string | null> {
+  const settings = await db.getIntegrationSettings(businessId, "google_calendar");
   const config = (settings?.configJson as Record<string, string> | null) ?? null;
   return config?.calendarId ?? null;
 }
 
 /** Create the Calendar event for a job. Returns the Google event id, or null when Calendar is not connected. */
 export async function createJobCalendarEvent(
+  businessId: number,
   job: CalendarJobInput,
   timeZone: string,
   opts?: ServiceOptions,
 ): Promise<{ eventId: string | null; reason?: string }> {
   const env = envOf(opts);
   if (!getEnvConfig("google_calendar", env).configured) return { eventId: null, reason: "not_configured" };
-  const settings = await db.getIntegrationSettings("google_calendar");
+  const settings = await db.getIntegrationSettings(businessId, "google_calendar");
   if (settings && !settings.enabled) return { eventId: null, reason: "disabled" };
   const event: GoogleCalendarEvent | null = jobToCalendarEvent(job, timeZone);
   if (!event) return { eventId: null, reason: "no_start_time" };
   let token: { accessToken: string };
   try {
-    token = await getValidGoogleToken(opts);
+    token = await getValidGoogleToken(businessId, opts);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return { eventId: null, reason: message.startsWith("oauth_not_completed") ? "oauth_not_completed" : message };
   }
-  const calendarId = (await getGoogleCalendarIdSetting()) ?? googleCalendarId(opts);
+  const calendarId = (await getGoogleCalendarIdSetting(businessId)) ?? googleCalendarId(opts);
   const created = await createCalendarEvent({ ...token, calendarId, event, fetchImpl: opts?.fetchImpl });
   return { eventId: created.id };
 }
 
 export async function updateJobCalendarEvent(
+  businessId: number,
   eventId: string,
   job: CalendarJobInput,
   timeZone: string,
@@ -544,15 +550,15 @@ export async function updateJobCalendarEvent(
 ): Promise<boolean> {
   const event = jobToCalendarEvent(job, timeZone);
   if (!event) return false;
-  const token = await getValidGoogleToken(opts);
-  const calendarId = (await getGoogleCalendarIdSetting()) ?? googleCalendarId(opts);
+  const token = await getValidGoogleToken(businessId, opts);
+  const calendarId = (await getGoogleCalendarIdSetting(businessId)) ?? googleCalendarId(opts);
   await updateCalendarEvent({ ...token, calendarId, eventId, event, fetchImpl: opts?.fetchImpl });
   return true;
 }
 
-export async function deleteJobCalendarEvent(eventId: string, opts?: ServiceOptions): Promise<boolean> {
-  const token = await getValidGoogleToken(opts);
-  const calendarId = (await getGoogleCalendarIdSetting()) ?? googleCalendarId(opts);
+export async function deleteJobCalendarEvent(businessId: number, eventId: string, opts?: ServiceOptions): Promise<boolean> {
+  const token = await getValidGoogleToken(businessId, opts);
+  const calendarId = (await getGoogleCalendarIdSetting(businessId)) ?? googleCalendarId(opts);
   await deleteCalendarEvent({ ...token, calendarId, eventId, fetchImpl: opts?.fetchImpl });
   return true;
 }
@@ -564,21 +570,24 @@ export async function deleteJobCalendarEvent(eventId: string, opts?: ServiceOpti
  * cases. A provider error is logged and returns [] (a calendar outage
  * must never block scheduling).
  */
-export async function getGoogleCalendarWarnings(input: {
-  date: string;
-  startTime: string;
-  endTime: string;
-  timeZone: string;
-  fetchImpl?: FetchFn;
-  env?: NodeJS.ProcessEnv;
-}): Promise<ReturnType<typeof freeBusyToWarnings>> {
+export async function getGoogleCalendarWarnings(
+  businessId: number,
+  input: {
+    date: string;
+    startTime: string;
+    endTime: string;
+    timeZone: string;
+    fetchImpl?: FetchFn;
+    env?: NodeJS.ProcessEnv;
+  },
+): Promise<ReturnType<typeof freeBusyToWarnings>> {
   const env = input.env ?? process.env;
   if (!getEnvConfig("google_calendar", env).configured) return [];
-  const settings = await db.getIntegrationSettings("google_calendar");
+  const settings = await db.getIntegrationSettings(businessId, "google_calendar");
   if (settings && !settings.enabled) return [];
   try {
-    const token = await getValidGoogleToken({ fetchImpl: input.fetchImpl, env });
-    const calendarId = (await getGoogleCalendarIdSetting()) ?? googleCalendarId({ env });
+    const token = await getValidGoogleToken(businessId, { fetchImpl: input.fetchImpl, env });
+    const calendarId = (await getGoogleCalendarIdSetting(businessId)) ?? googleCalendarId({ env });
     const window = dayWindowInZone(input.date, input.timeZone);
     const busy = await queryFreeBusy({
       ...token,
@@ -623,13 +632,14 @@ export interface RouteDayResult {
  * with null travel times — never dropped, never faked.
  */
 export async function routeTechnicianDay(
+  businessId: number,
   technicianId: number,
   date: string,
   opts?: ServiceOptions,
 ): Promise<RouteDayResult> {
   const env = envOf(opts);
   const fetchImpl = opts?.fetchImpl ?? fetch;
-  const settings = await db.getBusinessSettings();
+  const settings = await db.getBusinessSettings(businessId);
   const timezone = settings?.timezone ?? "America/New_York";
   const empty: RouteDayResult = {
     notConfigured: !getEnvConfig("google_maps", env).configured,
@@ -645,11 +655,11 @@ export async function routeTechnicianDay(
   if (empty.notConfigured) return empty;
   const apiKey = env.GOOGLE_MAPS_API_KEY as string;
   const window = dayWindowInZone(date, timezone);
-  const jobs = await db.getServiceRequestsInRange(window.start, window.end, technicianId);
+  const jobs = await db.getServiceRequestsInRange(businessId, window.start, window.end, technicianId);
   const active = jobs.filter((j) => j.status !== "cancelled" && j.status !== "completed");
   const stops: RouteStopInput[] = [];
   for (const job of active) {
-    const client = await db.getClientById(job.clientId);
+    const client = await db.getClientById(businessId, job.clientId);
     const address = client
       ? [client.address, client.city, client.state, client.zipCode].filter(Boolean).join(", ")
       : "";

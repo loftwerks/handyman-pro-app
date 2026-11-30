@@ -42,13 +42,13 @@ function envOf(opts?: DeliveryOptions): NodeJS.ProcessEnv {
   return opts?.env ?? process.env;
 }
 
-async function integrationEnabled(key: IntegrationKey): Promise<boolean> {
-  const settings = await db.getIntegrationSettings(key);
+async function integrationEnabled(businessId: number, key: IntegrationKey): Promise<boolean> {
+  const settings = await db.getIntegrationSettings(businessId, key);
   return settings?.enabled ?? true;
 }
 
-async function businessIdentity(): Promise<BusinessIdentity> {
-  const settings = await db.getBusinessSettings();
+async function businessIdentity(businessId: number): Promise<BusinessIdentity> {
+  const settings = await db.getBusinessSettings(businessId);
   return {
     name: settings?.businessName ?? "HandyPro",
     phone: settings?.phone ?? null,
@@ -56,7 +56,7 @@ async function businessIdentity(): Promise<BusinessIdentity> {
   };
 }
 
-async function logAttempt(input: {
+async function logAttempt(businessId: number, input: {
   channel: "email" | "sms";
   direction?: "outbound" | "inbound";
   clientId?: number | null;
@@ -72,6 +72,7 @@ async function logAttempt(input: {
 }): Promise<number | null> {
   try {
     return await db.createMessageDelivery({
+      businessId,
       channel: input.channel,
       direction: input.direction ?? "outbound",
       clientId: input.clientId ?? null,
@@ -91,7 +92,7 @@ async function logAttempt(input: {
   }
 }
 
-async function logClientComms(input: {
+async function logClientComms(businessId: number, input: {
   clientId: number;
   channel: "email" | "sms";
   subject: string;
@@ -101,6 +102,7 @@ async function logClientComms(input: {
   status: "queued" | "sent" | "delivered" | "failed";
 }): Promise<void> {
   await db.logCommunication({
+    businessId,
     clientId: input.clientId,
     channel: input.channel,
     direction: "outbound",
@@ -140,19 +142,19 @@ function twilioCreds(env: NodeJS.ProcessEnv): { accountSid: string; authToken: s
  * Send an estimate by email (called after db.sendEstimate queued it).
  * Returns the honest outcome; never throws.
  */
-export async function sendEstimateEmail(estimateId: number, opts?: DeliveryOptions): Promise<DeliveryOutcome> {
+export async function sendEstimateEmail(businessId: number, estimateId: number, opts?: DeliveryOptions): Promise<DeliveryOutcome> {
   const env = envOf(opts);
-  const estimate = await db.getEstimateById(estimateId);
+  const estimate = await db.getEstimateById(businessId, estimateId);
   if (!estimate) return { sent: false, channel: "email", reason: "error", error: `Estimate ${estimateId} not found` };
-  const client = await db.getClientById(estimate.clientId);
-  const business = await businessIdentity();
-  const settings = await db.getIntegrationSettings("sendgrid");
+  const client = await db.getClientById(businessId, estimate.clientId);
+  const business = await businessIdentity(businessId);
+  const settings = await db.getIntegrationSettings(businessId, "sendgrid");
   const senderEmail = settings?.senderEmail ?? null;
 
   if (!client?.email) return { sent: false, channel: "email", reason: "no_recipient" };
   const creds = sendGridCreds(env);
   if (!creds) return { sent: false, channel: "email", reason: "not_configured" };
-  if (!(await integrationEnabled("sendgrid"))) return { sent: false, channel: "email", reason: "disabled" };
+  if (!(await integrationEnabled(businessId, "sendgrid"))) return { sent: false, channel: "email", reason: "disabled" };
 
   const message = buildQuoteEmail({
     estimateNumber: estimate.estimateNumber,
@@ -161,7 +163,7 @@ export async function sendEstimateEmail(estimateId: number, opts?: DeliveryOptio
     clientName: client.name,
     business,
   });
-  const deliveryId = await logAttempt({
+  const deliveryId = await logAttempt(businessId, {
     channel: "email",
     clientId: client.id,
     relatedType: "estimate",
@@ -183,10 +185,10 @@ export async function sendEstimateEmail(estimateId: number, opts?: DeliveryOptio
       fetchImpl: opts?.fetchImpl,
     });
     if (deliveryId !== null) {
-      await db.updateMessageDeliveryStatus(deliveryId, { status: "sent", providerMessageId: result.messageId });
+      await db.updateMessageDeliveryStatus(businessId, deliveryId, { status: "sent", providerMessageId: result.messageId });
     }
-    await db.updateEstimate(estimate.id, { deliveryStatus: "sent", deliveryNote: "sent via SendGrid" });
-    await logClientComms({
+    await db.updateEstimate(businessId, estimate.id, { deliveryStatus: "sent", deliveryNote: "sent via SendGrid" });
+    await logClientComms(businessId, {
       clientId: client.id,
       channel: "email",
       subject: message.subject,
@@ -199,10 +201,10 @@ export async function sendEstimateEmail(estimateId: number, opts?: DeliveryOptio
   } catch (error) {
     const message_ = error instanceof Error ? error.message : String(error);
     if (deliveryId !== null) {
-      await db.updateMessageDeliveryStatus(deliveryId, { status: "failed", error: message_ });
+      await db.updateMessageDeliveryStatus(businessId, deliveryId, { status: "failed", error: message_ });
     }
-    await db.updateEstimate(estimate.id, { deliveryStatus: "failed", deliveryNote: `SendGrid send failed: ${message_}` });
-    await logClientComms({
+    await db.updateEstimate(businessId, estimate.id, { deliveryStatus: "failed", deliveryNote: `SendGrid send failed: ${message_}` });
+    await logClientComms(businessId, {
       clientId: client.id,
       channel: "email",
       subject: message.subject,
@@ -221,25 +223,26 @@ export async function sendEstimateEmail(estimateId: number, opts?: DeliveryOptio
  * honest outcome; never throws.
  */
 export async function sendInvoiceEmail(
+  businessId: number,
   deliveryId: number,
   invoiceId: number,
   opts?: DeliveryOptions,
 ): Promise<DeliveryOutcome> {
   const env = envOf(opts);
-  const invoice = await db.getInvoiceById(invoiceId);
+  const invoice = await db.getInvoiceById(businessId, invoiceId);
   if (!invoice) return { sent: false, channel: "email", reason: "error", error: `Invoice ${invoiceId} not found` };
-  const client = await db.getClientById(invoice.clientId);
-  const business = await businessIdentity();
-  const settings = await db.getIntegrationSettings("sendgrid");
+  const client = await db.getClientById(businessId, invoice.clientId);
+  const business = await businessIdentity(businessId);
+  const settings = await db.getIntegrationSettings(businessId, "sendgrid");
   const senderEmail = settings?.senderEmail ?? null;
 
   if (!client?.email) return { sent: false, channel: "email", reason: "no_recipient" };
   const creds = sendGridCreds(env);
   if (!creds) return { sent: false, channel: "email", reason: "not_configured" };
-  if (!(await integrationEnabled("sendgrid"))) return { sent: false, channel: "email", reason: "disabled" };
+  if (!(await integrationEnabled(businessId, "sendgrid"))) return { sent: false, channel: "email", reason: "disabled" };
 
   const balanceDue = Math.max(0, Math.round((Number(invoice.total) - Number(invoice.amountPaid ?? 0)) * 100) / 100);
-  const pays = await db.getPayments(invoiceId);
+  const pays = await db.getPayments(businessId, invoiceId);
   const paymentUrl = [...pays].reverse().find((p) => p.stripeCheckoutUrl)?.stripeCheckoutUrl ?? null;
   const message = buildInvoiceEmail({
     invoiceNumber: invoice.invoiceNumber,
@@ -250,8 +253,8 @@ export async function sendInvoiceEmail(
     business,
     paymentUrl,
   });
-  const { pdf, fileName } = await db.buildInvoicePdf(invoiceId);
-  const msgDeliveryId = await logAttempt({
+  const { pdf, fileName } = await db.buildInvoicePdf(businessId, invoiceId);
+  const msgDeliveryId = await logAttempt(businessId, {
     channel: "email",
     clientId: client.id,
     relatedType: "invoice",
@@ -275,9 +278,9 @@ export async function sendInvoiceEmail(
     });
     await db.updateInvoiceDeliveryStatus(deliveryId, { status: "sent", sentAt: new Date() });
     if (msgDeliveryId !== null) {
-      await db.updateMessageDeliveryStatus(msgDeliveryId, { status: "sent", providerMessageId: result.messageId });
+      await db.updateMessageDeliveryStatus(businessId, msgDeliveryId, { status: "sent", providerMessageId: result.messageId });
     }
-    await logClientComms({
+    await logClientComms(businessId, {
       clientId: client.id,
       channel: "email",
       subject: message.subject,
@@ -291,9 +294,9 @@ export async function sendInvoiceEmail(
     const errMsg = error instanceof Error ? error.message : String(error);
     await db.updateInvoiceDeliveryStatus(deliveryId, { status: "failed", error: errMsg });
     if (msgDeliveryId !== null) {
-      await db.updateMessageDeliveryStatus(msgDeliveryId, { status: "failed", error: errMsg });
+      await db.updateMessageDeliveryStatus(businessId, msgDeliveryId, { status: "failed", error: errMsg });
     }
-    await logClientComms({
+    await logClientComms(businessId, {
       clientId: client.id,
       channel: "email",
       subject: message.subject,
@@ -312,26 +315,26 @@ export async function sendInvoiceEmail(
  * most once per call: sent rows flip to "sent", failures flip to
  * "failed" with the error. Returns the counts.
  */
-export async function sendQueuedOverdueReminders(opts?: DeliveryOptions): Promise<{
+export async function sendQueuedOverdueReminders(businessId: number, opts?: DeliveryOptions): Promise<{
   examined: number;
   sent: number;
   failed: number;
   skippedNotConfigured: boolean;
 }> {
   const env = envOf(opts);
-  const queued = await db.getQueuedReminderDeliveries();
+  const queued = await db.getQueuedReminderDeliveries(businessId);
   if (queued.length === 0) return { examined: 0, sent: 0, failed: 0, skippedNotConfigured: false };
   const creds = sendGridCreds(env);
-  if (!creds || !(await integrationEnabled("sendgrid"))) {
+  if (!creds || !(await integrationEnabled(businessId, "sendgrid"))) {
     return { examined: queued.length, sent: 0, failed: 0, skippedNotConfigured: true };
   }
-  const business = await businessIdentity();
-  const settings = await db.getIntegrationSettings("sendgrid");
+  const business = await businessIdentity(businessId);
+  const settings = await db.getIntegrationSettings(businessId, "sendgrid");
   let sent = 0;
   let failed = 0;
   for (const row of queued) {
-    const invoice = await db.getInvoiceById(row.invoiceId);
-    const client = invoice ? await db.getClientById(invoice.clientId) : null;
+    const invoice = await db.getInvoiceById(businessId, row.invoiceId);
+    const client = invoice ? await db.getClientById(businessId, invoice.clientId) : null;
     if (!invoice || !client?.email) {
       await db.updateInvoiceDeliveryStatus(row.id, { status: "failed", error: "no invoice or client email" });
       failed += 1;
@@ -357,7 +360,7 @@ export async function sendQueuedOverdueReminders(opts?: DeliveryOptions): Promis
         fetchImpl: opts?.fetchImpl,
       });
       await db.updateInvoiceDeliveryStatus(row.id, { status: "sent", sentAt: new Date() });
-      await logAttempt({
+      await logAttempt(businessId, {
         channel: "email",
         clientId: client.id,
         relatedType: "invoice",
@@ -369,7 +372,7 @@ export async function sendQueuedOverdueReminders(opts?: DeliveryOptions): Promis
         subject: message.subject,
         body: message.text,
       });
-      await logClientComms({
+      await logClientComms(businessId, {
         clientId: client.id,
         channel: "email",
         subject: message.subject,
@@ -405,21 +408,22 @@ export interface ReminderChannelResult {
  * logged and returned.
  */
 export async function sendAppointmentReminderChannels(
+  businessId: number,
   serviceRequestId: number,
   opts?: DeliveryOptions,
 ): Promise<ReminderChannelResult> {
   const env = envOf(opts);
-  const job = await db.getServiceRequestById(serviceRequestId);
+  const job = await db.getServiceRequestById(businessId, serviceRequestId);
   if (!job) return { sms: null, email: null };
-  const client = await db.getClientById(job.clientId);
+  const client = await db.getClientById(businessId, job.clientId);
   if (!client) return { sms: null, email: null };
-  const prefs = await db.getNotificationPreferences("client", client.id);
+  const prefs = await db.getNotificationPreferences(businessId, "client", client.id);
   if (prefs && !prefs.appointmentReminders) return { sms: null, email: null };
 
-  const technician = job.technicianId ? await db.getTechnicianById(job.technicianId) : null;
-  const settings = await db.getBusinessSettings();
+  const technician = job.technicianId ? await db.getTechnicianById(businessId, job.technicianId) : null;
+  const settings = await db.getBusinessSettings(businessId);
   const timezone = settings?.timezone ?? "America/New_York";
-  const business = await businessIdentity();
+  const business = await businessIdentity(businessId);
   const whenFormatted = job.scheduledDate
     ? `${new Date(job.scheduledDate).toLocaleDateString("en-US", { timeZone: timezone, weekday: "short", month: "short", day: "numeric", year: "numeric" })}${job.scheduledStartTime ? ` at ${job.scheduledStartTime}` : ""}`
     : "soon";
@@ -438,10 +442,10 @@ export async function sendAppointmentReminderChannels(
 
   // SMS via Twilio (client phone required).
   const twilio = twilioCreds(env);
-  if (twilio && (await integrationEnabled("twilio"))) {
+  if (twilio && (await integrationEnabled(businessId, "twilio"))) {
     if (client.phone) {
       const body = buildAppointmentReminderSms(input);
-      const deliveryId = await logAttempt({
+      const deliveryId = await logAttempt(businessId, {
         channel: "sms",
         clientId: client.id,
         relatedType: "serviceRequest",
@@ -455,9 +459,9 @@ export async function sendAppointmentReminderChannels(
       try {
         const result = await sendSms({ ...twilio, to: client.phone, body, fetchImpl: opts?.fetchImpl });
         if (deliveryId !== null) {
-          await db.updateMessageDeliveryStatus(deliveryId, { status: "sent", providerMessageId: result.sid });
+          await db.updateMessageDeliveryStatus(businessId, deliveryId, { status: "sent", providerMessageId: result.sid });
         }
-        await logClientComms({
+        await logClientComms(businessId, {
           clientId: client.id,
           channel: "sms",
           subject: "Appointment reminder",
@@ -470,9 +474,9 @@ export async function sendAppointmentReminderChannels(
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error);
         if (deliveryId !== null) {
-          await db.updateMessageDeliveryStatus(deliveryId, { status: "failed", error: errMsg });
+          await db.updateMessageDeliveryStatus(businessId, deliveryId, { status: "failed", error: errMsg });
         }
-        await logClientComms({
+        await logClientComms(businessId, {
           clientId: client.id,
           channel: "sms",
           subject: "Appointment reminder",
@@ -490,11 +494,11 @@ export async function sendAppointmentReminderChannels(
 
   // Email via SendGrid (client email required).
   const sendgrid = sendGridCreds(env);
-  if (sendgrid && (await integrationEnabled("sendgrid"))) {
+  if (sendgrid && (await integrationEnabled(businessId, "sendgrid"))) {
     if (client.email) {
       const message = buildAppointmentReminderEmail(input);
-      const sgSettings = await db.getIntegrationSettings("sendgrid");
-      const deliveryId = await logAttempt({
+      const sgSettings = await db.getIntegrationSettings(businessId, "sendgrid");
+      const deliveryId = await logAttempt(businessId, {
         channel: "email",
         clientId: client.id,
         relatedType: "serviceRequest",
@@ -516,9 +520,9 @@ export async function sendAppointmentReminderChannels(
           fetchImpl: opts?.fetchImpl,
         });
         if (deliveryId !== null) {
-          await db.updateMessageDeliveryStatus(deliveryId, { status: "sent", providerMessageId: result.messageId });
+          await db.updateMessageDeliveryStatus(businessId, deliveryId, { status: "sent", providerMessageId: result.messageId });
         }
-        await logClientComms({
+        await logClientComms(businessId, {
           clientId: client.id,
           channel: "email",
           subject: message.subject,
@@ -531,9 +535,9 @@ export async function sendAppointmentReminderChannels(
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error);
         if (deliveryId !== null) {
-          await db.updateMessageDeliveryStatus(deliveryId, { status: "failed", error: errMsg });
+          await db.updateMessageDeliveryStatus(businessId, deliveryId, { status: "failed", error: errMsg });
         }
-        await logClientComms({
+        await logClientComms(businessId, {
           clientId: client.id,
           channel: "email",
           subject: message.subject,
@@ -568,7 +572,7 @@ export async function handleTwilioStatusWebhook(params: Record<string, string>):
   // A delivered/failed update never overwrites a later state; "sent" only
   // fills in rows that are still queued.
   if (mapped === "sent" && row.status !== "queued") return false;
-  await db.updateMessageDeliveryStatus(row.id, { status: mapped });
+  await db.updateMessageDeliveryStatus(row.businessId, row.id, { status: mapped });
   return true;
 }
 
@@ -583,19 +587,24 @@ export async function handleTwilioInboundSms(params: Record<string, string>): Pr
   const sid = params.MessageSid ?? null;
   const client = await db.getClientByPhone(from);
   const clientId = client?.id ?? null;
-  await logAttempt({
-    channel: "sms",
-    direction: "inbound",
-    clientId,
-    provider: "twilio",
-    providerMessageId: sid,
-    status: "delivered",
-    recipient: from,
-    subject: "Inbound SMS",
-    body,
-  });
+  // messageDeliveries.businessId is NOT NULL and no business can be
+  // determined for an unknown number, so an unmatched sender is not
+  // logged in the DB (the Twilio console retains the record). A matched
+  // client attributes the message to that client's business.
   if (client) {
+    await logAttempt(client.businessId, {
+      channel: "sms",
+      direction: "inbound",
+      clientId,
+      provider: "twilio",
+      providerMessageId: sid,
+      status: "delivered",
+      recipient: from,
+      subject: "Inbound SMS",
+      body,
+    });
     await db.logCommunication({
+      businessId: client.businessId,
       clientId: client.id,
       channel: "sms",
       direction: "inbound",

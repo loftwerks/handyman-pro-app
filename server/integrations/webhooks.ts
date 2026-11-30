@@ -48,6 +48,18 @@ function verifyTwilio(req: Request): boolean {
   return verifyTwilioSignature({ authToken, url: fullUrl(req), params: twilioParams(req), signature });
 }
 
+/**
+ * Parse the OAuth state the authUrl procedure built: `${businessId}:${random}`.
+ * Returns null when the state is missing or malformed — no tokens are ever
+ * stored without a business to attribute them to.
+ */
+function parseOAuthState(state: unknown): number | null {
+  if (typeof state !== "string") return null;
+  const [businessId] = state.split(":");
+  const id = Number(businessId);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
 function oauthCallbackPage(title: string, detail: string): string {
   return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head>` +
     `<body style="font-family:sans-serif;padding:2rem"><h1>${title}</h1><p>${detail}</p>` +
@@ -88,12 +100,17 @@ export function registerIntegrationRoutes(app: Express): void {
   app.get("/api/integrations/quickbooks/callback", async (req: Request, res: Response) => {
     const code = typeof req.query.code === "string" ? req.query.code : null;
     const error = typeof req.query.error === "string" ? req.query.error : null;
+    const businessId = parseOAuthState(req.query.state);
     if (error || !code) {
       res.status(400).send(oauthCallbackPage("QuickBooks connection failed", `QuickBooks returned an error${error ? `: ${error}` : " (no authorization code received)"}. No tokens were stored.`));
       return;
     }
+    if (businessId === null) {
+      res.status(400).send(oauthCallbackPage("QuickBooks connection failed", "The OAuth state is missing or malformed — no business could be determined. No tokens were stored."));
+      return;
+    }
     try {
-      const { realmId } = await handleQuickBooksCallback(code);
+      const { realmId } = await handleQuickBooksCallback(businessId, code);
       res.send(oauthCallbackPage("QuickBooks connected", `Authorization complete${realmId ? ` for company ${realmId}` : ""}. Tokens are stored server-side; HandyPro can now sync invoices, payments, and customers.`));
     } catch (err) {
       console.error("[Integrations] QuickBooks callback failed:", err);
@@ -104,12 +121,17 @@ export function registerIntegrationRoutes(app: Express): void {
   app.get("/api/integrations/google/callback", async (req: Request, res: Response) => {
     const code = typeof req.query.code === "string" ? req.query.code : null;
     const error = typeof req.query.error === "string" ? req.query.error : null;
+    const businessId = parseOAuthState(req.query.state);
     if (error || !code) {
       res.status(400).send(oauthCallbackPage("Google Calendar connection failed", `Google returned an error${error ? `: ${error}` : " (no authorization code received)"}. No tokens were stored.`));
       return;
     }
+    if (businessId === null) {
+      res.status(400).send(oauthCallbackPage("Google Calendar connection failed", "The OAuth state is missing or malformed — no business could be determined. No tokens were stored."));
+      return;
+    }
     try {
-      await handleGoogleCallback(code);
+      await handleGoogleCallback(businessId, code);
       res.send(oauthCallbackPage("Google Calendar connected", "Authorization complete. Tokens are stored server-side; HandyPro can now create calendar events and check free/busy time."));
     } catch (err) {
       console.error("[Integrations] Google callback failed:", err);
