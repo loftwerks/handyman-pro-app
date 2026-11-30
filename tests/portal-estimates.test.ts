@@ -116,6 +116,7 @@ function makeEstimate(partial: Partial<Estimate> & { id: number }): Estimate {
     convertedServiceRequestId: null,
     deliveryStatus: "queued",
     deliveryNote: "queued — email provider pending Phase 2/7",
+    financeEligible: false,
     createdAt: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000),
     updatedAt: new Date(),
     ...partial,

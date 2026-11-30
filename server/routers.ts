@@ -57,6 +57,16 @@ import {
   technicianPerformance,
 } from "./reports";
 import { integrationsRouter } from "./integrations/router";
+import {
+  aiAssistRouter,
+  automationsRouter,
+  campaignsRouter,
+  featureFlagsRouter,
+  financeRouter,
+  instantQuoteFlowsRouter,
+  instantQuotesRouter,
+  measurementsRouter,
+} from "./phase9Router";
 import { sendEstimateEmail, sendInvoiceEmail } from "./integrations/delivery";
 import { getGoogleCalendarWarnings } from "./integrations/service";
 
@@ -608,6 +618,16 @@ export const appRouter = router({
   // Phase 7 — integrations (QuickBooks, Google Calendar, Twilio SMS,
   // SendGrid email, Google Maps). Admin-only for settings/status.
   integrations: integrationsRouter,
+  // Phase 9 — differentiation (feature flags, instant quotes, AI assist,
+  // measurements, automations, campaigns, financing). Backend only.
+  featureFlags: featureFlagsRouter,
+  instantQuoteFlows: instantQuoteFlowsRouter,
+  instantQuotes: instantQuotesRouter,
+  aiAssist: aiAssistRouter,
+  measurements: measurementsRouter,
+  automations: automationsRouter,
+  campaigns: campaignsRouter,
+  finance: financeRouter,
   auth: router({
     me: publicProcedure.query((opts) => opts.ctx.user),
     login: publicProcedure

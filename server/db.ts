@@ -124,6 +124,15 @@ import {
   auditLog,
   InsertAuditLogEntry,
   AuditLogEntry,
+  businessFeatureFlags,
+  instantQuoteFlows,
+  instantQuotes,
+  estimateDraftSuggestions,
+  measurements,
+  automationRules,
+  automationRuns,
+  campaigns,
+  campaignDeliveries,
 } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 import {
@@ -4146,6 +4155,15 @@ export async function exportBusinessData(businessId: number): Promise<Record<str
     invitationRows,
     auditRows,
     webhookEventRows,
+    featureFlagRows,
+    instantQuoteFlowRows,
+    instantQuoteRows,
+    draftSuggestionRows,
+    measurementRows,
+    automationRuleRows,
+    automationRunRows,
+    campaignRows,
+    campaignDeliveryRows,
   ] = await Promise.all([
     db.select().from(businessSettings).where(eq(businessSettings.businessId, businessId)),
     db.select().from(users).where(eq(users.businessId, businessId)),
@@ -4187,6 +4205,16 @@ export async function exportBusinessData(businessId: number): Promise<Record<str
     db.select().from(invitations).where(eq(invitations.businessId, businessId)),
     db.select().from(auditLog).where(eq(auditLog.businessId, businessId)),
     db.select().from(stripeWebhookEvents).where(eq(stripeWebhookEvents.businessId, businessId)),
+    // Phase 9 — differentiation tables.
+    db.select().from(businessFeatureFlags).where(eq(businessFeatureFlags.businessId, businessId)),
+    db.select().from(instantQuoteFlows).where(eq(instantQuoteFlows.businessId, businessId)),
+    db.select().from(instantQuotes).where(eq(instantQuotes.businessId, businessId)),
+    db.select().from(estimateDraftSuggestions).where(eq(estimateDraftSuggestions.businessId, businessId)),
+    db.select().from(measurements).where(eq(measurements.businessId, businessId)),
+    db.select().from(automationRules).where(eq(automationRules.businessId, businessId)),
+    db.select().from(automationRuns).where(eq(automationRuns.businessId, businessId)),
+    db.select().from(campaigns).where(eq(campaigns.businessId, businessId)),
+    db.select().from(campaignDeliveries).where(eq(campaignDeliveries.businessId, businessId)),
   ]);
   const stripUserSecrets = (row: Record<string, unknown>) => {
     const { passwordHash: _passwordHash, ...rest } = row;
@@ -4241,6 +4269,16 @@ export async function exportBusinessData(businessId: number): Promise<Record<str
     invitations: invitationRows,
     auditLog: auditRows,
     stripeWebhookEvents: webhookEventRows,
+    // Phase 9 — differentiation tables.
+    businessFeatureFlags: featureFlagRows,
+    instantQuoteFlows: instantQuoteFlowRows,
+    instantQuotes: instantQuoteRows,
+    estimateDraftSuggestions: draftSuggestionRows,
+    measurements: measurementRows,
+    automationRules: automationRuleRows,
+    automationRuns: automationRunRows,
+    campaigns: campaignRows,
+    campaignDeliveries: campaignDeliveryRows,
   };
 }
 
@@ -4267,6 +4305,13 @@ export async function deleteTenantData(businessId: number): Promise<void> {
     await wipe(payments);
     await wipe(invoiceDeliveries);
     await wipe(invoiceReceipts);
+    // Phase 9 children (FKs to flows / rules / campaigns / estimates /
+    // jobs / leads / clients) — before their parents below.
+    await wipe(campaignDeliveries);
+    await wipe(automationRuns);
+    await wipe(instantQuotes);
+    await wipe(estimateDraftSuggestions);
+    await wipe(measurements);
     // Estimates (FK clientId -> clients, convertedServiceRequestId -> serviceRequests).
     await wipe(estimates);
     // Recurring instances (FK serviceRequestId -> serviceRequests).
@@ -4296,6 +4341,11 @@ export async function deleteTenantData(businessId: number): Promise<void> {
     await wipe(priceBookItems);
     await wipe(counters);
     await wipe(clientTags);
+    // Phase 9 parents (FK targets above are already wiped).
+    await wipe(campaigns);
+    await wipe(automationRules);
+    await wipe(instantQuoteFlows);
+    await wipe(businessFeatureFlags);
     // Parents.
     await wipe(clients);
     await wipe(technicians);

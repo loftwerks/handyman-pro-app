@@ -557,6 +557,156 @@ export async function sendAppointmentReminderChannels(
 }
 
 // ---------------------------------------------------------------------------
+// Generic client message (Phase 9 — automations + campaigns)
+// ---------------------------------------------------------------------------
+
+export interface ClientMessageInput {
+  clientId: number;
+  channel: "email" | "sms";
+  subject: string;
+  body: string;
+  relatedType?: string | null;
+  relatedId?: number | null;
+}
+
+/**
+ * Send one message to a client by email (SendGrid) or SMS (Twilio),
+ * when that provider is configured. Phase 9 generic path: the caller
+ * supplies subject + body (no per-message builder). Honest outcomes
+ * only — "not_configured" returns before any provider call and before
+ * any delivery row is written (matching sendEstimateEmail); a real
+ * send logs the attempt in messageDeliveries + clientCommunications.
+ * Never throws.
+ */
+export async function sendClientMessage(
+  businessId: number,
+  input: ClientMessageInput,
+  opts?: DeliveryOptions,
+): Promise<DeliveryOutcome> {
+  const env = envOf(opts);
+  const client = await db.getClientById(businessId, input.clientId);
+  if (!client) {
+    return { sent: false, channel: input.channel, reason: "error", error: `Client ${input.clientId} not found` };
+  }
+  const business = await businessIdentity(businessId);
+
+  if (input.channel === "email") {
+    if (!client.email) return { sent: false, channel: "email", reason: "no_recipient" };
+    const creds = sendGridCreds(env);
+    if (!creds) return { sent: false, channel: "email", reason: "not_configured" };
+    if (!(await integrationEnabled(businessId, "sendgrid"))) {
+      return { sent: false, channel: "email", reason: "disabled" };
+    }
+    const settings = await db.getIntegrationSettings(businessId, "sendgrid");
+    const message = {
+      subject: input.subject,
+      text: `${input.body}\n\n— ${business.name ?? "HandyPro"}${business.phone ? ` · ${business.phone}` : ""}${business.email ? ` · ${business.email}` : ""}`,
+      html: `<p>${input.body.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/\n/g, "<br>")}</p>`,
+    };
+    const deliveryId = await logAttempt(businessId, {
+      channel: "email",
+      clientId: client.id,
+      relatedType: input.relatedType ?? null,
+      relatedId: input.relatedId ?? null,
+      provider: "sendgrid",
+      status: "queued",
+      recipient: client.email,
+      subject: input.subject,
+      body: message.text,
+    });
+    try {
+      const result = await sendEmail({
+        ...creds,
+        fromEmail: settings?.senderEmail ?? creds.fromEmail,
+        fromName: settings?.senderName ?? creds.fromName,
+        toEmail: client.email,
+        toName: client.name,
+        message,
+        fetchImpl: opts?.fetchImpl,
+      });
+      if (deliveryId !== null) {
+        await db.updateMessageDeliveryStatus(businessId, deliveryId, { status: "sent", providerMessageId: result.messageId });
+      }
+      await logClientComms(businessId, {
+        clientId: client.id,
+        channel: "email",
+        subject: input.subject,
+        body: message.text,
+        relatedType: input.relatedType ?? null,
+        relatedId: input.relatedId ?? null,
+        status: "sent",
+      });
+      return { sent: true, channel: "email", providerMessageId: result.messageId, deliveryId: deliveryId ?? 0 };
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      if (deliveryId !== null) {
+        await db.updateMessageDeliveryStatus(businessId, deliveryId, { status: "failed", error: errMsg });
+      }
+      await logClientComms(businessId, {
+        clientId: client.id,
+        channel: "email",
+        subject: input.subject,
+        body: `Send failed: ${errMsg}`,
+        relatedType: input.relatedType ?? null,
+        relatedId: input.relatedId ?? null,
+        status: "failed",
+      });
+      return { sent: false, channel: "email", reason: "error", error: errMsg, deliveryId: deliveryId ?? undefined };
+    }
+  }
+
+  // SMS via Twilio.
+  if (!client.phone) return { sent: false, channel: "sms", reason: "no_recipient" };
+  const twilio = twilioCreds(env);
+  if (!twilio) return { sent: false, channel: "sms", reason: "not_configured" };
+  if (!(await integrationEnabled(businessId, "twilio"))) {
+    return { sent: false, channel: "sms", reason: "disabled" };
+  }
+  const deliveryId = await logAttempt(businessId, {
+    channel: "sms",
+    clientId: client.id,
+    relatedType: input.relatedType ?? null,
+    relatedId: input.relatedId ?? null,
+    provider: "twilio",
+    status: "queued",
+    recipient: client.phone,
+    subject: input.subject,
+    body: input.body,
+  });
+  try {
+    const result = await sendSms({ ...twilio, to: client.phone, body: input.body, fetchImpl: opts?.fetchImpl });
+    if (deliveryId !== null) {
+      await db.updateMessageDeliveryStatus(businessId, deliveryId, { status: "sent", providerMessageId: result.sid });
+    }
+    await logClientComms(businessId, {
+      clientId: client.id,
+      channel: "sms",
+      subject: input.subject,
+      body: input.body,
+      relatedType: input.relatedType ?? null,
+      relatedId: input.relatedId ?? null,
+      status: "sent",
+    });
+    return { sent: true, channel: "sms", providerMessageId: result.sid, deliveryId: deliveryId ?? 0 };
+  } catch (error) {
+    const errMsg = error instanceof Error ? error.message : String(error);
+    if (deliveryId !== null) {
+      await db.updateMessageDeliveryStatus(businessId, deliveryId, { status: "failed", error: errMsg });
+    }
+    await logClientComms(businessId, {
+      clientId: client.id,
+      channel: "sms",
+      subject: input.subject,
+      body: `SMS send failed: ${errMsg}`,
+      relatedType: input.relatedType ?? null,
+      relatedId: input.relatedId ?? null,
+      status: "failed",
+    });
+    return { sent: false, channel: "sms", reason: "error", error: errMsg, deliveryId: deliveryId ?? undefined };
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Twilio webhooks (called from the Express handlers in webhooks.ts)
 // ---------------------------------------------------------------------------
 

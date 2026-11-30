@@ -1,6 +1,7 @@
 import * as db from "./db";
 import { sendAppointmentReminderChannels, sendQueuedOverdueReminders } from "./integrations/delivery";
 import { getDefaultReminderLeadHours } from "./integrations/service";
+import { runAutomationRules } from "./automations";
 
 /**
  * Recurring Service Scheduler
@@ -27,6 +28,11 @@ export interface SchedulerStatus {
   remindersEmailSent: number;
   /** Phase 7: queued overdue reminders actually sent by email in this tick. */
   overdueRemindersSent: number;
+  /** Phase 9: automation rules run / actions taken in this tick. */
+  automationsRun: number;
+  automationsSent: number;
+  automationsQueued: number;
+  automationsSkipped: number;
   lastError: string | null;
   lastRunDurationMs: number | null;
   totalRuns: number;
@@ -44,6 +50,10 @@ const status: SchedulerStatus = {
   remindersSmsSent: 0,
   remindersEmailSent: 0,
   overdueRemindersSent: 0,
+  automationsRun: 0,
+  automationsSent: 0,
+  automationsQueued: 0,
+  automationsSkipped: 0,
   lastError: null,
   lastRunDurationMs: null,
   totalRuns: 0,
@@ -67,6 +77,10 @@ function emptyStatus(): SchedulerStatus {
     remindersSmsSent: 0,
     remindersEmailSent: 0,
     overdueRemindersSent: 0,
+    automationsRun: 0,
+    automationsSent: 0,
+    automationsQueued: 0,
+    automationsSkipped: 0,
     lastError: null,
     lastRunDurationMs: null,
     totalRuns: 0,
@@ -276,6 +290,35 @@ async function runBusinessTick(businessId: number, runStarted: string): Promise<
     console.error(`[Scheduler] Tick ${runStarted} business ${businessId}: overdue processing failed:`, error);
   }
 
+  // Phase 9: run the enabled automation rules for this business
+  // (unanswered quotes, review requests, recurring reminders, overdue
+  // SMS, winback). Own try/catch — runAutomationRules never throws by
+  // design, but the tick must survive even a bug in the engine.
+  let automationsRun = 0;
+  let automationsSent = 0;
+  let automationsQueued = 0;
+  let automationsSkipped = 0;
+  try {
+    const auto = await runAutomationRules(businessId);
+    automationsRun = auto.rulesRun;
+    automationsSent = auto.actions.sent;
+    automationsQueued = auto.actions.queued;
+    automationsSkipped = auto.actions.skipped;
+    if (auto.errors.length > 0) {
+      const message = `automations failed: ${auto.errors.join("; ")}`;
+      lastError = lastError ? `${lastError}; ${message}` : message;
+    }
+    if (automationsRun > 0 || automationsSent + automationsQueued + automationsSkipped > 0) {
+      console.log(
+        `[Scheduler] Tick ${runStarted} business ${businessId}: automations rulesRun=${automationsRun}, sent=${automationsSent}, queued=${automationsQueued}, skipped=${automationsSkipped}`,
+      );
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    lastError = lastError ? `${lastError}; automations failed: ${message}` : `automations failed: ${message}`;
+    console.error(`[Scheduler] Tick ${runStarted} business ${businessId}: automations failed:`, error);
+  }
+
   const totalRuns = (businessRuns.get(businessId) ?? 0) + 1;
   businessRuns.set(businessId, totalRuns);
   const slice: SchedulerStatus = {
@@ -290,6 +333,10 @@ async function runBusinessTick(businessId: number, runStarted: string): Promise<
     invoicesOverdue,
     overdueRemindersQueued,
     overdueRemindersSent,
+    automationsRun,
+    automationsSent,
+    automationsQueued,
+    automationsSkipped,
     lastError,
     lastRunDurationMs: Date.now() - startedAt,
     totalRuns,
@@ -299,7 +346,7 @@ async function runBusinessTick(businessId: number, runStarted: string): Promise<
     `[Scheduler] Tick ${runStarted} business ${businessId} finished in ${slice.lastRunDurationMs}ms: ` +
       `jobsGenerated=${jobsGenerated}, remindersSent=${remindersSent}, remindersSkipped=${remindersSkipped}, ` +
       `remindersSmsSent=${slice.remindersSmsSent}, remindersEmailSent=${slice.remindersEmailSent}, ` +
-      `estimatesExpired=${estimatesExpired}, invoicesOverdue=${invoicesOverdue}, overdueRemindersQueued=${overdueRemindersQueued}, overdueRemindersSent=${overdueRemindersSent}, lastError=${lastError ?? "none"}`,
+      `estimatesExpired=${estimatesExpired}, invoicesOverdue=${invoicesOverdue}, overdueRemindersQueued=${overdueRemindersQueued}, overdueRemindersSent=${overdueRemindersSent}, automationsRun=${automationsRun}, automationsSent=${automationsSent}, automationsQueued=${automationsQueued}, automationsSkipped=${automationsSkipped}, lastError=${lastError ?? "none"}`,
   );
 
   return slice;
@@ -348,6 +395,10 @@ export async function runSchedulerTick(): Promise<SchedulerStatus> {
       agg.invoicesOverdue += slice.invoicesOverdue;
       agg.overdueRemindersQueued += slice.overdueRemindersQueued;
       agg.overdueRemindersSent += slice.overdueRemindersSent;
+      agg.automationsRun += slice.automationsRun;
+      agg.automationsSent += slice.automationsSent;
+      agg.automationsQueued += slice.automationsQueued;
+      agg.automationsSkipped += slice.automationsSkipped;
       if (slice.lastError) errors.push(`business ${business.id}: ${slice.lastError}`);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -362,7 +413,7 @@ export async function runSchedulerTick(): Promise<SchedulerStatus> {
   Object.assign(status, agg);
   console.log(
     `[Scheduler] Tick ${runStarted} finished in ${agg.lastRunDurationMs}ms across ${businesses.filter((b) => db.isBusinessUsable(b)).length} business(es): ` +
-      `jobsGenerated=${agg.jobsGenerated}, remindersSent=${agg.remindersSent}, lastError=${agg.lastError ?? "none"}`,
+      `jobsGenerated=${agg.jobsGenerated}, remindersSent=${agg.remindersSent}, automationsRun=${agg.automationsRun}, automationsSent=${agg.automationsSent}, automationsQueued=${agg.automationsQueued}, lastError=${agg.lastError ?? "none"}`,
   );
   return getSchedulerStatus();
 }
