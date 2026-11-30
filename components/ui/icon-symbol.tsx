@@ -74,6 +74,7 @@ const MAPPING: Record<string, MaterialIconName> = {
   
   // Misc
   "magnifyingglass": "search",
+  "link": "link",
   "line.3.horizontal.decrease.circle": "filter-list",
   "star.fill": "star",
   "chart.bar.fill": "bar-chart",

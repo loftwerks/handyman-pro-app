@@ -8,7 +8,7 @@ import { useColors } from "@/hooks/use-colors";
 interface MenuItemProps {
   title: string;
   subtitle?: string;
-  icon: "person.fill" | "location.fill" | "creditcard.fill" | "person.2.fill" | "gear" | "wrench.fill" | "calendar" | "person.badge.plus" | "doc.text.fill" | "chart.bar.fill";
+  icon: "person.fill" | "location.fill" | "creditcard.fill" | "person.2.fill" | "gear" | "wrench.fill" | "calendar" | "person.badge.plus" | "doc.text.fill" | "chart.bar.fill" | "link";
   onPress: () => void;
   showBadge?: boolean;
 }
@@ -153,6 +153,12 @@ export default function MoreScreen() {
             subtitle="Manage service types"
             icon="wrench.fill"
             onPress={() => router.push("/settings/categories" as any)}
+          />
+          <MenuItem
+            title="Integrations"
+            subtitle="QuickBooks, Calendar, SMS, email, Maps"
+            icon="link"
+            onPress={() => router.push("/integrations" as any)}
           />
         </MenuSection>
 
