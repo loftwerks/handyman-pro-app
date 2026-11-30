@@ -1,4 +1,4 @@
-import { int, mysqlEnum, mysqlTable, text, timestamp, varchar, decimal, boolean, json, uniqueIndex } from "drizzle-orm/mysql-core";
+import { int, mysqlEnum, mysqlTable, text, timestamp, varchar, decimal, boolean, json, uniqueIndex, index, primaryKey } from "drizzle-orm/mysql-core";
 
 /**
  * Core user table backing auth flow.
@@ -10,7 +10,9 @@ export const users = mysqlTable("users", {
   email: varchar("email", { length: 320 }),
   passwordHash: varchar("passwordHash", { length: 255 }),
   loginMethod: varchar("loginMethod", { length: 64 }),
-  role: mysqlEnum("role", ["user", "admin", "technician", "customer"]).default("user").notNull(),
+  businessId: int("businessId"),
+  isActive: boolean("isActive").default(true).notNull(),
+  role: mysqlEnum("role", ["user", "admin", "technician", "customer", "owner", "office", "platform_admin"]).default("user").notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
   lastSignedIn: timestamp("lastSignedIn").defaultNow().notNull(),
@@ -24,6 +26,7 @@ export type InsertUser = typeof users.$inferInsert;
  */
 export const clients = mysqlTable("clients", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   name: varchar("name", { length: 255 }).notNull(),
   email: varchar("email", { length: 320 }),
   phone: varchar("phone", { length: 20 }),
@@ -38,7 +41,9 @@ export const clients = mysqlTable("clients", {
   totalSpent: decimal("totalSpent", { precision: 10, scale: 2 }).default("0.00").notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("clients_businessId_idx").on(table.businessId)],
+);
 
 export type Client = typeof clients.$inferSelect;
 export type InsertClient = typeof clients.$inferInsert;
@@ -51,6 +56,7 @@ export type InsertClient = typeof clients.$inferInsert;
  */
 export const clientProperties = mysqlTable("clientProperties", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   clientId: int("clientId").notNull().references(() => clients.id),
   label: varchar("label", { length: 255 }).notNull(),
   address: text("address"),
@@ -62,17 +68,22 @@ export const clientProperties = mysqlTable("clientProperties", {
   isPrimary: boolean("isPrimary").default(false).notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("clientProperties_businessId_idx").on(table.businessId)],
+);
 
 export type ClientProperty = typeof clientProperties.$inferSelect;
 export type InsertClientProperty = typeof clientProperties.$inferInsert;
 
 export const clientTags = mysqlTable("clientTags", {
   id: int("id").autoincrement().primaryKey(),
-  name: varchar("name", { length: 100 }).notNull().unique(),
+  businessId: int("businessId").notNull(),
+  name: varchar("name", { length: 100 }).notNull(),
   color: varchar("color", { length: 20 }),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
-});
+  },
+  (table) => [index("clientTags_businessId_idx").on(table.businessId), uniqueIndex("clientTags_business_name_unique").on(table.businessId, table.name)],
+);
 
 export type ClientTag = typeof clientTags.$inferSelect;
 export type InsertClientTag = typeof clientTags.$inferInsert;
@@ -81,11 +92,12 @@ export const clientTagLinks = mysqlTable(
   "clientTagLinks",
   {
     id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
     clientId: int("clientId").notNull().references(() => clients.id),
     tagId: int("tagId").notNull().references(() => clientTags.id),
     createdAt: timestamp("createdAt").defaultNow().notNull(),
   },
-  (table) => [uniqueIndex("clientTagLinks_client_tag_unique").on(table.clientId, table.tagId)],
+  (table) => [uniqueIndex("clientTagLinks_client_tag_unique").on(table.clientId, table.tagId), index("clientTagLinks_businessId_idx").on(table.businessId)],
 );
 
 export type ClientTagLink = typeof clientTagLinks.$inferSelect;
@@ -93,11 +105,14 @@ export type InsertClientTagLink = typeof clientTagLinks.$inferInsert;
 
 export const clientNotes = mysqlTable("clientNotes", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   clientId: int("clientId").notNull().references(() => clients.id),
   authorUserId: int("authorUserId"),
   body: text("body").notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
-});
+  },
+  (table) => [index("clientNotes_businessId_idx").on(table.businessId)],
+);
 
 export type ClientNote = typeof clientNotes.$inferSelect;
 export type InsertClientNote = typeof clientNotes.$inferInsert;
@@ -111,6 +126,7 @@ export type InsertClientNote = typeof clientNotes.$inferInsert;
  */
 export const leads = mysqlTable("leads", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   source: mysqlEnum("source", ["booking", "portal", "manual"]).notNull(),
   name: varchar("name", { length: 255 }).notNull(),
   email: varchar("email", { length: 320 }),
@@ -125,7 +141,9 @@ export const leads = mysqlTable("leads", {
   estimateId: int("estimateId"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("leads_businessId_idx").on(table.businessId)],
+);
 
 export type Lead = typeof leads.$inferSelect;
 export type InsertLead = typeof leads.$inferInsert;
@@ -139,6 +157,7 @@ export type InsertLead = typeof leads.$inferInsert;
  */
 export const clientCommunications = mysqlTable("clientCommunications", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   // Owned by the client: deleting a client removes its communication
   // history (ON DELETE CASCADE). Without this, any test or admin flow
   // that deletes a client while history rows exist fails on the FK
@@ -153,7 +172,9 @@ export const clientCommunications = mysqlTable("clientCommunications", {
   relatedId: int("relatedId"),
   status: mysqlEnum("status", ["queued", "sent", "delivered", "failed"]).default("queued").notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
-});
+  },
+  (table) => [index("clientCommunications_businessId_idx").on(table.businessId)],
+);
 
 export type ClientCommunication = typeof clientCommunications.$inferSelect;
 export type InsertClientCommunication = typeof clientCommunications.$inferInsert;
@@ -163,13 +184,14 @@ export const clientReviews = mysqlTable(
   "clientReviews",
   {
     id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
     clientId: int("clientId").notNull().references(() => clients.id),
     serviceRequestId: int("serviceRequestId").notNull().references(() => serviceRequests.id),
     rating: int("rating").notNull(),
     feedback: text("feedback"),
     createdAt: timestamp("createdAt").defaultNow().notNull(),
   },
-  (table) => [uniqueIndex("clientReviews_job_unique").on(table.serviceRequestId)],
+  (table) => [uniqueIndex("clientReviews_job_unique").on(table.serviceRequestId), index("clientReviews_businessId_idx").on(table.businessId)],
 );
 
 export type ClientReview = typeof clientReviews.$inferSelect;
@@ -183,6 +205,7 @@ export type InsertClientReview = typeof clientReviews.$inferInsert;
  */
 export const portalAccounts = mysqlTable("portalAccounts", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   clientId: int("clientId").notNull().unique().references(() => clients.id),
   email: varchar("email", { length: 320 }).notNull().unique(),
   passwordHash: varchar("passwordHash", { length: 255 }).notNull(),
@@ -190,7 +213,9 @@ export const portalAccounts = mysqlTable("portalAccounts", {
   resetExpiresAt: timestamp("resetExpiresAt"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("portalAccounts_businessId_idx").on(table.businessId)],
+);
 
 export type PortalAccount = typeof portalAccounts.$inferSelect;
 export type InsertPortalAccount = typeof portalAccounts.$inferInsert;
@@ -200,6 +225,7 @@ export type InsertPortalAccount = typeof portalAccounts.$inferInsert;
  */
 export const technicians = mysqlTable("technicians", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   userId: int("userId"),
   name: varchar("name", { length: 255 }).notNull(),
   email: varchar("email", { length: 320 }),
@@ -217,7 +243,9 @@ export const technicians = mysqlTable("technicians", {
   rating: decimal("rating", { precision: 3, scale: 2 }),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("technicians_businessId_idx").on(table.businessId)],
+);
 
 export type Technician = typeof technicians.$inferSelect;
 export type InsertTechnician = typeof technicians.$inferInsert;
@@ -227,13 +255,16 @@ export type InsertTechnician = typeof technicians.$inferInsert;
  */
 export const serviceCategories = mysqlTable("serviceCategories", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   name: varchar("name", { length: 100 }).notNull(),
   description: text("description"),
   icon: varchar("icon", { length: 50 }),
   color: varchar("color", { length: 20 }),
   isActive: boolean("isActive").default(true).notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
-});
+  },
+  (table) => [index("serviceCategories_businessId_idx").on(table.businessId)],
+);
 
 export type ServiceCategory = typeof serviceCategories.$inferSelect;
 export type InsertServiceCategory = typeof serviceCategories.$inferInsert;
@@ -243,6 +274,7 @@ export type InsertServiceCategory = typeof serviceCategories.$inferInsert;
  */
 export const serviceRequests = mysqlTable("serviceRequests", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   clientId: int("clientId").notNull(),
   categoryId: int("categoryId"),
   title: varchar("title", { length: 255 }).notNull(),
@@ -269,7 +301,9 @@ export const serviceRequests = mysqlTable("serviceRequests", {
   materialsUsed: text("materialsUsed"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("serviceRequests_businessId_idx").on(table.businessId)],
+);
 
 export type ServiceRequest = typeof serviceRequests.$inferSelect;
 export type InsertServiceRequest = typeof serviceRequests.$inferInsert;
@@ -284,13 +318,16 @@ export type InsertServiceRequest = typeof serviceRequests.$inferInsert;
  */
 export const jobTimeEntries = mysqlTable("jobTimeEntries", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   jobId: int("jobId").notNull().references(() => serviceRequests.id),
   technicianId: int("technicianId"),
   type: mysqlEnum("type", ["clock_in", "pause", "resume", "clock_out"]).notNull(),
   at: timestamp("at").notNull(),
   note: text("note"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
-});
+  },
+  (table) => [index("jobTimeEntries_businessId_idx").on(table.businessId)],
+);
 
 export type JobTimeEntry = typeof jobTimeEntries.$inferSelect;
 export type InsertJobTimeEntry = typeof jobTimeEntries.$inferInsert;
@@ -303,6 +340,7 @@ export type InsertJobTimeEntry = typeof jobTimeEntries.$inferInsert;
  */
 export const jobChecklistItems = mysqlTable("jobChecklistItems", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   jobId: int("jobId").notNull().references(() => serviceRequests.id),
   label: varchar("label", { length: 255 }).notNull(),
   required: boolean("required").default(false).notNull(),
@@ -311,7 +349,9 @@ export const jobChecklistItems = mysqlTable("jobChecklistItems", {
   doneAt: timestamp("doneAt"),
   sortOrder: int("sortOrder").default(0).notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
-});
+  },
+  (table) => [index("jobChecklistItems_businessId_idx").on(table.businessId)],
+);
 
 export type JobChecklistItem = typeof jobChecklistItems.$inferSelect;
 export type InsertJobChecklistItem = typeof jobChecklistItems.$inferInsert;
@@ -327,6 +367,7 @@ export type InsertJobChecklistItem = typeof jobChecklistItems.$inferInsert;
  */
 export const jobPhotos = mysqlTable("jobPhotos", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   jobId: int("jobId").notNull().references(() => serviceRequests.id),
   storageKey: varchar("storageKey", { length: 255 }).notNull(),
   url: text("url").notNull(),
@@ -334,7 +375,9 @@ export const jobPhotos = mysqlTable("jobPhotos", {
   stage: mysqlEnum("stage", ["before", "during", "after"]).notNull(),
   uploadedBy: int("uploadedBy").notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
-});
+  },
+  (table) => [index("jobPhotos_businessId_idx").on(table.businessId)],
+);
 
 export type JobPhoto = typeof jobPhotos.$inferSelect;
 export type InsertJobPhoto = typeof jobPhotos.$inferInsert;
@@ -349,12 +392,15 @@ export type InsertJobPhoto = typeof jobPhotos.$inferInsert;
  */
 export const jobSignatures = mysqlTable("jobSignatures", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   jobId: int("jobId").notNull().references(() => serviceRequests.id),
   signerName: varchar("signerName", { length: 255 }).notNull(),
   signatureData: text("signatureData").notNull(),
   signedAt: timestamp("signedAt").defaultNow().notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
-});
+  },
+  (table) => [index("jobSignatures_businessId_idx").on(table.businessId)],
+);
 
 export type JobSignature = typeof jobSignatures.$inferSelect;
 export type InsertJobSignature = typeof jobSignatures.$inferInsert;
@@ -364,7 +410,8 @@ export type InsertJobSignature = typeof jobSignatures.$inferInsert;
  */
 export const invoices = mysqlTable("invoices", {
   id: int("id").autoincrement().primaryKey(),
-  invoiceNumber: varchar("invoiceNumber", { length: 50 }).notNull().unique(),
+  businessId: int("businessId").notNull(),
+  invoiceNumber: varchar("invoiceNumber", { length: 50 }).notNull(),
   clientId: int("clientId").notNull(),
   serviceRequestId: int("serviceRequestId"),
   items: json("items").$type<{ description: string; quantity: number; unitPrice: number; total: number }[]>(),
@@ -388,7 +435,9 @@ export const invoices = mysqlTable("invoices", {
   notes: text("notes"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("invoices_businessId_idx").on(table.businessId), uniqueIndex("invoices_business_number_unique").on(table.businessId, table.invoiceNumber)],
+);
 
 export type Invoice = typeof invoices.$inferSelect;
 export type InsertInvoice = typeof invoices.$inferInsert;
@@ -398,6 +447,7 @@ export type InsertInvoice = typeof invoices.$inferInsert;
  */
 export const payments = mysqlTable("payments", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   invoiceId: int("invoiceId").notNull(),
   clientId: int("clientId").notNull(),
   amount: decimal("amount", { precision: 10, scale: 2 }).notNull(),
@@ -420,7 +470,9 @@ export const payments = mysqlTable("payments", {
   // Gateway rows leave these null (Stripe is the audit trail there).
   recordedBy: int("recordedBy"),
   recordedAt: timestamp("recordedAt"),
-});
+  },
+  (table) => [index("payments_businessId_idx").on(table.businessId)],
+);
 
 export type Payment = typeof payments.$inferSelect;
 export type InsertPayment = typeof payments.$inferInsert;
@@ -438,6 +490,7 @@ export type InsertPayment = typeof payments.$inferInsert;
  */
 export const invoiceDeliveries = mysqlTable("invoiceDeliveries", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   invoiceId: int("invoiceId").notNull(),
   channel: mysqlEnum("channel", ["email"]).default("email").notNull(),
   type: mysqlEnum("type", ["invoice", "reminder", "receipt"]).default("invoice").notNull(),
@@ -449,7 +502,9 @@ export const invoiceDeliveries = mysqlTable("invoiceDeliveries", {
   pdfReference: varchar("pdfReference", { length: 100 }),
   sentAt: timestamp("sentAt"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
-});
+  },
+  (table) => [index("invoiceDeliveries_businessId_idx").on(table.businessId)],
+);
 
 export type InvoiceDelivery = typeof invoiceDeliveries.$inferSelect;
 export type InsertInvoiceDelivery = typeof invoiceDeliveries.$inferInsert;
@@ -464,7 +519,8 @@ export type InsertInvoiceDelivery = typeof invoiceDeliveries.$inferInsert;
  */
 export const invoiceReceipts = mysqlTable("invoiceReceipts", {
   id: int("id").autoincrement().primaryKey(),
-  receiptNumber: varchar("receiptNumber", { length: 50 }).notNull().unique(),
+  businessId: int("businessId").notNull(),
+  receiptNumber: varchar("receiptNumber", { length: 50 }).notNull(),
   invoiceId: int("invoiceId").notNull(),
   paymentId: int("paymentId").notNull().unique(),
   clientId: int("clientId").notNull(),
@@ -472,7 +528,9 @@ export const invoiceReceipts = mysqlTable("invoiceReceipts", {
   method: varchar("method", { length: 50 }).notNull(),
   issuedAt: timestamp("issuedAt").defaultNow().notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
-});
+  },
+  (table) => [index("invoiceReceipts_businessId_idx").on(table.businessId), uniqueIndex("invoiceReceipts_business_number_unique").on(table.businessId, table.receiptNumber)],
+);
 
 export type InvoiceReceipt = typeof invoiceReceipts.$inferSelect;
 export type InsertInvoiceReceipt = typeof invoiceReceipts.$inferInsert;
@@ -485,10 +543,13 @@ export type InsertInvoiceReceipt = typeof invoiceReceipts.$inferInsert;
  */
 export const stripeWebhookEvents = mysqlTable("stripeWebhookEvents", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId"),
   eventId: varchar("eventId", { length: 255 }).notNull().unique(),
   eventType: varchar("eventType", { length: 100 }).notNull(),
   processedAt: timestamp("processedAt").defaultNow().notNull(),
-});
+  },
+  (table) => [index("stripeWebhookEvents_businessId_idx").on(table.businessId)],
+);
 
 export type StripeWebhookEvent = typeof stripeWebhookEvents.$inferSelect;
 export type InsertStripeWebhookEvent = typeof stripeWebhookEvents.$inferInsert;
@@ -509,6 +570,7 @@ export type InsertStripeWebhookEvent = typeof stripeWebhookEvents.$inferInsert;
  */
 export const scheduleSlots = mysqlTable("scheduleSlots", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   technicianId: int("technicianId").notNull(),
   serviceRequestId: int("serviceRequestId"),
   date: timestamp("date").notNull(),
@@ -518,7 +580,9 @@ export const scheduleSlots = mysqlTable("scheduleSlots", {
   notes: text("notes"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("scheduleSlots_businessId_idx").on(table.businessId)],
+);
 
 export type ScheduleSlot = typeof scheduleSlots.$inferSelect;
 export type InsertScheduleSlot = typeof scheduleSlots.$inferInsert;
@@ -528,6 +592,7 @@ export type InsertScheduleSlot = typeof scheduleSlots.$inferInsert;
  */
 export const businessSettings = mysqlTable("businessSettings", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   businessName: varchar("businessName", { length: 255 }),
   phone: varchar("phone", { length: 20 }),
   email: varchar("email", { length: 320 }),
@@ -558,7 +623,9 @@ export const businessSettings = mysqlTable("businessSettings", {
   // "unrated" in the margin response.
   defaultLabourRate: decimal("defaultLabourRate", { precision: 8, scale: 2 }),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("businessSettings_businessId_idx").on(table.businessId), uniqueIndex("businessSettings_business_unique").on(table.businessId)],
+);
 
 export type BusinessSettings = typeof businessSettings.$inferSelect;
 export type InsertBusinessSettings = typeof businessSettings.$inferInsert;
@@ -569,6 +636,7 @@ export type InsertBusinessSettings = typeof businessSettings.$inferInsert;
  */
 export const notifications = mysqlTable("notifications", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   recipientType: mysqlEnum("recipientType", ["technician", "client", "admin"]).notNull(),
   recipientId: int("recipientId").notNull(),
   type: mysqlEnum("type", ["job_assignment", "appointment_reminder", "payment_confirmation", "status_update", "general"]).notNull(),
@@ -579,7 +647,9 @@ export const notifications = mysqlTable("notifications", {
   isRead: boolean("isRead").default(false).notNull(),
   readAt: timestamp("readAt"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
-});
+  },
+  (table) => [index("notifications_businessId_idx").on(table.businessId)],
+);
 
 export type Notification = typeof notifications.$inferSelect;
 export type InsertNotification = typeof notifications.$inferInsert;
@@ -589,6 +659,7 @@ export type InsertNotification = typeof notifications.$inferInsert;
  */
 export const notificationPreferences = mysqlTable("notificationPreferences", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   recipientType: mysqlEnum("recipientType", ["technician", "client", "admin"]).notNull(),
   recipientId: int("recipientId").notNull(),
   jobAssignments: boolean("jobAssignments").default(true).notNull(),
@@ -597,7 +668,9 @@ export const notificationPreferences = mysqlTable("notificationPreferences", {
   statusUpdates: boolean("statusUpdates").default(true).notNull(),
   reminderHoursBefore: int("reminderHoursBefore").default(24).notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("notificationPreferences_businessId_idx").on(table.businessId)],
+);
 
 export type NotificationPreferences = typeof notificationPreferences.$inferSelect;
 export type InsertNotificationPreferences = typeof notificationPreferences.$inferInsert;
@@ -607,6 +680,7 @@ export type InsertNotificationPreferences = typeof notificationPreferences.$infe
  */
 export const pushTokens = mysqlTable("pushTokens", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   recipientType: mysqlEnum("recipientType", ["technician", "client", "admin"]).notNull(),
   recipientId: int("recipientId").notNull(),
   token: varchar("token", { length: 500 }).notNull(),
@@ -614,7 +688,9 @@ export const pushTokens = mysqlTable("pushTokens", {
   isActive: boolean("isActive").default(true).notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("pushTokens_businessId_idx").on(table.businessId)],
+);
 
 export type PushToken = typeof pushTokens.$inferSelect;
 export type InsertPushToken = typeof pushTokens.$inferInsert;
@@ -625,6 +701,7 @@ export type InsertPushToken = typeof pushTokens.$inferInsert;
  */
 export const recurringServices = mysqlTable("recurringServices", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   clientId: int("clientId").notNull(),
   categoryId: int("categoryId"),
   title: varchar("title", { length: 255 }).notNull(),
@@ -643,7 +720,9 @@ export const recurringServices = mysqlTable("recurringServices", {
   nextServiceDate: timestamp("nextServiceDate"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("recurringServices_businessId_idx").on(table.businessId)],
+);
 
 export type RecurringService = typeof recurringServices.$inferSelect;
 export type InsertRecurringService = typeof recurringServices.$inferInsert;
@@ -653,6 +732,7 @@ export type InsertRecurringService = typeof recurringServices.$inferInsert;
  */
 export const recurringServiceInstances = mysqlTable("recurringServiceInstances", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   recurringServiceId: int("recurringServiceId").notNull(),
   serviceRequestId: int("serviceRequestId"),
   scheduledDate: timestamp("scheduledDate").notNull(),
@@ -661,7 +741,9 @@ export const recurringServiceInstances = mysqlTable("recurringServiceInstances",
   notes: text("notes"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("recurringServiceInstances_businessId_idx").on(table.businessId)],
+);
 
 export type RecurringServiceInstance = typeof recurringServiceInstances.$inferSelect;
 export type InsertRecurringServiceInstance = typeof recurringServiceInstances.$inferInsert;
@@ -674,10 +756,13 @@ export type InsertRecurringServiceInstance = typeof recurringServiceInstances.$i
  * the invoice pattern (count rows) for new sequences.
  */
 export const counters = mysqlTable("counters", {
-  name: varchar("name", { length: 64 }).primaryKey(),
+  businessId: int("businessId").notNull(),
+  name: varchar("name", { length: 64 }).notNull(),
   value: int("value").default(0).notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("counters_businessId_idx").on(table.businessId), primaryKey({ columns: [table.businessId, table.name] })],
+);
 
 export type Counter = typeof counters.$inferSelect;
 export type InsertCounter = typeof counters.$inferInsert;
@@ -692,7 +777,8 @@ export type InsertCounter = typeof counters.$inferInsert;
  */
 export const estimates = mysqlTable("estimates", {
   id: int("id").autoincrement().primaryKey(),
-  estimateNumber: varchar("estimateNumber", { length: 50 }).notNull().unique(),
+  businessId: int("businessId").notNull(),
+  estimateNumber: varchar("estimateNumber", { length: 50 }).notNull(),
   clientId: int("clientId").notNull().references(() => clients.id),
   categoryId: int("categoryId"),
   title: varchar("title", { length: 255 }).notNull(),
@@ -728,7 +814,9 @@ export const estimates = mysqlTable("estimates", {
   deliveryNote: text("deliveryNote"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("estimates_businessId_idx").on(table.businessId), uniqueIndex("estimates_business_number_unique").on(table.businessId, table.estimateNumber)],
+);
 
 export type Estimate = typeof estimates.$inferSelect;
 export type InsertEstimate = typeof estimates.$inferInsert;
@@ -749,6 +837,7 @@ export type InsertEstimate = typeof estimates.$inferInsert;
  */
 export const priceBookItems = mysqlTable("priceBookItems", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   type: mysqlEnum("type", ["service", "material"]).notNull(),
   name: varchar("name", { length: 255 }).notNull(),
   description: text("description"),
@@ -760,7 +849,9 @@ export const priceBookItems = mysqlTable("priceBookItems", {
   active: boolean("active").default(true).notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("priceBookItems_businessId_idx").on(table.businessId)],
+);
 
 export type PriceBookItem = typeof priceBookItems.$inferSelect;
 export type InsertPriceBookItem = typeof priceBookItems.$inferInsert;
@@ -776,6 +867,7 @@ export type InsertPriceBookItem = typeof priceBookItems.$inferInsert;
  */
 export const jobCostEntries = mysqlTable("jobCostEntries", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   jobId: int("jobId").notNull().references(() => serviceRequests.id),
   kind: mysqlEnum("kind", ["labour", "material", "other"]).notNull(),
   description: varchar("description", { length: 255 }).notNull(),
@@ -785,7 +877,9 @@ export const jobCostEntries = mysqlTable("jobCostEntries", {
   technicianId: int("technicianId"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("jobCostEntries_businessId_idx").on(table.businessId)],
+);
 
 export type JobCostEntry = typeof jobCostEntries.$inferSelect;
 export type InsertJobCostEntry = typeof jobCostEntries.$inferInsert;
@@ -795,6 +889,7 @@ export type InsertJobCostEntry = typeof jobCostEntries.$inferInsert;
  */
 export const estimateTemplates = mysqlTable("estimateTemplates", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   name: varchar("name", { length: 255 }).notNull(),
   category: varchar("category", { length: 100 }),
   categoryId: int("categoryId"),
@@ -805,7 +900,9 @@ export const estimateTemplates = mysqlTable("estimateTemplates", {
   propertyType: mysqlEnum("propertyType", ["residential", "commercial"]).default("residential").notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("estimateTemplates_businessId_idx").on(table.businessId)],
+);
 
 export type EstimateTemplate = typeof estimateTemplates.$inferSelect;
 export type InsertEstimateTemplate = typeof estimateTemplates.$inferInsert;
@@ -824,6 +921,7 @@ export type InsertEstimateTemplate = typeof estimateTemplates.$inferInsert;
  */
 export const integrationSettings = mysqlTable("integrationSettings", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   /** One row per integration: quickbooks | google_calendar | twilio | sendgrid | google_maps. */
   integration: varchar("integration", { length: 50 }).notNull().unique(),
   enabled: boolean("enabled").default(true).notNull(),
@@ -842,7 +940,9 @@ export const integrationSettings = mysqlTable("integrationSettings", {
   liveVerifiedAt: timestamp("liveVerifiedAt"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("integrationSettings_businessId_idx").on(table.businessId), uniqueIndex("integrationSettings_business_integration_unique").on(table.businessId, table.integration)],
+);
 
 export type IntegrationSettings = typeof integrationSettings.$inferSelect;
 export type InsertIntegrationSettings = typeof integrationSettings.$inferInsert;
@@ -850,7 +950,8 @@ export type InsertIntegrationSettings = typeof integrationSettings.$inferInsert;
 /** OAuth tokens for QuickBooks / Google. Refresh tokens are secrets: DB-only, never logged or returned by any router. */
 export const integrationTokens = mysqlTable("integrationTokens", {
   id: int("id").autoincrement().primaryKey(),
-  integration: varchar("integration", { length: 50 }).notNull().unique(),
+  businessId: int("businessId").notNull(),
+  integration: varchar("integration", { length: 50 }).notNull(),
   accessToken: text("accessToken").notNull(),
   refreshToken: text("refreshToken"),
   tokenType: varchar("tokenType", { length: 50 }),
@@ -860,7 +961,9 @@ export const integrationTokens = mysqlTable("integrationTokens", {
   realmId: varchar("realmId", { length: 100 }),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("integrationTokens_businessId_idx").on(table.businessId), uniqueIndex("integrationTokens_business_integration_unique").on(table.businessId, table.integration)],
+);
 
 export type IntegrationToken = typeof integrationTokens.$inferSelect;
 export type InsertIntegrationToken = typeof integrationTokens.$inferInsert;
@@ -877,6 +980,7 @@ export const integrationSyncState = mysqlTable(
   "integrationSyncState",
   {
     id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
     integration: varchar("integration", { length: 50 }).notNull(),
     entityType: varchar("entityType", { length: 50 }).notNull(),
     entityId: int("entityId").notNull(),
@@ -888,7 +992,7 @@ export const integrationSyncState = mysqlTable(
     createdAt: timestamp("createdAt").defaultNow().notNull(),
     updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
   },
-  (table) => [uniqueIndex("integrationSyncState_unique").on(table.integration, table.entityType, table.entityId)],
+  (table) => [uniqueIndex("integrationSyncState_unique").on(table.businessId, table.integration, table.entityType, table.entityId), index("integrationSyncState_businessId_idx").on(table.businessId)],
 );
 
 export type IntegrationSyncState = typeof integrationSyncState.$inferSelect;
@@ -905,6 +1009,7 @@ export type InsertIntegrationSyncState = typeof integrationSyncState.$inferInser
  */
 export const messageDeliveries = mysqlTable("messageDeliveries", {
   id: int("id").autoincrement().primaryKey(),
+  businessId: int("businessId").notNull(),
   channel: mysqlEnum("channel", ["email", "sms"]).notNull(),
   direction: mysqlEnum("direction", ["outbound", "inbound"]).default("outbound").notNull(),
   clientId: int("clientId").references(() => clients.id, { onDelete: "cascade" }),
@@ -919,7 +1024,90 @@ export const messageDeliveries = mysqlTable("messageDeliveries", {
   error: text("error"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
-});
+  },
+  (table) => [index("messageDeliveries_businessId_idx").on(table.businessId)],
+);
 
 export type MessageDelivery = typeof messageDeliveries.$inferSelect;
 export type InsertMessageDelivery = typeof messageDeliveries.$inferInsert;
+
+/**
+ * Phase 8 — businesses (tenants). One row per HandyPro customer
+ * business. Every business-data row in every other table carries the
+ * owning businessId; users.businessId NULL means platform admin only.
+ * Access rule: status trialing|active|past_due (past_due only while
+ * graceEndsAt is in the future) may use the product; suspended|
+ * cancelled|past_due-past-grace are blocked in the tRPC middleware.
+ */
+export const businesses = mysqlTable(
+  "businesses",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    name: varchar("name", { length: 255 }).notNull(),
+    slug: varchar("slug", { length: 100 }).notNull().unique(),
+    logo: text("logo"),
+    timezone: varchar("timezone", { length: 50 }).default("America/New_York").notNull(),
+    plan: mysqlEnum("plan", ["trial", "starter", "pro"]).default("trial").notNull(),
+    status: mysqlEnum("status", ["trialing", "active", "past_due", "suspended", "cancelled"])
+      .default("trialing")
+      .notNull(),
+    trialEndsAt: timestamp("trialEndsAt"),
+    graceEndsAt: timestamp("graceEndsAt"),
+    stripeCustomerId: varchar("stripeCustomerId", { length: 100 }),
+    stripeSubscriptionId: varchar("stripeSubscriptionId", { length: 100 }),
+    stripePriceId: varchar("stripePriceId", { length: 100 }),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [index("businesses_slug_idx").on(table.slug)],
+);
+
+export type Business = typeof businesses.$inferSelect;
+export type InsertBusiness = typeof businesses.$inferInsert;
+
+/**
+ * Phase 8 — team invitations. tokenHash is the scrypt hash of the
+ * one-time invite token; the raw token is returned to the inviter ONCE
+ * (no email provider exists) and never persisted.
+ */
+export const invitations = mysqlTable(
+  "invitations",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    email: varchar("email", { length: 320 }).notNull(),
+    role: mysqlEnum("role", ["owner", "admin", "office", "technician"]).default("office").notNull(),
+    tokenHash: varchar("tokenHash", { length: 255 }).notNull(),
+    expiresAt: timestamp("expiresAt").notNull(),
+    acceptedAt: timestamp("acceptedAt"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  (table) => [index("invitations_businessId_idx").on(table.businessId)],
+);
+
+export type Invitation = typeof invitations.$inferSelect;
+export type InsertInvitation = typeof invitations.$inferInsert;
+
+/**
+ * Phase 8 — audit log. One row per tenant-affecting action (signup,
+ * invite/accept, role change, deactivate/reactivate, plan change,
+ * subscription events, export/delete, platform actions). details is
+ * free-form JSON; never put secrets in it.
+ */
+export const auditLog = mysqlTable(
+  "auditLog",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId"),
+    actorUserId: int("actorUserId"),
+    action: varchar("action", { length: 100 }).notNull(),
+    entityType: varchar("entityType", { length: 50 }),
+    entityId: int("entityId"),
+    details: json("details").$type<Record<string, unknown>>(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  (table) => [index("auditLog_businessId_idx").on(table.businessId)],
+);
+
+export type AuditLogEntry = typeof auditLog.$inferSelect;
+export type InsertAuditLogEntry = typeof auditLog.$inferInsert;
