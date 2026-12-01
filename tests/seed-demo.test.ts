@@ -88,11 +88,14 @@ describe("buildSeedData invariants", () => {
     // Phase 5 (CRM): 2 properties (Marcus home + rental), 1 note,
     // 2 leads (1 new booking, 1 quoted), 1 review, 3 communications.
     // Phase 9 adds 2 instant-quote leads (source instant_quote).
+    // Phase 10C adds 1 phone lead (source phone, created by the runner
+    // via completeCall) + 1 communication (emergency call logged on
+    // Marcus by the runner via completeCall).
     expect(data.clientProperties.length).toBe(EXPECTED_COUNTS.clientProperties);
     expect(data.clientNotes.length).toBe(EXPECTED_COUNTS.clientNotes);
-    expect(data.leads.length + data.instantQuoteLeads.length).toBe(EXPECTED_COUNTS.leads);
+    expect(data.leads.length + data.instantQuoteLeads.length + 1).toBe(EXPECTED_COUNTS.leads);
     expect(data.reviews.length).toBe(EXPECTED_COUNTS.clientReviews);
-    expect(data.communications.length).toBe(EXPECTED_COUNTS.clientCommunications);
+    expect(data.communications.length + 1).toBe(EXPECTED_COUNTS.clientCommunications);
     // Phase 9 (differentiation): 4 flows, 2 pending quotes, 5 rules
     // (all enabled, winback 180d), 1 draft campaign, 1 measurement.
     expect(data.instantQuoteFlows.length).toBe(EXPECTED_COUNTS.instantQuoteFlows);
@@ -131,6 +134,33 @@ describe("buildSeedData invariants", () => {
     expect(EXPECTED_COUNTS.bidForms).toBe(1);
     expect(EXPECTED_COUNTS.outreachDrafts).toBe(1);
     expect(EXPECTED_COUNTS.bidPackets).toBe(1);
+    // Phase 10C (receptionist + follow-up): 1 settings row per business,
+    // 3 calls (emergency / new lead / missed), 5 captured details,
+    // 2 caller profiles, 4 outbound messages — one per status
+    // (draft / pending_approval / approved / declined, none sent).
+    expect(data.receptionistSettings.greetingName).toBe("HandyPro Demo Co.");
+    expect(data.receptionistSettings.voiceNumber).toBeNull();
+    expect(data.receptionistSettings.requireApprovalForAutomatedFollowUps).toBe(true);
+    expect(data.receptionistCalls.length).toBe(EXPECTED_COUNTS.phoneCalls);
+    expect(data.receptionistCalls.map((c) => c.classification).sort()).toEqual(["emergency", "new_lead", "unknown"]);
+    expect(data.receptionistCalls.map((c) => c.handledBy).sort()).toEqual(["missed", "receptionist", "receptionist"]);
+    expect(data.receptionistCalls.flatMap((c) => c.details).length).toBe(EXPECTED_COUNTS.callDetails);
+    expect(data.receptionistCalls.filter((c) => c.clientIndex === 0).length).toBe(1);
+    expect(data.outboundMessages.length).toBe(EXPECTED_COUNTS.outboundMessages);
+    expect(data.outboundMessages.map((m) => m.status).sort()).toEqual([
+      "approved",
+      "declined",
+      "draft",
+      "pending_approval",
+    ]);
+    expect(data.outboundMessages.map((m) => m.kind).sort()).toEqual([
+      "appointment_reminder",
+      "estimate_followup",
+      "past_customer_checkin",
+      "review_request",
+    ]);
+    expect(EXPECTED_COUNTS.receptionistSettings).toBe(2);
+    expect(EXPECTED_COUNTS.callerProfiles).toBe(2);
     // Flow questions: unique keys, choice questions have options, and
     // every referenced price book key exists.
     for (const flow of data.instantQuoteFlows) {

@@ -59,9 +59,9 @@ export const EXPECTED_COUNTS = {
   // 2 leads (1 new booking, 1 quoted), 1 review, 3 communications.
   clientProperties: 2,
   clientNotes: 1,
-  leads: 4, // 2 Phase 5 leads + 2 Phase 9 instant-quote leads (source instant_quote)
+  leads: 5, // 2 Phase 5 leads + 2 Phase 9 instant-quote leads (source instant_quote) + 1 Phase 10C phone lead (source phone, created by the runner via completeCall)
   clientReviews: 1,
-  clientCommunications: 3,
+  clientCommunications: 4, // 3 seeded + 1 Phase 10C (emergency call logged on Marcus by the runner via completeCall)
   // Phase 6 (price book + job costing): 19 price book items across
   // the six categories, 5 material cost entries on completed jobs.
   priceBookItems: 19,
@@ -101,6 +101,15 @@ export const EXPECTED_COUNTS = {
   companyDocuments: 5,
   outreachDrafts: 1,
   bidPackets: 1,
+  // Phase 10C (receptionist + follow-up): 1 settings row per business,
+  // 3 calls (emergency / new lead / missed), 5 captured details,
+  // 2 caller profiles (built by completeCall), 4 outbound messages
+  // (draft / pending_approval / approved / declined — NONE ever sent).
+  receptionistSettings: 2,
+  phoneCalls: 3,
+  callDetails: 5,
+  callerProfiles: 2,
+  outboundMessages: 4,
 } as const;
 
 export const ESTIMATE_STATUSES = ["draft", "sent", "viewed", "approved", "declined", "expired", "converted"] as const;
@@ -559,6 +568,41 @@ export interface SeedData {
     title: string;
     detail: string;
     status: "pending" | "done" | "na" | "blocked";
+  }[];
+  /** Phase 10C (receptionist + follow-up). Settings for business 1
+   * (voiceNumber null — no Twilio number, Voice honestly
+   * not_configured). The calls are scenario rows with staff-entered
+   * summaries; the runner closes the two completed ones through the
+   * real completeCall. Outbound messages are built in the runner with
+   * the real draftFollowUp and moved to their seeded status. */
+  receptionistSettings: {
+    greetingName: string;
+    voicePersona: string;
+    voiceNumber: string | null;
+    businessHours: { open: string; close: string; days: string[] };
+    afterHoursMessage: string;
+    emergencyKeywords: string[];
+    enabled: boolean;
+    requireApprovalForAutomatedFollowUps: boolean;
+  };
+  receptionistCalls: {
+    callerNumber: string;
+    clientIndex: number | null;
+    classification: "emergency" | "new_lead" | "unknown";
+    handledBy: "receptionist" | "missed";
+    dayOffset: number;
+    hourUTC: number;
+    minuteUTC: number;
+    durationSeconds: number | null;
+    summary: string | null;
+    notes: string | null;
+    details: { fieldKey: string; fieldValue: string }[];
+  }[];
+  outboundMessages: {
+    kind: "appointment_reminder" | "estimate_followup" | "review_request" | "past_customer_checkin";
+    channel: "email" | "sms";
+    target: { clientIndex: number | null; estimateIndex: number | null; serviceRequestIndex: number | null };
+    status: "draft" | "pending_approval" | "approved" | "declined";
   }[];
 }
 
@@ -1187,6 +1231,106 @@ export function buildSeedData(now: Date): SeedData {
         title: "Performance bond (100%)",
         detail: "Surety letter not yet received — blocked until the surety responds.",
         status: "blocked",
+      },
+    ],
+    /** Phase 10C (receptionist + follow-up). `voiceNumber` is null: no
+     * Twilio number exists, so Voice is honestly not_configured.
+     * The calls are scenario rows with staff-entered summaries — the
+     * transcript stays EMPTY (no real call took place, so no transcript
+     * is fabricated). The runner closes the two completed calls through
+     * the real completeCall: it bumps the caller profiles, logs the
+     * emergency call on Marcus's client record, and creates the phone
+     * lead for the unknown number. */
+    receptionistSettings: {
+      greetingName: "HandyPro Demo Co.",
+      voicePersona: "warm, Southern manners — greets by name, never rushes",
+      voiceNumber: null as string | null,
+      businessHours: { open: "08:00", close: "17:00", days: ["Mon", "Tue", "Wed", "Thu", "Fri"] },
+      afterHoursMessage:
+        "Thanks for calling HandyPro Demo Co. Our office hours are Monday to Friday, 8am to 5pm. Please leave your number and we'll call you back.",
+      emergencyKeywords: ["flood", "burst pipe", "no heat", "no water", "gas leak", "sewage", "fire", "emergency"],
+      enabled: true,
+      requireApprovalForAutomatedFollowUps: true,
+    },
+    receptionistCalls: [
+      {
+        callerNumber: "(313) 555-0142", // Marcus Johnson (clientIndex 0)
+        clientIndex: 0 as number | null,
+        classification: "emergency" as const,
+        handledBy: "receptionist" as const,
+        dayOffset: -1,
+        hourUTC: 10,
+        minuteUTC: 30,
+        durationSeconds: 183 as number | null,
+        summary:
+          "Emergency call — burst pipe at the kitchen sink supply line, water pooling in the cabinet. Caller shut off the main. Flagged urgent.",
+        notes: "Seeded scenario row — transcript empty (no real call took place).",
+        details: [
+          { fieldKey: "service_needed", fieldValue: "Burst pipe repair" },
+          { fieldKey: "address", fieldValue: "1420 W Grand Blvd, Detroit, MI 48208" },
+          { fieldKey: "callback_number", fieldValue: "3135550142" },
+        ],
+      },
+      {
+        callerNumber: "(313) 555-0177", // unknown number — becomes a phone lead
+        clientIndex: null as number | null,
+        classification: "new_lead" as const,
+        handledBy: "receptionist" as const,
+        dayOffset: -1,
+        hourUTC: 14,
+        minuteUTC: 5,
+        durationSeconds: 96 as number | null,
+        summary:
+          "New lead — caller asked about replacing a kitchen faucet and wanted a price range. Left a callback number.",
+        notes: "Seeded scenario row — transcript empty (no real call took place).",
+        details: [
+          { fieldKey: "service_needed", fieldValue: "Kitchen faucet replacement" },
+          { fieldKey: "callback_number", fieldValue: "3135550177" },
+        ],
+      },
+      {
+        callerNumber: "(313) 555-0188", // unknown number — missed, no details
+        clientIndex: null as number | null,
+        classification: "unknown" as const,
+        handledBy: "missed" as const,
+        dayOffset: 0,
+        hourUTC: 9,
+        minuteUTC: 15,
+        durationSeconds: null as number | null,
+        summary: null as string | null,
+        notes: null as string | null,
+        details: [] as Array<{ fieldKey: string; fieldValue: string }>,
+      },
+    ],
+    /** Outbound follow-ups. The runner builds each with the real
+     * draftFollowUp, then moves it to its seeded status with the real
+     * gate functions (approve / decline) or a direct status set for
+     * pending_approval. NONE is ever 'sent': no message was ever
+     * actually delivered. */
+    outboundMessages: [
+      {
+        kind: "estimate_followup" as const,
+        channel: "email" as const,
+        target: { clientIndex: 1 as number | null, estimateIndex: 1 as number | null, serviceRequestIndex: null as number | null },
+        status: "draft" as const,
+      },
+      {
+        kind: "appointment_reminder" as const,
+        channel: "email" as const,
+        target: { clientIndex: 6 as number | null, estimateIndex: null as number | null, serviceRequestIndex: 6 as number | null },
+        status: "pending_approval" as const,
+      },
+      {
+        kind: "review_request" as const,
+        channel: "email" as const,
+        target: { clientIndex: 0 as number | null, estimateIndex: null as number | null, serviceRequestIndex: 0 as number | null },
+        status: "approved" as const,
+      },
+      {
+        kind: "past_customer_checkin" as const,
+        channel: "email" as const,
+        target: { clientIndex: 0 as number | null, estimateIndex: null as number | null, serviceRequestIndex: null as number | null },
+        status: "declined" as const,
       },
     ],
   };

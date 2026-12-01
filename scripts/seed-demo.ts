@@ -40,6 +40,8 @@ import {
   businessFeatureFlags,
   businesses,
   businessSettings,
+  callDetails,
+  callerProfiles,
   campaignDeliveries,
   campaigns,
   clientCommunications,
@@ -66,11 +68,14 @@ import {
   measurements,
   notificationPreferences,
   notifications,
+  outboundMessages,
   outreachDrafts,
   payments,
+  phoneCalls,
   portalAccounts,
   priceBookItems,
   pushTokens,
+  receptionistSettings,
   recurringServiceInstances,
   recurringServices,
   scheduleSlots,
@@ -90,7 +95,15 @@ import { screenOpportunity } from "../server/bidBoard";
 import { getBidDocsDir } from "../server/bidDocs";
 import { assemblePacket, fillFormFromProfile } from "../server/bidForms";
 import { draftOutreach } from "../server/bidOutreach";
-import { FEATURE_FLAG_NAMES } from "../drizzle/schema";
+import { completeCall } from "../server/receptionist";
+import {
+  approveOutboundMessage,
+  declineOutboundMessage,
+  draftFollowUp,
+  updateOutboundMessage,
+} from "../server/followUp";
+import { normalizePhone } from "../server/integrations/twilio";
+import { DEFAULT_EMERGENCY_KEYWORDS, FEATURE_FLAG_NAMES } from "../drizzle/schema";
 import { hashPassword } from "../server/_core/passwords";
 import {
   atDay,
@@ -116,6 +129,14 @@ import {
 // campaignDeliveries -> campaigns/clients, automationRuns -> rules)
 // are cleared before their parents.
 const TABLES_TO_CLEAR: { table: any; sqlName: string }[] = [
+  // Phase 10C children (callDetails -> phoneCalls; outboundMessages ->
+  // clients/leads/estimates/invoices/serviceRequests; callerProfiles ->
+  // clients) are cleared before their parents.
+  { table: callDetails, sqlName: "callDetails" },
+  { table: outboundMessages, sqlName: "outboundMessages" },
+  { table: callerProfiles, sqlName: "callerProfiles" },
+  { table: phoneCalls, sqlName: "phoneCalls" },
+  { table: receptionistSettings, sqlName: "receptionistSettings" },
   { table: campaignDeliveries, sqlName: "campaignDeliveries" },
   { table: automationRuns, sqlName: "automationRuns" },
   { table: bidPullRuns, sqlName: "bidPullRuns" },
@@ -993,6 +1014,87 @@ async function main(): Promise<void> {
   // letter, forms not ready, checklist items pending/blocked).
   await assemblePacket(1, wayneOppId);
 
+  // --- 9f. Phase 10C: receptionist settings, calls, outbound follow-ups.
+  // The two completed calls are closed through the REAL completeCall
+  // (same pattern as 10B): it bumps the caller profiles, logs the
+  // emergency call on Marcus's client record, and creates the phone
+  // lead for the unknown number. Seeded calls are scenario rows with
+  // staff-entered summaries — transcript stays empty (no real call
+  // took place, so no transcript is fabricated).
+  const receptionistSettingsData = data.receptionistSettings;
+  await conn.insert(receptionistSettings).values({
+    businessId: 1,
+    greetingName: receptionistSettingsData.greetingName,
+    voicePersona: receptionistSettingsData.voicePersona,
+    voiceNumber: receptionistSettingsData.voiceNumber,
+    businessHoursJson: receptionistSettingsData.businessHours,
+    afterHoursMessage: receptionistSettingsData.afterHoursMessage,
+    emergencyKeywords: receptionistSettingsData.emergencyKeywords,
+    enabled: receptionistSettingsData.enabled,
+    requireApprovalForAutomatedFollowUps: receptionistSettingsData.requireApprovalForAutomatedFollowUps,
+  });
+  for (const call of data.receptionistCalls) {
+    const callResult = await conn.insert(phoneCalls).values({
+      businessId: 1,
+      callerNumber: normalizePhone(call.callerNumber) ?? call.callerNumber,
+      callerName: null,
+      direction: "inbound",
+      classification: call.classification,
+      clientId: call.clientIndex == null ? null : clientIds[call.clientIndex],
+      leadId: null,
+      providerCallSid: null,
+      startedAt: atDay(now, call.dayOffset, call.hourUTC, call.minuteUTC),
+      durationSeconds: null,
+      transcript: null,
+      summary: null,
+      urgent: call.classification === "emergency",
+      handledBy: call.handledBy,
+      completedAt: null,
+      notes: null,
+    });
+    const callId = callResult[0].insertId;
+    for (const detail of call.details) {
+      await conn.insert(callDetails).values({
+        businessId: 1,
+        callId,
+        fieldKey: detail.fieldKey,
+        fieldValue: detail.fieldValue,
+      });
+    }
+    if (call.handledBy !== "missed") {
+      await completeCall(1, callId, {
+        durationSeconds: call.durationSeconds,
+        summary: call.summary,
+        notes: call.notes,
+      });
+    }
+  }
+  // Outbound follow-ups: built with the real draftFollowUp, then moved
+  // to their seeded status with the real gate functions (approve /
+  // decline) or a direct status set for pending_approval. NONE is ever
+  // 'sent': no message was ever actually delivered.
+  for (const msg of data.outboundMessages) {
+    const { message } = await draftFollowUp(
+      1,
+      msg.kind,
+      {
+        clientId: msg.target.clientIndex == null ? null : clientIds[msg.target.clientIndex],
+        leadId: null,
+        estimateId: msg.target.estimateIndex == null ? null : estimateIds[msg.target.estimateIndex],
+        invoiceId: null,
+        serviceRequestId: msg.target.serviceRequestIndex == null ? null : requestIds[msg.target.serviceRequestIndex],
+      },
+      msg.channel,
+    );
+    if (msg.status === "pending_approval") {
+      await updateOutboundMessage(1, message.id, { status: "pending_approval" });
+    } else if (msg.status === "approved") {
+      await approveOutboundMessage(1, message.id, ownerUserId);
+    } else if (msg.status === "declined") {
+      await declineOutboundMessage(1, message.id);
+    }
+  }
+
   // --- 10. Client rollups: totalJobs / totalSpent (paid invoices only). ---
   for (let i = 0; i < clientIds.length; i++) {
     const jobCount = data.requests.filter((r) => r.clientIndex === i).length;
@@ -1049,6 +1151,19 @@ async function main(): Promise<void> {
       metadata: doc.metadata ?? null,
     });
   }
+  // Phase 10C — business 2 gets a receptionist settings row only
+  // (enabled, defaults). No calls, no outbound messages.
+  await conn.insert(receptionistSettings).values({
+    businessId: business2Id,
+    greetingName: "Harbor City Handyman",
+    voicePersona: null,
+    voiceNumber: null,
+    businessHoursJson: null,
+    afterHoursMessage: null,
+    emergencyKeywords: [...DEFAULT_EMERGENCY_KEYWORDS],
+    enabled: true,
+    requireApprovalForAutomatedFollowUps: true,
+  });
   const b2TechUserResult = await conn.insert(users).values({
     businessId: business2Id,
     openId: BUSINESS_2.technicianUser.openId,
@@ -1277,6 +1392,12 @@ async function main(): Promise<void> {
     { label: "companyDocuments", table: companyDocuments, sqlName: "companyDocuments" },
     { label: "outreachDrafts", table: outreachDrafts, sqlName: "outreachDrafts" },
     { label: "bidPackets", table: bidPackets, sqlName: "bidPackets" },
+    // Phase 10C — receptionist + follow-up tables.
+    { label: "receptionistSettings", table: receptionistSettings, sqlName: "receptionistSettings" },
+    { label: "phoneCalls", table: phoneCalls, sqlName: "phoneCalls" },
+    { label: "callDetails", table: callDetails, sqlName: "callDetails" },
+    { label: "callerProfiles", table: callerProfiles, sqlName: "callerProfiles" },
+    { label: "outboundMessages", table: outboundMessages, sqlName: "outboundMessages" },
   ];
   console.log("[seed] Demo data seeded. Row counts:");
   let mismatch = false;
@@ -1314,6 +1435,7 @@ async function main(): Promise<void> {
   console.log(`[seed]   Phase 9: ${data.instantQuoteFlows.length} instant-quote flows, ${data.instantQuotes.length} pending instant quotes, 1 deterministic suggestion on EST-DEMO-0001, ${data.measurements.length} measurement, ${data.automationRules.length} automation rules (all enabled), ${data.campaigns.length} draft campaign, feature flags all enabled for both businesses`);
   console.log(`[seed]   Phase 10A: ${data.bidOpportunities.length} bid opportunities (2 screened_in, 1 screened_out, 1 bid), bid profiles + SAM.gov/manual sources for both businesses, 0 pull runs (pulls happen live)`);
   console.log(`[seed]   Phase 10B: 1 solicitation document + 3 takeoffs + 3 checklist items + 1 draft bid form + 1 outreach draft + 1 draft packet on the Wayne County opp, 4 company docs (b1) + 1 (b2, metadata only)`);
+  console.log(`[seed]   Phase 10C: receptionist settings for both businesses (approval gate on), 3 calls (1 emergency Marcus / 1 new-lead phone lead / 1 missed), 5 call details, 2 caller profiles, 4 outbound messages (draft / pending_approval / approved / declined — none sent)`);
 }
 
 // Run only when invoked directly (`pnpm seed` / `tsx scripts/seed-demo.ts`),
