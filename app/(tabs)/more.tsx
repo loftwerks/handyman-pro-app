@@ -128,6 +128,12 @@ export default function MoreScreen() {
             onPress={() => router.push("/invoices" as any)}
           />
           <MenuItem
+            title="Job documents"
+            subtitle="Contracts, change orders, pay apps, material orders"
+            icon="doc.text.fill"
+            onPress={() => router.push("/job-documents" as any)}
+          />
+          <MenuItem
             title="Price Book"
             subtitle="Standard prices, labour rates and mark-ups"
             icon="doc.text.fill"
@@ -233,6 +239,18 @@ export default function MoreScreen() {
               subtitle="Deterministic reply drafts for Google reviews"
               icon="doc.text.fill"
               onPress={() => router.push("/review-responses" as any)}
+            />
+            <MenuItem
+              title="Document templates"
+              subtitle="Body templates for contracts, change orders, pay apps, material orders"
+              icon="doc.text.fill"
+              onPress={() => router.push("/document-templates" as any)}
+            />
+            <MenuItem
+              title="Nightly summary"
+              subtitle="What came in today, and what needs the owner"
+              icon="clock.fill"
+              onPress={() => router.push("/nightly-summary" as any)}
             />
           </MenuSection>
         ) : null}

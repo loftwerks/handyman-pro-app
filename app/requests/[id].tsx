@@ -332,6 +332,22 @@ export default function RequestDetailScreen() {
 
         {/* Actions */}
         <View className="px-4 py-4">
+          <Pressable
+            onPress={() => router.push(`/job-folders/${requestId}` as any)}
+            style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+            className="bg-surface py-4 rounded-xl items-center border border-border mb-3"
+          >
+            <Text className="text-foreground font-semibold">Job folder →</Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => router.push(`/job-documents?jobId=${requestId}` as any)}
+            style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+            className="bg-surface py-4 rounded-xl items-center border border-border mb-3"
+          >
+            <Text className="text-foreground font-semibold">Paperwork →</Text>
+          </Pressable>
+
           {request.status === "completed" && (
             <Pressable
               onPress={() => router.push(`/invoices/new?requestId=${requestId}&clientId=${request.clientId}` as any)}

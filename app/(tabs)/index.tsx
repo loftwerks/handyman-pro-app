@@ -34,6 +34,7 @@ import {
 import { dueRelativeLabel, useBidDeadlines } from "@/lib/phase10a";
 import { usePendingFollowUpCount } from "@/lib/phase10c";
 import { usePendingSocialPostCount } from "@/lib/phase10d";
+import { needsOwnerCardLabel, needsOwnerCount, useLatestDigest } from "@/lib/phase10e";
 
 interface StatCardProps {
   title: string;
@@ -206,6 +207,10 @@ export default function DashboardScreen() {
   const { count: pendingFollowUpCount } = usePendingFollowUpCount();
   // Phase 10D: scheduled social posts — same pattern, hidden at 0.
   const { count: pendingSocialPostCount } = usePendingSocialPostCount();
+  // Phase 10E: nightly digest — the count comes from the digest
+  // itself (no pending-count procedure exists); hidden at 0.
+  const { digest: latestDigest } = useLatestDigest();
+  const needsOwnerItems = needsOwnerCount(latestDigest);
   const { data: invoices } = trpc.invoices.list.useQuery();
   const { data: allRequests } = trpc.requests.list.useQuery();
 
@@ -477,6 +482,28 @@ export default function DashboardScreen() {
             </View>
             <Text className="text-sm text-muted mt-1">
               Social posts scheduled and waiting for owner approval — nothing is posted until you approve it.
+            </Text>
+          </Pressable>
+        )}
+
+        {/* Phase 10E — nightly digest: items needing the owner.
+            Shown only when N > 0 (hidden at 0, by design); tap → the
+            nightly summary. The count comes from the digest itself. */}
+        {needsOwnerItems > 0 && (
+          <Pressable
+            onPress={() => router.push("/nightly-summary" as any)}
+            style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+            className="bg-warning/10 rounded-xl p-4 border border-warning/40 mb-6"
+          >
+            <View className="flex-row items-center justify-between">
+              <Text className="text-base font-semibold text-foreground">
+                Nightly summary: {needsOwnerCardLabel(needsOwnerItems)}
+              </Text>
+              <Text className="text-sm text-primary font-medium">Review →</Text>
+            </View>
+            <Text className="text-sm text-muted mt-1">
+              Approvals, deadlines, urgent flags, unanswered estimates and overdue invoices from
+              the latest nightly summary.
             </Text>
           </Pressable>
         )}
