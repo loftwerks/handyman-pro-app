@@ -31,6 +31,7 @@ import {
   endOfLastMonth,
   startOfWeek,
 } from "@/lib/phase6";
+import { dueRelativeLabel, useBidDeadlines } from "@/lib/phase10a";
 
 interface StatCardProps {
   title: string;
@@ -197,6 +198,8 @@ export default function DashboardScreen() {
   const { data: schedulerStatus } = trpc.system.schedulerStatus.useQuery();
   const { data: overdueInvoices, refetch: refetchOverdue } = trpc.invoices.overdue.useQuery();
   const { data: unanswered } = trpc.estimates.unanswered.useQuery();
+  // Phase 10A: bids due within 14 days, for the "Bids due soon" card.
+  const { deadlines: bidsDueSoon } = useBidDeadlines(14);
   const { data: invoices } = trpc.invoices.list.useQuery();
   const { data: allRequests } = trpc.requests.list.useQuery();
 
@@ -390,6 +393,45 @@ export default function DashboardScreen() {
               </View>
             )}
           </>
+        )}
+
+        {/* Bids due soon (Phase 10A) — opportunities with a bid deadline
+            within 14 days, soonest first, tap → bid board. */}
+        {bidsDueSoon.length > 0 && (
+          <View className="mb-6">
+            <View className="flex-row items-center justify-between mb-3">
+              <Text className="text-lg font-semibold text-foreground">Bids Due Soon</Text>
+              <Pressable
+                onPress={() => router.push("/bid-board" as any)}
+                style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+              >
+                <Text className="text-sm text-primary font-medium">View All</Text>
+              </Pressable>
+            </View>
+            {bidsDueSoon.slice(0, 5).map((opp) => (
+              <Pressable
+                key={opp.id}
+                onPress={() => router.push(`/bid-board/${opp.id}` as any)}
+                style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+                className="bg-surface rounded-xl p-4 border border-border mb-3"
+              >
+                <View className="flex-row items-start justify-between">
+                  <View className="flex-1 mr-3">
+                    <Text className="text-base font-semibold text-foreground" numberOfLines={1}>
+                      {opp.title}
+                    </Text>
+                    <Text className="text-sm text-muted mt-1">
+                      {opp.agency} · {opp.location}
+                      {opp.state ? `, ${opp.state}` : ""}
+                    </Text>
+                  </View>
+                  <Text className="text-sm font-medium" style={{ color: colors.warning }}>
+                    {dueRelativeLabel(opp.bidDueAt)}
+                  </Text>
+                </View>
+              </Pressable>
+            ))}
+          </View>
         )}
 
         {/* Scheduler status — a stale last run or an error means the daily

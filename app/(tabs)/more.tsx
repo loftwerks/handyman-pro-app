@@ -156,6 +156,12 @@ export default function MoreScreen() {
             onPress={() => router.push("/instant-quotes" as any)}
           />
           <MenuItem
+            title="Bid Board"
+            subtitle="Government and GC bid opportunities"
+            icon="doc.text.fill"
+            onPress={() => router.push("/bid-board" as any)}
+          />
+          <MenuItem
             title="Customer Portal"
             subtitle="Customer self-service"
             icon="person.2.fill"
