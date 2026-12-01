@@ -1579,3 +1579,268 @@ export const bidPullRuns = mysqlTable(
 
 export type BidPullRun = typeof bidPullRuns.$inferSelect;
 export type InsertBidPullRun = typeof bidPullRuns.$inferInsert;
+
+// ---------------------------------------------------------------------------
+// Phase 10B — bidding: document intake, takeoff, solicitation checklists,
+// bid forms, company documents, outreach drafts, packet assembly.
+// ---------------------------------------------------------------------------
+
+/**
+ * Phase 10B — bid documents (uploaded plans / specs / solicitations /
+ * company docs / forms). File BYTES live on local disk under
+ * `uploads/<businessId>/bid-docs/` (same local-file decision as Phase 3
+ * job photos — no object store exists in this environment); the row
+ * carries only metadata + `storageKey` (the file name) + the text
+ * extraction result. `opportunityId` is nullable: a company doc has
+ * none. `extractedText` is mediumtext and nullable — null means "not
+ * extracted yet", empty string with a warning means "extraction ran
+ * and found no text" (never claim success on empty text).
+ */
+export const BID_DOCUMENT_KINDS = ["plans", "specs", "solicitation", "company_doc", "form", "other"] as const;
+export type BidDocumentKind = (typeof BID_DOCUMENT_KINDS)[number];
+
+export const bidDocuments = mysqlTable(
+  "bidDocuments",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    opportunityId: int("opportunityId").references(() => bidOpportunities.id),
+    kind: mysqlEnum("kind", [...BID_DOCUMENT_KINDS]).notNull(),
+    fileName: varchar("fileName", { length: 255 }).notNull(),
+    mimeType: varchar("mimeType", { length: 100 }),
+    /** File name only (no path) under uploads/<businessId>/bid-docs/. */
+    storageKey: varchar("storageKey", { length: 255 }).notNull(),
+    sizeBytes: int("sizeBytes"),
+    /** Text-extraction result; null = not extracted yet. */
+    extractedText: text("extractedText"),
+    pageCount: int("pageCount"),
+    uploadedByUserId: int("uploadedByUserId"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  (table) => [
+    index("bidDocuments_businessId_idx").on(table.businessId),
+    index("bidDocuments_opportunityId_idx").on(table.opportunityId),
+  ],
+);
+
+export type BidDocument = typeof bidDocuments.$inferSelect;
+export type InsertBidDocument = typeof bidDocuments.$inferInsert;
+
+/**
+ * Phase 10B — takeoff lines for one opportunity. `unitPrice` is a
+ * SNAPSHOT taken when the line is linked to a price-book item (Phase 6
+ * rule: the book price at link time, never re-priced later); null means
+ * "no price yet — never invent one" and `lineTotal` is null with it. A
+ * line deliberately priced at $0 stores unitPrice "0.00" (owner-supplied
+ * item) — distinct from null. Money is dollars, 2 decimals.
+ */
+export const BID_TAKEOFF_UNITS = ["ea", "lf", "sf", "sy", "cy", "hr", "lot"] as const;
+export type BidTakeoffUnit = (typeof BID_TAKEOFF_UNITS)[number];
+
+export const bidTakeoffs = mysqlTable(
+  "bidTakeoffs",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    opportunityId: int("opportunityId").notNull().references(() => bidOpportunities.id),
+    documentId: int("documentId").references(() => bidDocuments.id),
+    label: varchar("label", { length: 255 }).notNull(),
+    quantity: decimal("quantity", { precision: 12, scale: 2 }).notNull(),
+    unit: mysqlEnum("unit", [...BID_TAKEOFF_UNITS]).notNull(),
+    priceBookItemId: int("priceBookItemId").references(() => priceBookItems.id),
+    /** Snapshot of the book unitPrice at link time; null = unpriced. */
+    unitPrice: decimal("unitPrice", { precision: 10, scale: 2 }),
+    /** quantity * unitPrice (2-decimal); null while unpriced. */
+    lineTotal: decimal("lineTotal", { precision: 12, scale: 2 }),
+    notes: text("notes"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [
+    index("bidTakeoffs_businessId_idx").on(table.businessId),
+    index("bidTakeoffs_opportunityId_idx").on(table.opportunityId),
+  ],
+);
+
+export type BidTakeoff = typeof bidTakeoffs.$inferSelect;
+export type InsertBidTakeoff = typeof bidTakeoffs.$inferInsert;
+
+/**
+ * Phase 10B — solicitation checklist items for one opportunity. Rows
+ * are created by STAFF confirming generator candidates (or by hand);
+ * the generator never creates rows itself. `status` 'blocked' means a
+ * missing dependency is holding the packet; 'na' items are excluded
+ * from packet completeness.
+ */
+export const BID_CHECKLIST_CATEGORIES = ["form", "certification", "bond", "insurance", "deadline", "other"] as const;
+export type BidChecklistCategory = (typeof BID_CHECKLIST_CATEGORIES)[number];
+
+export const BID_CHECKLIST_STATUSES = ["pending", "done", "na", "blocked"] as const;
+export type BidChecklistStatus = (typeof BID_CHECKLIST_STATUSES)[number];
+
+export const bidChecklistItems = mysqlTable(
+  "bidChecklistItems",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    opportunityId: int("opportunityId").notNull().references(() => bidOpportunities.id),
+    category: mysqlEnum("category", [...BID_CHECKLIST_CATEGORIES]).notNull(),
+    title: varchar("title", { length: 255 }).notNull(),
+    detail: text("detail"),
+    dueAt: timestamp("dueAt"),
+    status: mysqlEnum("status", [...BID_CHECKLIST_STATUSES]).default("pending").notNull(),
+    sourceDocumentId: int("sourceDocumentId").references(() => bidDocuments.id),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [
+    index("bidChecklistItems_businessId_idx").on(table.businessId),
+    index("bidChecklistItems_opportunityId_idx").on(table.opportunityId),
+  ],
+);
+
+export type BidChecklistItem = typeof bidChecklistItems.$inferSelect;
+export type InsertBidChecklistItem = typeof bidChecklistItems.$inferInsert;
+
+/**
+ * Phase 10B — filled bid forms for one opportunity. `fieldValues` is
+ * the filled form as JSON ({fieldName: value | null}); unfilled fields
+ * stay null — never invented. One row per (business, opportunity,
+ * formKey). `status` 'submitted' is terminal for edits (fill/update
+ * refuse it).
+ */
+export const BID_FORM_KEYS = ["bid_form", "bid_bond", "non_collusion", "w9"] as const;
+export type BidFormKey = (typeof BID_FORM_KEYS)[number];
+
+export const BID_FORM_STATUSES = ["draft", "ready", "submitted"] as const;
+export type BidFormStatus = (typeof BID_FORM_STATUSES)[number];
+
+export const bidForms = mysqlTable(
+  "bidForms",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    opportunityId: int("opportunityId").notNull().references(() => bidOpportunities.id),
+    formName: varchar("formName", { length: 255 }).notNull(),
+    formKey: varchar("formKey", { length: 50 }).notNull(),
+    status: mysqlEnum("status", [...BID_FORM_STATUSES]).default("draft").notNull(),
+    fieldValues: json("fieldValues").$type<Record<string, unknown>>(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [
+    index("bidForms_businessId_idx").on(table.businessId),
+    index("bidForms_opportunityId_idx").on(table.opportunityId),
+    uniqueIndex("bidForms_business_opp_form_unique").on(table.businessId, table.opportunityId, table.formKey),
+  ],
+);
+
+export type BidForm = typeof bidForms.$inferSelect;
+export type InsertBidForm = typeof bidForms.$inferInsert;
+
+/**
+ * Phase 10B — the business's reusable company documents (license,
+ * insurance certificate, bond letter, W-9, past projects, references).
+ * These are what bid forms draw from and what packet completeness
+ * checks for. `storageKey` is null for metadata-only rows (seed +
+ * manual entries without a file); `metadata` carries kind-specific
+ * fields (past_project: {client, value, year, description};
+ * reference: {name, phone, email, company}; insurance_cert:
+ * {carrier, policyNumber, limit}; w9: {businessName, ein?}).
+ */
+export const COMPANY_DOCUMENT_KINDS = ["license", "insurance_cert", "bond_letter", "w9", "past_project", "reference", "other"] as const;
+export type CompanyDocumentKind = (typeof COMPANY_DOCUMENT_KINDS)[number];
+
+export const companyDocuments = mysqlTable(
+  "companyDocuments",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    kind: mysqlEnum("kind", [...COMPANY_DOCUMENT_KINDS]).notNull(),
+    title: varchar("title", { length: 255 }).notNull(),
+    fileName: varchar("fileName", { length: 255 }),
+    /** File name only under uploads/<businessId>/bid-docs/; null = metadata only. */
+    storageKey: varchar("storageKey", { length: 255 }),
+    expiresAt: timestamp("expiresAt"),
+    metadata: json("metadata").$type<Record<string, unknown>>(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [
+    index("companyDocuments_businessId_idx").on(table.businessId),
+    index("companyDocuments_kind_idx").on(table.kind),
+  ],
+);
+
+export type CompanyDocument = typeof companyDocuments.$inferSelect;
+export type InsertCompanyDocument = typeof companyDocuments.$inferInsert;
+
+/**
+ * Phase 10B — sub / supplier pricing outreach drafts for one
+ * opportunity. NOTHING here sends anything: 'draft' -> (owner/admin
+ * approve) -> 'approved' -> (Phase 7 delivery layer, only when the
+ * provider is configured) -> 'sent'. Unconfigured send is refused
+ * honestly and the draft stays 'approved'. 'declined' is a human
+ * decision to drop the draft.
+ */
+export const OUTREACH_DRAFT_KINDS = ["sub", "supplier"] as const;
+export type OutreachDraftKind = (typeof OUTREACH_DRAFT_KINDS)[number];
+
+export const OUTREACH_DRAFT_STATUSES = ["draft", "approved", "sent", "declined"] as const;
+export type OutreachDraftStatus = (typeof OUTREACH_DRAFT_STATUSES)[number];
+
+export const outreachDrafts = mysqlTable(
+  "outreachDrafts",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    opportunityId: int("opportunityId").references(() => bidOpportunities.id),
+    kind: mysqlEnum("kind", [...OUTREACH_DRAFT_KINDS]).notNull(),
+    recipientName: varchar("recipientName", { length: 255 }),
+    recipientContact: varchar("recipientContact", { length: 320 }),
+    subject: varchar("subject", { length: 255 }).notNull(),
+    body: text("body").notNull(),
+    status: mysqlEnum("status", [...OUTREACH_DRAFT_STATUSES]).default("draft").notNull(),
+    createdByUserId: int("createdByUserId"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [
+    index("outreachDrafts_businessId_idx").on(table.businessId),
+    index("outreachDrafts_opportunityId_idx").on(table.opportunityId),
+  ],
+);
+
+export type OutreachDraft = typeof outreachDrafts.$inferSelect;
+export type InsertOutreachDraft = typeof outreachDrafts.$inferInsert;
+
+/**
+ * Phase 10B — one packet assembly record per opportunity. The packet
+ * is an ASSEMBLY record, not a stored blob: the PDF is generated on
+ * demand from the live rows. `completeness` is the computed snapshot
+ * {total, done, blocked, missing: string[]} at assemble time. Status
+ * is 'assembled' ONLY when the missing list is empty; otherwise it
+ * stays 'draft' with the missing list stored.
+ */
+export const BID_PACKET_STATUSES = ["draft", "assembled", "submitted"] as const;
+export type BidPacketStatus = (typeof BID_PACKET_STATUSES)[number];
+
+export const bidPackets = mysqlTable(
+  "bidPackets",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    opportunityId: int("opportunityId").notNull().references(() => bidOpportunities.id),
+    status: mysqlEnum("status", [...BID_PACKET_STATUSES]).default("draft").notNull(),
+    completeness: json("completeness").$type<{ total: number; done: number; blocked: number; missing: string[] }>(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [
+    index("bidPackets_businessId_idx").on(table.businessId),
+    uniqueIndex("bidPackets_business_opp_unique").on(table.businessId, table.opportunityId),
+  ],
+);
+
+export type BidPacket = typeof bidPackets.$inferSelect;
+export type InsertBidPacket = typeof bidPackets.$inferInsert;
