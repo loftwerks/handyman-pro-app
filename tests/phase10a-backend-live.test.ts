@@ -20,6 +20,7 @@ import {
   bidOpportunities,
   bidPullRuns,
   bidSources,
+  leads,
 } from "../drizzle/schema";
 
 const hasDb = Boolean(process.env.DATABASE_URL);
@@ -102,6 +103,12 @@ describe.skipIf(!hasDb)("phase10a — live (real db)", () => {
     // after the id list was captured). Seeded rows never match these
     // prefixes or the scratch-source name.
     for (const prefix of SCRATCH_TITLE_PREFIXES) {
+      // Phase 10D: moving an opportunity to "bid" creates a pipeline
+      // lead (leads.bidOpportunityId FK, ON DELETE NO ACTION) — delete
+      // those leads first, or the opportunity delete fails.
+      await conn!.execute(
+        sql`DELETE FROM leads WHERE bidOpportunityId IN (SELECT id FROM bidOpportunities WHERE title LIKE ${`${prefix}%`})`,
+      );
       await conn!.delete(bidOpportunities).where(like(bidOpportunities.title, `${prefix}%`));
     }
     await conn!.execute(
@@ -129,13 +136,19 @@ describe.skipIf(!hasDb)("phase10a — live (real db)", () => {
     const conn = await db.getDb();
     if (!conn) return;
     // Children first (FK order), then parents. Scratch rows only.
+    // Phase 10D: opportunities moved to "bid" carry a pipeline lead —
+    // delete those leads before their opportunity (FK, NO ACTION).
     for (const id of scratchOppIds) {
+      await conn.delete(leads).where(eq(leads.bidOpportunityId, id));
       await conn.delete(bidOpportunities).where(eq(bidOpportunities.id, id));
     }
     if (scratchSourceId) {
       // Delete the source's opportunities first (FK) — including any
       // duplicate a failed ingest may have inserted after the id list
       // was captured.
+      await conn.execute(
+        sql`DELETE FROM leads WHERE bidOpportunityId IN (SELECT id FROM bidOpportunities WHERE sourceId = ${scratchSourceId})`,
+      );
       await conn.delete(bidOpportunities).where(eq(bidOpportunities.sourceId, scratchSourceId));
       await conn.delete(bidPullRuns).where(eq(bidPullRuns.sourceId, scratchSourceId));
       await conn.delete(bidSources).where(eq(bidSources.id, scratchSourceId));
@@ -165,7 +178,10 @@ describe.skipIf(!hasDb)("phase10a — live (real db)", () => {
     expect(b2Sources.map((s) => s.kind).sort()).toEqual(["manual", "sam_gov"]);
 
     // Opportunities: 4 seeded for b1 with the specified statuses.
-    const opps = await callerB1.bidBoard.list({});
+    // Scoped to the seeded titles: other live test files create scratch
+    // opportunities for b1 concurrently (shared dev DB), so a bare
+    // total would flake. Scratch rows never match SEEDED_TITLES.
+    const opps = (await callerB1.bidBoard.list({})).filter((o) => SEEDED_TITLES.has(o.title));
     expect(opps.length).toBe(4);
     const byStatus = new Map<string, number>();
     for (const o of opps) byStatus.set(o.status, (byStatus.get(o.status) ?? 0) + 1);

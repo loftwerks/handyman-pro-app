@@ -102,7 +102,7 @@ async function cleanupScratch(): Promise<void> {
     await conn.delete(socialPosts).where(eq(socialPosts.id, id)).catch(() => undefined);
   }
   for (const id of scratchJobIds) {
-    await conn.delete(jobPhotos).where(eq(jobPhotos.serviceRequestId, id)).catch(() => undefined);
+    await conn.delete(jobPhotos).where(eq(jobPhotos.jobId, id)).catch(() => undefined);
     await conn.delete(jobSignatures).where(eq(jobSignatures.jobId, id)).catch(() => undefined);
     await conn.delete(clientReviews).where(eq(clientReviews.serviceRequestId, id)).catch(() => undefined);
     await conn.delete(serviceRequests).where(eq(serviceRequests.id, id)).catch(() => undefined);
@@ -409,8 +409,11 @@ describe.skipIf(!hasDb)("phase10d live", () => {
     scratchMessageIds.push(messageId);
 
     const result = await followUp.sendOutboundMessage(1, messageId);
-    expect(result.sent).toBe(false);
-    expect(result.reason).toBe("not_configured");
+    expect(result).toEqual({
+      sent: false,
+      reason: "not_configured",
+      missingVars: ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_FROM_NUMBER"],
+    });
 
     const deliveries = await db.listMessageDeliveries(1, { relatedId: messageId });
     expect(deliveries.length).toBeGreaterThanOrEqual(1);
@@ -437,9 +440,11 @@ describe.skipIf(!hasDb)("phase10d live", () => {
     const approved = await b1.socialPosts.approve({ id: post.id });
     expect(approved?.status).toBe("approved");
     const result = await b1.socialPosts.post({ id: post.id });
-    expect(result.posted).toBe(false);
-    expect(result.reason).toBe("not_configured");
-    expect(result.missingVars).toEqual(["FACEBOOK_PAGE_ACCESS_TOKEN", "INSTAGRAM_ACCESS_TOKEN"]);
+    expect(result).toEqual({
+      posted: false,
+      reason: "not_configured",
+      missingVars: ["FACEBOOK_PAGE_ACCESS_TOKEN", "INSTAGRAM_ACCESS_TOKEN"],
+    });
     const stillApproved = await b1.socialPosts.get({ id: post.id });
     expect(stillApproved.status).toBe("approved");
     // Restore to draft so the seed stays clean for the next run.
@@ -476,13 +481,15 @@ describe.skipIf(!hasDb)("phase10d live", () => {
     const approved = await b1.reviewResponses.approve({ id: 1 });
     expect(approved?.status).toBe("approved");
     const result = await b1.reviewResponses.send({ id: 1 });
-    expect(result.sent).toBe(false);
-    expect(result.reason).toBe("not_configured");
-    expect(result.missingVars).toEqual([
-      "GOOGLE_BUSINESS_CLIENT_ID",
-      "GOOGLE_BUSINESS_CLIENT_SECRET",
-      "GOOGLE_BUSINESS_LOCATION_ID",
-    ]);
+    expect(result).toEqual({
+      sent: false,
+      reason: "not_configured",
+      missingVars: [
+        "GOOGLE_BUSINESS_CLIENT_ID",
+        "GOOGLE_BUSINESS_CLIENT_SECRET",
+        "GOOGLE_BUSINESS_LOCATION_ID",
+      ],
+    });
     const stillApproved = await b1.reviewResponses.get({ id: 1 });
     expect(stillApproved.status).toBe("approved");
     await db.updateReviewResponse(1, 1, { status: "draft", approvedByUserId: null, approvedAt: null });

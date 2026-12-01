@@ -542,11 +542,12 @@ describe("buildSeedData invariants", () => {
     expect(text).toContain("1,200 SF");
   });
 
-  it("seeds Phase 3 field ops: time history, checklists, one signature, no photos", () => {
+  it("seeds Phase 3 field ops: time history, checklists, one signature, two job photos", () => {
     expect(data.timeEntries.length).toBe(EXPECTED_COUNTS.jobTimeEntries);
     expect(data.checklistItems.length).toBe(EXPECTED_COUNTS.jobChecklistItems);
     expect(data.signatures.length).toBe(EXPECTED_COUNTS.jobSignatures);
-    expect(EXPECTED_COUNTS.jobPhotos).toBe(0);
+    // Phase 10D: 2 real photos (before/after) on the completed faucet job.
+    expect(EXPECTED_COUNTS.jobPhotos).toBe(2);
     for (const entry of data.timeEntries) {
       expect(entry.requestIndex).toBeLessThan(data.requests.length);
       expect(entry.technicianIndex).toBeLessThan(data.technicians.length);
