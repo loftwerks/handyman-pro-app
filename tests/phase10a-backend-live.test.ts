@@ -398,7 +398,7 @@ describe.skipIf(!hasDb)("phase10a — live (real db)", () => {
     expect(opp.status).toBe("screened_in");
 
     const rescreened = await callerB1.bidBoard.screen({ id: opp.id });
-    expect(rescreened.status).toBe("screened_in");
+    expect(rescreened?.status).toBe("screened_in");
 
     const bidding = await callerB1.bidBoard.update({ id: opp.id, status: "bid" });
     expect(bidding.status).toBe("bid");
@@ -413,24 +413,24 @@ describe.skipIf(!hasDb)("phase10a — live (real db)", () => {
     expect(before).not.toBeNull();
     try {
       const updated = await callerB1.bidProfile.update({
-        licenseTypes: before!.licenseTypes,
+        licenseTypes: before!.licenseTypes ?? [],
         bondingCapacity: before!.bondingCapacity,
         bondingSingleLimit: before!.bondingSingleLimit,
-        serviceStates: before!.serviceStates,
+        serviceStates: before!.serviceStates ?? [],
         serviceRadiusMiles: 150,
-        keywords: before!.keywords,
-        excludedKeywords: before!.excludedKeywords,
+        keywords: before!.keywords ?? [],
+        excludedKeywords: before!.excludedKeywords ?? [],
       });
       expect(updated?.serviceRadiusMiles).toBe(150);
     } finally {
       await callerB1.bidProfile.update({
-        licenseTypes: before!.licenseTypes,
+        licenseTypes: before!.licenseTypes ?? [],
         bondingCapacity: before!.bondingCapacity,
         bondingSingleLimit: before!.bondingSingleLimit,
-        serviceStates: before!.serviceStates,
+        serviceStates: before!.serviceStates ?? [],
         serviceRadiusMiles: before!.serviceRadiusMiles,
-        keywords: before!.keywords,
-        excludedKeywords: before!.excludedKeywords,
+        keywords: before!.keywords ?? [],
+        excludedKeywords: before!.excludedKeywords ?? [],
       });
     }
     const restored = await callerB1.bidProfile.get();

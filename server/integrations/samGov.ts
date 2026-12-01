@@ -29,7 +29,7 @@ export interface SamGovStatus {
   liveVerifiedAt: string | null;
 }
 
-export function getSamGovStatus(env: NodeJS.ProcessEnv = process.env): SamGovStatus {
+export function getSamGovStatus(env: Record<string, string | undefined> = process.env): SamGovStatus {
   const missingVars: string[] = [];
   if (!env[SAM_API_KEY_ENV] || String(env[SAM_API_KEY_ENV]).trim() === "") {
     missingVars.push(SAM_API_KEY_ENV);
@@ -208,7 +208,7 @@ export interface SamProbeResult {
  */
 export async function probeSamGov(opts: {
   apiKey?: string;
-  env?: NodeJS.ProcessEnv;
+  env?: Record<string, string | undefined>;
   fetchImpl?: FetchFn;
 }): Promise<SamProbeResult> {
   const apiKey = opts.apiKey ?? opts.env?.[SAM_API_KEY_ENV] ?? process.env[SAM_API_KEY_ENV] ?? "";

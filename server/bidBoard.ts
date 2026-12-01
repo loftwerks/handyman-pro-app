@@ -594,7 +594,7 @@ export interface PullSourceOptions {
   /** Admin pullNow bypasses the per-day dedupe; the scheduler never sets this. */
   force?: boolean;
   fetchImpl?: FetchFn;
-  env?: NodeJS.ProcessEnv;
+  env?: Record<string, string | undefined>;
 }
 
 async function recordRun(
@@ -790,7 +790,7 @@ export async function pullBidSourcesForBusiness(
 export async function getBidSourceStatus(
   businessId: number,
   sourceId: number,
-  env: NodeJS.ProcessEnv = process.env,
+  env: Record<string, string | undefined> = process.env,
 ): Promise<{
   id: number;
   name: string;

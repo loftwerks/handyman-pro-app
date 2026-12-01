@@ -25,6 +25,7 @@ import {
   probeSamGov,
 } from "../server/integrations/samGov";
 import { screenOpportunity, type BidProfileInput } from "../server/bidBoard";
+import type { BidOpportunity, BidSource, BusinessBidProfile } from "../drizzle/schema";
 
 vi.mock("../server/db", () => {
   const fn = () => vi.fn();
@@ -126,7 +127,7 @@ const PROFILE: BidProfileInput = {
   excludedKeywords: ["asbestos abatement"],
 };
 
-const PROFILE_ROW = {
+const PROFILE_ROW: BusinessBidProfile = {
   id: 1,
   businessId: 1,
   ...PROFILE,
@@ -134,7 +135,7 @@ const PROFILE_ROW = {
   updatedAt: new Date("2026-01-01T00:00:00Z"),
 };
 
-const SAM_SOURCE = {
+const SAM_SOURCE: BidSource = {
   id: 1,
   businessId: 1,
   name: "SAM.gov",
@@ -146,7 +147,7 @@ const SAM_SOURCE = {
   createdAt: new Date("2026-01-01T00:00:00Z"),
 };
 
-const MANUAL_SOURCE = {
+const MANUAL_SOURCE: BidSource = {
   id: 2,
   businessId: 1,
   name: "Manual entry",
@@ -158,7 +159,7 @@ const MANUAL_SOURCE = {
   createdAt: new Date("2026-01-01T00:00:00Z"),
 };
 
-const OPP = {
+const OPP: BidOpportunity = {
   id: 1,
   businessId: 1,
   sourceId: 1,
@@ -342,6 +343,17 @@ describe("screenOpportunity (pure)", () => {
 });
 
 describe("SAM.gov adapter", () => {
+  /** Minimal fetch stub returning one canned response (cast: the
+   * adapter only uses ok/status/json/text). */
+  function mockFetchResponse(body: unknown, status = 200, ok = status >= 200 && status < 300): typeof fetch {
+    return (async () => ({
+      ok,
+      status,
+      json: async () => body,
+      text: async () => (typeof body === "string" ? body : JSON.stringify(body)),
+    })) as unknown as typeof fetch;
+  }
+
   it("reports not_configured without SAM_API_KEY", () => {
     const status = getSamGovStatus({});
     expect(status.configured).toBe(false);
@@ -368,15 +380,15 @@ describe("SAM.gov adapter", () => {
 
   it("builds the search URL with api_key, MM/DD/YYYY window, limit and naicsCode", async () => {
     let capturedUrl = "";
-    const fetchImpl = vi.fn(async (url: string) => {
-      capturedUrl = url;
+    const fetchImpl = (async (url: string | URL | Request) => {
+      capturedUrl = String(url);
       return {
         ok: true,
         status: 200,
         json: async () => ({ opportunitiesData: [], totalRecords: 0 }),
         text: async () => "",
-      } as unknown as Response;
-    });
+      };
+    }) as unknown as typeof fetch;
     const result = await fetchSamOpportunities({
       apiKey: "test-key",
       postedFrom: new Date(2026, 11, 1),
@@ -435,12 +447,7 @@ describe("SAM.gov adapter", () => {
   });
 
   it("probe succeeds on HTTP 200 with a JSON body", async () => {
-    const fetchImpl = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({ opportunitiesData: [], totalRecords: 0 }),
-      text: async () => "",
-    }) as unknown as Response);
+    const fetchImpl = mockFetchResponse({ opportunitiesData: [], totalRecords: 0 }, 200);
     const result = await probeSamGov({ apiKey: "test-key", fetchImpl });
     expect(result.ok).toBe(true);
     expect(result.liveVerified).toBe(true);
@@ -448,12 +455,7 @@ describe("SAM.gov adapter", () => {
   });
 
   it("probe fails honestly on a non-2xx response", async () => {
-    const fetchImpl = vi.fn(async () => ({
-      ok: false,
-      status: 500,
-      json: async () => ({}),
-      text: async () => "Internal Server Error",
-    }) as unknown as Response);
+    const fetchImpl = mockFetchResponse({}, 500, false);
     const result = await probeSamGov({ apiKey: "test-key", fetchImpl });
     expect(result.ok).toBe(false);
     expect(result.liveVerified).toBe(false);
@@ -461,12 +463,7 @@ describe("SAM.gov adapter", () => {
   });
 
   it("fetch returns an error result on a non-2xx response", async () => {
-    const fetchImpl = vi.fn(async () => ({
-      ok: false,
-      status: 401,
-      json: async () => ({}),
-      text: async () => "Unauthorized",
-    }) as unknown as Response);
+    const fetchImpl = mockFetchResponse({}, 401, false);
     const result = await fetchSamOpportunities({
       apiKey: "bad-key",
       postedFrom: "12/01/2026",
@@ -656,7 +653,7 @@ describe("bid board routers (mocked db)", () => {
   it("bidBoard.screen re-runs screening; a pipeline opp is refused", async () => {
     const b1 = callerFor(ownerUser);
     const screened = await b1.bidBoard.screen({ id: 1 });
-    expect(screened.status).toBe("screened_in");
+    expect(screened?.status).toBe("screened_in");
     mockedBidBoard.rescreenBidOpportunity.mockRejectedValueOnce(
       new Error("Bid opportunity 1 is bid — only new/screened opportunities can be re-screened"),
     );
