@@ -79,8 +79,16 @@ const scratchClientIds: number[] = [];
 async function deleteScratchRows() {
   const conn = await db.getDb();
   if (!conn) return;
+  // Break self-FK links FIRST: a v2 change order's supersedesId points at
+  // its v1, so deleting v1 first FK-fails (silently swallowed below) and
+  // leaks the v1 doc + its job — one leaked row per suite run (QA 10E).
+  // Same pattern as the seed clear fix (commit 02ba008).
+  for (const id of scratchDocIds) {
+    await conn.update(jobDocuments).set({ supersedesId: null }).where(eq(jobDocuments.id, id)).catch(() => undefined);
+  }
   // Children first: jobDocuments reference serviceRequests + self.
-  for (const id of scratchDocIds.splice(0)) {
+  // Reverse order so a superseding doc goes before the doc it supersedes.
+  for (const id of scratchDocIds.splice(0).reverse()) {
     await conn.delete(jobDocuments).where(eq(jobDocuments.id, id)).catch(() => undefined);
   }
   await conn.delete(nightlyDigests).where(eq(nightlyDigests.date, SCRATCH_DIGEST_DATE)).catch(() => undefined);
