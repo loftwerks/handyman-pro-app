@@ -76,9 +76,16 @@ export interface ReceiptPdfInput {
 // Minimal PDF 1.4 writer (ASCII only, uncompressed streams, Helvetica).
 // ---------------------------------------------------------------------------
 
-const PAGE_W = 612;
-const PAGE_H = 792;
-const MARGIN = 48;
+/**
+ * Phase 10B: PdfDoc + helpers are exported for the bid-packet PDF
+ * (server/bidForms.ts) — same hand-rolled writer, no new dependency.
+ */
+export const PDF_PAGE_W = 612;
+export const PDF_PAGE_H = 792;
+export const PDF_MARGIN = 48;
+const PAGE_W = PDF_PAGE_W;
+const PAGE_H = PDF_PAGE_H;
+const MARGIN = PDF_MARGIN;
 
 function escapePdfText(value: string): string {
   return value
@@ -88,13 +95,13 @@ function escapePdfText(value: string): string {
     .replace(/\)/g, "\\)");
 }
 
-function formatMoney(value: string | number): string {
+export function formatMoney(value: string | number): string {
   const n = typeof value === "string" ? parseFloat(value) : value;
   const safe = Number.isNaN(n) ? 0 : n;
   return `$${safe.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
-function formatDate(value: Date | string | null | undefined): string {
+export function formatDate(value: Date | string | null | undefined): string {
   if (!value) return "—";
   const d = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(d.getTime())) return "—";
@@ -102,7 +109,7 @@ function formatDate(value: Date | string | null | undefined): string {
 }
 
 /** Greedy word wrap to a max character count per line. */
-function wrapText(text: string, maxChars: number): string[] {
+export function wrapText(text: string, maxChars: number): string[] {
   const words = text.split(/\s+/).filter(Boolean);
   const lines: string[] = [];
   let current = "";
@@ -119,7 +126,7 @@ function wrapText(text: string, maxChars: number): string[] {
   return lines.length > 0 ? lines : [""];
 }
 
-class PdfDoc {
+export class PdfDoc {
   private pages: string[][] = [[]];
   private y = PAGE_H - MARGIN;
 

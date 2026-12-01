@@ -68,6 +68,15 @@ import {
   measurementsRouter,
 } from "./phase9Router";
 import { bidBoardRouter, bidProfileRouter, bidSourcesRouter } from "./bidBoardRouter";
+import {
+  bidChecklistRouter,
+  bidDocsRouter,
+  bidFormsRouter,
+  bidOutreachRouter,
+  bidPacketsRouter,
+  bidTakeoffsRouter,
+  companyDocsRouter,
+} from "./bidPacketRouter";
 import { sendEstimateEmail, sendInvoiceEmail } from "./integrations/delivery";
 import { getGoogleCalendarWarnings } from "./integrations/service";
 
@@ -634,6 +643,16 @@ export const appRouter = router({
   bidSources: bidSourcesRouter,
   bidBoard: bidBoardRouter,
   bidProfile: bidProfileRouter,
+  // Phase 10B — bidding: document intake + takeoff + solicitation
+  // checklists + bid forms + packet assembly + sub/supplier outreach
+  // drafts. Backend only.
+  bidDocs: bidDocsRouter,
+  bidTakeoffs: bidTakeoffsRouter,
+  bidChecklist: bidChecklistRouter,
+  bidForms: bidFormsRouter,
+  companyDocs: companyDocsRouter,
+  bidOutreach: bidOutreachRouter,
+  bidPackets: bidPacketsRouter,
   auth: router({
     me: publicProcedure.query((opts) => opts.ctx.user),
     login: publicProcedure

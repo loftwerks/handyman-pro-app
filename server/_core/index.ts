@@ -12,6 +12,11 @@ import { stripeWebhookHandler } from "../stripe";
 import { sdk } from "./sdk";
 import * as db from "../db";
 import { findJobPhotoPath } from "../jobPhotos";
+import {
+  getBidDocumentByStorageKey,
+  getCompanyDocumentByStorageKey,
+  resolveBidDocPath,
+} from "../bidDocs";
 import { isBusinessAdmin } from "../tenancy";
 import * as portalDb from "../portalDb";
 import { verifyPortalToken } from "./portalAuth";
@@ -164,6 +169,55 @@ async function startServer() {
       res.sendStatus(404);
       return;
     }
+    res.sendFile(filePath, (err) => {
+      if (err && !res.headersSent) res.sendStatus(404);
+    });
+  });
+
+  // Phase 10B — serve bid documents + company documents from local
+  // disk (uploads/<businessId>/bid-docs/). NOT public: the caller must
+  // hold a valid staff session (same check tRPC uses, via
+  // sdk.authenticateRequest — cookie or Bearer token) for the SAME
+  // business as the document row. Any staff role may fetch (the tRPC
+  // bidDocs/companyDocs reads are protectedProcedure, not admin-only);
+  // portal sessions get 403 — bid documents are staff-only. The row
+  // is looked up by storageKey so a made-up key 404s instead of
+  // leaking a directory listing or a file outside the uploads dir
+  // (resolveBidDocPath also rejects traversal keys).
+  app.get("/api/bid-docs/:key", async (req, res) => {
+    const doc =
+      (await getBidDocumentByStorageKey(req.params.key)) ??
+      (await getCompanyDocumentByStorageKey(req.params.key));
+    if (!doc) {
+      res.sendStatus(404);
+      return;
+    }
+    let user;
+    try {
+      user = await sdk.authenticateRequest(req);
+    } catch {
+      user = null;
+    }
+    if (!user || user.businessId !== doc.businessId) {
+      res.sendStatus(user ? 403 : 401);
+      return;
+    }
+    let filePath: string;
+    try {
+      filePath = resolveBidDocPath(req.params.key, doc.businessId);
+    } catch {
+      res.sendStatus(404);
+      return;
+    }
+    // bidDocuments carry a mimeType; companyDocuments do not — infer
+    // from the file extension there.
+    const mimeType =
+      "mimeType" in doc && doc.mimeType
+        ? doc.mimeType
+        : req.params.key.toLowerCase().endsWith(".pdf")
+          ? "application/pdf"
+          : "application/octet-stream";
+    res.type(mimeType);
     res.sendFile(filePath, (err) => {
       if (err && !res.headersSent) res.sendStatus(404);
     });
