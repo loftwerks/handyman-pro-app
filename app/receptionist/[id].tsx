@@ -3,17 +3,13 @@
  *
  * Caller info (remembered profile / matched client / matched lead via
  * `receptionist.identify`), classification + urgent flag, handled-by,
- * duration, and the captured record: summary, spoken words and staff
- * notes — shown verbatim, only when the backend has them. Nothing here
- * is a fabricated transcript: an empty transcript means no words were
- * captured for the call.
- *
- * GAP (backend, reported to the coordinator): there is no
- * `receptionist.calls.details` endpoint, so the structured call-detail
- * rows are not readable from the app. The backend folds captured
- * details into the summary as "key: value" lines, so the summary below
- * IS the captured-details record. The linked client communications
- * note lives on the client record (Phase 5) — see the client link.
+ * duration, and the captured record: summary, structured detail rows
+ * (`receptionist.calls.details`, field/value, oldest first), spoken
+ * words and staff notes — shown verbatim, only when the backend has
+ * them. Nothing here is a fabricated transcript: an empty transcript
+ * means no words were captured for the call. The linked client
+ * communications note lives on the client record (Phase 5) — see the
+ * client link.
  *
  * Staff-only (the login gate in app/_layout.tsx covers this route).
  */
@@ -30,6 +26,7 @@ import {
   handledByLabel,
   isUncompletedCall,
   splitSummaryLines,
+  useCallDetails,
   useIdentifyCaller,
   usePhoneCallDetail,
 } from "@/lib/phase10c";
@@ -48,7 +45,9 @@ export default function CallDetailScreen() {
   const colors = useColors();
 
   const callId = parseInt(id || "0", 10);
-  const { call, isLoading, notFound } = usePhoneCallDetail(Number.isNaN(callId) ? null : callId);
+  const validCallId = Number.isNaN(callId) ? null : callId;
+  const { call, isLoading, notFound } = usePhoneCallDetail(validCallId);
+  const { details } = useCallDetails(validCallId);
   const { identified } = useIdentifyCaller(call ? call.callerNumber : null);
 
   if (isLoading) {
@@ -180,10 +179,17 @@ export default function CallDetailScreen() {
           ) : (
             <Text className="text-sm text-muted">No details captured for this call yet.</Text>
           )}
-          <Text className="text-xs text-muted mt-3">
-            Structured detail rows are not exposed by the call API, so the summary above is the captured
-            record (the phone system folds details into it).
-          </Text>
+          {details.length > 0 ? (
+            <>
+              <Text className="text-sm text-muted mt-3 mb-1">Structured details</Text>
+              {details.map((row) => (
+                <View key={row.id} className="flex-row py-1">
+                  <Text className="text-base font-medium text-foreground w-1/3 mr-2">{row.fieldKey}</Text>
+                  <Text className="text-base text-foreground flex-1">{row.fieldValue}</Text>
+                </View>
+              ))}
+            </>
+          ) : null}
         </View>
 
         {call.transcript ? (

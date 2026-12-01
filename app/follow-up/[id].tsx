@@ -13,13 +13,15 @@
  * that refusal plainly and the row stays approved; it never shows a
  * fake "sent".
  *
- * GAP (backend, reported to the coordinator): there is NO follow-up
- * body-update endpoint, so the body is read-only here. To change the
- * wording, decline this draft and create a new one.
+ * Editing (owner/admin, `followUp.update`): the subject and body can
+ * be edited while the message is 'draft' or 'pending_approval' — edit
+ * mode with Save / Cancel; Save calls update and shows the result.
+ * On any other status the fields stay read-only with a plain note
+ * (approved: decline and re-draft to change the wording).
  *
  * Staff-only (the login gate in app/_layout.tsx covers this route).
  */
-import { ScrollView, Text, View, Pressable, ActivityIndicator, Alert } from "react-native";
+import { ScrollView, Text, View, Pressable, TextInput, ActivityIndicator, Alert } from "react-native";
 import { useRouter, useLocalSearchParams } from "expo-router";
 import { useState } from "react";
 
@@ -31,8 +33,10 @@ import { isBusinessAdmin, useMe } from "@/lib/phase8";
 import {
   canApproveFollowUp,
   canDeclineFollowUp,
+  canEditFollowUp,
   canSendFollowUp,
   followUpChannelLabel,
+  followUpEditBlockedNote,
   followUpKindLabel,
   followUpSendResultLabel,
   followUpStatusLabel,
@@ -41,6 +45,7 @@ import {
   useDeclineFollowUp,
   useFollowUpMessageDetail,
   useSendFollowUp,
+  useUpdateFollowUp,
 } from "@/lib/phase10c";
 
 export default function FollowUpDetailScreen() {
@@ -57,10 +62,15 @@ export default function FollowUpDetailScreen() {
   );
   const [sendResult, setSendResult] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [editSubject, setEditSubject] = useState("");
+  const [editBody, setEditBody] = useState("");
+  const [saveResult, setSaveResult] = useState<string | null>(null);
 
   const approveMutation = useApproveFollowUp();
   const declineMutation = useDeclineFollowUp();
   const sendMutation = useSendFollowUp();
+  const updateMutation = useUpdateFollowUp();
 
   const invalidate = () => {
     void utils.followUp.get.invalidate({ id: messageId });
@@ -104,7 +114,45 @@ export default function FollowUpDetailScreen() {
   const canApprove = isAdmin && canApproveFollowUp(message.status);
   const canDecline = isAdmin && canDeclineFollowUp(message.status);
   const canSend = isAdmin && canSendFollowUp(message.status);
-  const busy = approveMutation.isPending || declineMutation.isPending || sendMutation.isPending;
+  const canEdit = isAdmin && canEditFollowUp(message.status);
+  const editBlockedNote = followUpEditBlockedNote(message.status);
+  const busy =
+    approveMutation.isPending || declineMutation.isPending || sendMutation.isPending || updateMutation.isPending;
+
+  const startEditing = () => {
+    setEditSubject(message.subject ?? "");
+    setEditBody(message.body);
+    setSaveResult(null);
+    setError(null);
+    setEditing(true);
+  };
+
+  const cancelEditing = () => {
+    setEditSubject(message.subject ?? "");
+    setEditBody(message.body);
+    setEditing(false);
+  };
+
+  const handleSaveEdit = () => {
+    const body = editBody.trim();
+    if (body === "") {
+      setError("The message body cannot be empty.");
+      return;
+    }
+    const subject = editSubject.trim();
+    updateMutation.mutate(
+      { id: messageId, body, subject: subject === "" ? null : subject },
+      {
+        onSuccess: () => {
+          setError(null);
+          setSaveResult("Message updated.");
+          setEditing(false);
+          invalidate();
+        },
+        onError: (err) => setError(err.message || "Could not update the message."),
+      },
+    );
+  };
 
   const handleApprove = () => {
     confirmAction(
@@ -127,7 +175,7 @@ export default function FollowUpDetailScreen() {
   const handleDecline = () => {
     confirmAction(
       "Decline this message?",
-      "Declined messages are never sent. To change the wording, decline it and create a new draft.",
+      "Declined messages are never sent.",
       () =>
         declineMutation.mutate(
           { id: messageId },
@@ -198,13 +246,67 @@ export default function FollowUpDetailScreen() {
         </View>
 
         <Text className="text-base font-semibold text-foreground mb-2">Message</Text>
-        <View className="bg-surface rounded-xl p-4 border border-border mb-4">
-          <Text className="text-base text-foreground">{message.body}</Text>
-          <Text className="text-xs text-muted mt-3">
-            The message text cannot be edited here — the follow-up API has no body-update step. To change
-            the wording, decline this draft and create a new one.
-          </Text>
-        </View>
+        {editing ? (
+          <View className="bg-surface rounded-xl p-4 border border-border mb-4">
+            <Text className="text-sm text-muted">Subject</Text>
+            <TextInput
+              className="bg-surface border border-border rounded-xl px-4 py-3 text-base text-foreground mt-1 mb-3"
+              value={editSubject}
+              onChangeText={setEditSubject}
+              placeholder="Subject (optional)"
+              placeholderTextColor={colors.muted}
+              maxLength={255}
+            />
+            <Text className="text-sm text-muted">Body</Text>
+            <TextInput
+              className="bg-surface border border-border rounded-xl px-4 py-3 text-base text-foreground mt-1 min-h-[120px]"
+              value={editBody}
+              onChangeText={setEditBody}
+              placeholder="Message body"
+              placeholderTextColor={colors.muted}
+              multiline
+              textAlignVertical="top"
+            />
+            <View className="flex-row gap-2 mt-3">
+              <Pressable
+                onPress={handleSaveEdit}
+                disabled={busy}
+                style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+                className="flex-1 bg-primary py-3 rounded-xl items-center"
+              >
+                {updateMutation.isPending ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Text className="text-white font-semibold">Save</Text>
+                )}
+              </Pressable>
+              <Pressable
+                onPress={cancelEditing}
+                disabled={busy}
+                style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+                className="flex-1 bg-surface py-3 rounded-xl items-center border border-border"
+              >
+                <Text className="text-foreground font-semibold">Cancel</Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : (
+          <View className="bg-surface rounded-xl p-4 border border-border mb-4">
+            <Text className="text-base text-foreground">{message.body}</Text>
+            {canEdit ? (
+              <Pressable
+                onPress={startEditing}
+                style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+                className="mt-3 bg-surface border border-border rounded-xl py-3 items-center"
+              >
+                <Text className="text-foreground font-semibold">Edit wording</Text>
+              </Pressable>
+            ) : null}
+            {editBlockedNote ? (
+              <Text className="text-xs text-muted mt-3">{editBlockedNote}</Text>
+            ) : null}
+          </View>
+        )}
 
         <Text className="text-base font-semibold text-foreground mb-2">Linked record</Text>
         <View className="bg-surface rounded-xl p-4 border border-border mb-4">
@@ -294,6 +396,11 @@ export default function FollowUpDetailScreen() {
           ) : null}
         </View>
 
+        {saveResult ? (
+          <View className="bg-surface rounded-xl p-4 border border-border mb-4">
+            <Text className="text-base text-foreground">{saveResult}</Text>
+          </View>
+        ) : null}
         {sendResult ? (
           <View className="bg-surface rounded-xl p-4 border border-border mb-4">
             <Text className="text-base text-foreground">{sendResult}</Text>

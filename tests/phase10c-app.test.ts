@@ -1,9 +1,10 @@
 /**
  * Phase 10C (app) — pure helpers in lib/phase10c-utils.ts: call
  * classification labels, urgent filtering, the approval-gate button
- * rules, pending-count display, business-hours validation, emergency
- * keyword chips, log-call form validation, Twilio Voice honesty
- * labels, send-result labels. No DB, no network — deterministic.
+ * rules (approve / decline / send / edit), pending-count display,
+ * business-hours validation, emergency keyword chips, log-call form
+ * validation, Twilio Voice honesty labels, send-result labels. No DB,
+ * no network — deterministic.
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -12,8 +13,10 @@ import {
   callClassificationLabel,
   canApproveFollowUp,
   canDeclineFollowUp,
+  canEditFollowUp,
   canSendFollowUp,
   filterCalls,
+  followUpEditBlockedNote,
   followUpKindLabel,
   followUpSendResultLabel,
   followUpStatusLabel,
@@ -143,6 +146,25 @@ describe("approval-gate button enablement", () => {
     }
   });
 
+  it("edit is allowed only from draft or pending_approval", () => {
+    expect(canEditFollowUp("draft")).toBe(true);
+    expect(canEditFollowUp("pending_approval")).toBe(true);
+    for (const s of ["approved", "sent", "declined", "failed", "not_configured", null]) {
+      expect(canEditFollowUp(s)).toBe(false);
+    }
+  });
+
+  it("approved messages explain decline-and-redraft; editable rows have no note", () => {
+    expect(followUpEditBlockedNote("approved")).toBe(
+      "Approved messages can't be edited — decline and re-draft to change wording.",
+    );
+    expect(followUpEditBlockedNote("sent")).toContain("already sent");
+    expect(followUpEditBlockedNote("declined")).toContain("create a new draft");
+    expect(followUpEditBlockedNote("failed")).toContain("create a new draft");
+    expect(followUpEditBlockedNote("draft")).toBeNull();
+    expect(followUpEditBlockedNote("pending_approval")).toBeNull();
+  });
+
   it("sorts pending approvals first, then newest first", () => {
     const messages = [
       { id: 1, status: "draft", createdAt: new Date("2026-12-01T10:00:00Z") },
@@ -237,6 +259,12 @@ describe("log-call form validation", () => {
   it("accepts a complete form", () => {
     expect(validateLogCallForm(valid)).toEqual([]);
     expect(validateLogCallForm({ ...valid, durationMinutes: "" })).toEqual([]);
+  });
+
+  it("accepts the create-mode defaults (unknown classification, no duration yet)", () => {
+    expect(
+      validateLogCallForm({ phoneNumber: "3135550142", classification: "unknown", durationMinutes: "", details: [] }),
+    ).toEqual([]);
   });
 
   it("requires a phone number and a classification", () => {

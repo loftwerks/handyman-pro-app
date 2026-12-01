@@ -227,6 +227,35 @@ export function canSendFollowUp(status: string | null | undefined): boolean {
   return status === "approved";
 }
 
+/**
+ * Edit (followUp.update) is allowed only while the row is 'draft' or
+ * 'pending_approval' — the server refuses approved/sent/declined/failed
+ * with BAD_REQUEST (server/followUp.ts updateOutboundMessageContent).
+ * Admin-only on top of this (the update procedure is adminProcedure).
+ */
+export function canEditFollowUp(status: string | null | undefined): boolean {
+  return status === "draft" || status === "pending_approval";
+}
+
+/** Plain-language reason a message cannot be edited, or null when it can. */
+export function followUpEditBlockedNote(status: string | null | undefined): string | null {
+  if (canEditFollowUp(status)) return null;
+  switch (status) {
+    case "approved":
+      return "Approved messages can't be edited — decline and re-draft to change wording.";
+    case "sent":
+      return "This message was already sent and can't be edited.";
+    case "declined":
+      return "Declined messages can't be edited — create a new draft to change the wording.";
+    case "failed":
+      return "Failed messages can't be edited — create a new draft to change the wording.";
+    case "not_configured":
+      return "This message can't be edited.";
+    default:
+      return "This message can't be edited.";
+  }
+}
+
 /** Pending approvals first, then newest first (server list is createdAt desc). */
 export function sortFollowUpMessages<T extends { status: string; createdAt: Date | string; id: number }>(
   messages: T[],
@@ -355,7 +384,7 @@ export function removeEmergencyKeyword(list: string[], keyword: string): string[
 }
 
 // ---------------------------------------------------------------------------
-// Manual call-log form validation (completing an existing call)
+// Manual call-log form validation (creating a call, or completing one)
 // ---------------------------------------------------------------------------
 
 export interface CallDetailRowInput {

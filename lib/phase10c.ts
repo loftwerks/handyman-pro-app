@@ -22,27 +22,37 @@
  *   ONLY from real webhook payloads or staff-entered notes — never
  *   fabricated). `receptionist.callsForClient {clientId}` is the
  *   dedicated per-client query — clients.detail keeps its 10 sections.
- * - `receptionist.completeCall {callId, outcome?}` (staff) is the
- *   MANUAL path: it closes a call the phone system (or seed) already
- *   created. THERE IS NO `receptionist.createCall` — staff cannot
- *   create a call row from the app; the log-call screen completes an
- *   existing uncompleted call (completedAt null). completeCall is
- *   idempotent (a second completion is a no-op) and folds outcome
- *   details into the summary as "key: value" lines.
+ * - `receptionist.createCall` (staff) CREATES a call row from the app:
+ *   phone number, caller name, classification, handled-by, summary /
+ *   notes and structured detail rows. It identifies the caller
+ *   (client / lead link + name from the match) and creates a
+ *   callerProfile for a new number (callCount 0 — the count bumps on
+ *   completeCall). It does NOT auto-classify and does NOT create a
+ *   Lead — both stay on completeCall. A created call is open
+ *   (completedAt null, duration null) until completed; the log-call
+ *   screen records a duration by completing the created call with
+ *   just {durationSeconds} — createCall itself takes no duration.
+ *   `receptionist.completeCall {callId, outcome?}` (staff) is the
+ *   MANUAL path for closing a call the phone system (or seed) already
+ *   created. completeCall is idempotent (a second completion is a
+ *   no-op) and folds outcome details into the summary as "key: value"
+ *   lines.
+ * - `receptionist.calls.details {callId}` returns the structured
+ *   call-detail rows (fieldKey / fieldValue) for one call, oldest
+ *   first; cross-tenant callId → NOT_FOUND.
+ * - `followUp.update {id, body?, subject?}` (admin) edits the body /
+ *   subject of an outbound message ONLY while its status is 'draft'
+ *   or 'pending_approval' (approved / sent / declined / failed refuse
+ *   with BAD_REQUEST); at least one of body / subject is required.
  * - `receptionist.callerProfile {phoneNumber}` / `identify
  *   {phoneNumber}` return the remembered caller profile and any
  *   matched client / lead (nulls when unknown — unknown is normal).
  * - `followUp.list` (filters kind / status / channel, newest first),
  *   `followUp.get`, `followUp.draft {kind, channel, target}` (creates
- *   a deterministic draft — never labelled AI), `followUp.approve` /
- *   `decline` / `send` (admin — the approval gate), and
- *   `followUp.pendingCount` (rows in 'pending_approval').
- * - THERE IS NO follow-up body-update endpoint: the message detail
- *   screen is read-only for the body and offers Approve / Decline /
- *   Send only. THERE IS NO `receptionist.calls.details` endpoint:
- *   structured call details are NOT readable from the app — the call
- *   detail screen shows the summary (which the backend folds details
- *   into) verbatim instead.
+ *   a deterministic draft — never labelled AI), `followUp.update`
+ *   (admin, draft / pending_approval only — see above),
+ *   `followUp.approve` / `decline` / `send` (admin — the approval
+ *   gate), and `followUp.pendingCount` (rows in 'pending_approval').
  * - Approval-gate state machine (server/followUp.ts): draft →
  *   approved → sent; draft → pending_approval → approved → sent;
  *   draft / pending_approval / approved → declined. `send` throws
@@ -78,9 +88,11 @@ export {
   callClassificationLabel,
   canApproveFollowUp,
   canDeclineFollowUp,
+  canEditFollowUp,
   canSendFollowUp,
   filterCalls,
   followUpChannelLabel,
+  followUpEditBlockedNote,
   followUpKindLabel,
   followUpSendResultLabel,
   followUpStatusLabel,
@@ -117,6 +129,8 @@ export type RouterOutputs = inferRouterOutputs<AppRouter>;
 
 export type PhoneCall = RouterOutputs["receptionist"]["calls"]["list"][number];
 export type PhoneCallDetail = RouterOutputs["receptionist"]["calls"]["get"];
+export type CallDetailRow = RouterOutputs["receptionist"]["calls"]["details"][number];
+export type CreateCallResult = RouterOutputs["receptionist"]["createCall"];
 export type ReceptionistSettings = RouterOutputs["receptionist"]["settings"]["get"];
 export type ReceptionistStatus = RouterOutputs["receptionist"]["status"];
 export type CallerProfile = RouterOutputs["receptionist"]["callerProfile"];
@@ -126,6 +140,7 @@ export type CompleteCallResult = RouterOutputs["receptionist"]["completeCall"];
 export type OutboundMessage = RouterOutputs["followUp"]["list"][number];
 export type OutboundMessageDetail = RouterOutputs["followUp"]["get"];
 export type DraftFollowUpResult = RouterOutputs["followUp"]["draft"];
+export type UpdateFollowUpResult = RouterOutputs["followUp"]["update"];
 export type FollowUpSendResponse = RouterOutputs["followUp"]["send"];
 
 // ---------------------------------------------------------------------------
@@ -212,7 +227,35 @@ export function useCallsForClient(clientId: number | null): CallsForClientQuery 
   };
 }
 
-/** Staff manual path: complete a call the phone system already created. No createCall exists. */
+export interface CallDetailsQuery {
+  details: CallDetailRow[];
+  isLoading: boolean;
+  isError: boolean;
+  error: unknown;
+  refetch: () => Promise<unknown>;
+}
+
+/** Structured detail rows (fieldKey / fieldValue) for one call, oldest first. */
+export function useCallDetails(callId: number | null): CallDetailsQuery {
+  const query = trpc.receptionist.calls.details.useQuery(
+    { callId: callId ?? 0 },
+    { retry: false, enabled: callId !== null },
+  );
+  return {
+    details: query.data ?? [],
+    isLoading: query.isLoading,
+    isError: query.isError,
+    error: query.error,
+    refetch: query.refetch,
+  };
+}
+
+/** Staff manual path: log a call directly — creates the call row. */
+export function useCreateCall() {
+  return trpc.receptionist.createCall.useMutation();
+}
+
+/** Staff manual path: complete a call the phone system already created. */
 export function useCompleteCall() {
   return trpc.receptionist.completeCall.useMutation();
 }
@@ -364,6 +407,15 @@ export function usePendingFollowUpCount(): PendingFollowUpCountQuery {
 
 export function useDraftFollowUp() {
   return trpc.followUp.draft.useMutation();
+}
+
+/**
+ * Owner/admin edit of a draft / pending-approval message's wording.
+ * The backend refuses approved / sent / declined / failed rows
+ * (BAD_REQUEST) — screens gate on canEditFollowUp first.
+ */
+export function useUpdateFollowUp() {
+  return trpc.followUp.update.useMutation();
 }
 
 /** Owner/admin approval — the only path toward sending. */
