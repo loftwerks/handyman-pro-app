@@ -252,6 +252,10 @@ async function main(): Promise<void> {
   const data = buildSeedData(now);
 
   // --- 1. Clear all demo-owned tables (repeatability) + reset ids. ---
+  // Phase 10E: jobDocuments.supersedesId is a self-FK, so a bulk delete
+  // fails while any row still points at another row in the same table
+  // (e.g. a v2 change order superseding v1). Break the links first.
+  await conn.execute(sql.raw("UPDATE `jobDocuments` SET `supersedesId` = NULL"));
   for (const { table, sqlName } of TABLES_TO_CLEAR) {
     await conn.delete(table);
     await conn.execute(sql.raw(`ALTER TABLE \`${sqlName}\` AUTO_INCREMENT = 1`));
