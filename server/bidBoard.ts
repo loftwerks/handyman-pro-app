@@ -448,8 +448,12 @@ export interface IngestResult {
 
 function dedupeKey(row: { sourceId: number | null; url: string | null; title: string; agency: string; bidDueAt: Date }): string {
   if (row.sourceId != null && row.url) return `url:${row.sourceId}:${row.url}`;
-  const due = row.bidDueAt instanceof Date ? row.bidDueAt.toISOString() : String(row.bidDueAt);
-  return `tad:${row.title.trim().toLowerCase()}|${row.agency.trim().toLowerCase()}|${due}`;
+  // Truncate to seconds: MySQL TIMESTAMP stores no fractional seconds,
+  // so a DB round-trip drops milliseconds — without this, a re-ingested
+  // row would never match the stored one.
+  const due = row.bidDueAt instanceof Date ? row.bidDueAt : new Date(row.bidDueAt);
+  const truncated = new Date(Math.floor(due.getTime() / 1000) * 1000);
+  return `tad:${row.title.trim().toLowerCase()}|${row.agency.trim().toLowerCase()}|${truncated.toISOString()}`;
 }
 
 /**
