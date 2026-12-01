@@ -29,6 +29,7 @@ import {
   instantQuotes,
   leads,
   measurements,
+  outboundMessages,
   portalAccounts,
 } from "../drizzle/schema";
 
@@ -148,10 +149,14 @@ describe.skipIf(!hasDb)("phase9 — live (real db)", () => {
     if (scratchLeadId) await conn.delete(leads).where(eq(leads.id, scratchLeadId));
     if (scratchApprovedClientId) {
       await conn.delete(portalAccounts).where(eq(portalAccounts.clientId, scratchApprovedClientId));
+      // Phase 10C: a scheduler tick during the run may queue
+      // approval-gated follow-ups for these clients.
+      await conn.delete(outboundMessages).where(eq(outboundMessages.clientId, scratchApprovedClientId));
       await conn.delete(clients).where(eq(clients.id, scratchApprovedClientId));
     }
     if (scratchClientId) {
       await conn.delete(portalAccounts).where(eq(portalAccounts.clientId, scratchClientId));
+      await conn.delete(outboundMessages).where(eq(outboundMessages.clientId, scratchClientId));
       await conn.delete(clients).where(eq(clients.id, scratchClientId));
     }
     if (scratchBusinessId) await db.deleteTenantData(scratchBusinessId);

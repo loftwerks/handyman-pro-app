@@ -38,7 +38,7 @@ export interface TwilioVoiceStatus {
   webhookUrl: string | null;
 }
 
-export function getTwilioVoiceStatus(env: NodeJS.ProcessEnv = process.env): TwilioVoiceStatus {
+export function getTwilioVoiceStatus(env: Record<string, string | undefined> = process.env): TwilioVoiceStatus {
   const missingVars = TWILIO_VOICE_REQUIRED_ENV.filter((name) => !env[name] || String(env[name]).trim() === "");
   const configured = missingVars.length === 0;
   return {
@@ -53,7 +53,7 @@ export function getTwilioVoiceStatus(env: NodeJS.ProcessEnv = process.env): Twil
 }
 
 export interface TwilioVoiceProbeOptions {
-  env?: NodeJS.ProcessEnv;
+  env?: Record<string, string | undefined>;
   fetchImpl?: FetchFn;
 }
 

@@ -24,6 +24,7 @@ import {
   jobSignatures,
   leads,
   notifications,
+  outboundMessages,
   portalAccounts,
   serviceRequests,
 } from "../drizzle/schema";
@@ -204,6 +205,10 @@ describe.skipIf(!hasDb)("crm — live (real db)", () => {
     await conn.delete(serviceRequests).where(eq(serviceRequests.id, completedJobId));
     await conn.delete(serviceRequests).where(eq(serviceRequests.id, otherCompletedJobId));
     await conn.delete(portalAccounts).where(eq(portalAccounts.clientId, clientId));
+    // Phase 10C: a scheduler tick during the run may queue approval-gated
+    // follow-ups for these clients — outboundMessages FK-references clients.
+    await conn.delete(outboundMessages).where(eq(outboundMessages.clientId, clientId));
+    await conn.delete(outboundMessages).where(eq(outboundMessages.clientId, otherClientId));
     await conn.delete(clients).where(eq(clients.id, clientId));
     await conn.delete(clients).where(eq(clients.id, otherClientId));
   });

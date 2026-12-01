@@ -133,6 +133,12 @@ import {
   automationRuns,
   campaigns,
   campaignDeliveries,
+  // Phase 10C: receptionist + outbound follow-up.
+  callDetails,
+  callerProfiles,
+  outboundMessages,
+  phoneCalls,
+  receptionistSettings,
 } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 import {
@@ -4312,6 +4318,14 @@ export async function deleteTenantData(businessId: number): Promise<void> {
     await wipe(instantQuotes);
     await wipe(estimateDraftSuggestions);
     await wipe(measurements);
+    // Phase 10C children (FKs to calls / clients / leads / estimates /
+    // invoices / jobs) — before their parents below. callDetails before
+    // phoneCalls; outboundMessages before clients/leads/estimates.
+    await wipe(callDetails);
+    await wipe(outboundMessages);
+    await wipe(phoneCalls);
+    await wipe(callerProfiles);
+    await wipe(receptionistSettings);
     // Estimates (FK clientId -> clients, convertedServiceRequestId -> serviceRequests).
     await wipe(estimates);
     // Recurring instances (FK serviceRequestId -> serviceRequests).

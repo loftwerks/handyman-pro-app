@@ -6,6 +6,7 @@ import {
   estimates,
   invoices,
   notifications,
+  outboundMessages,
   pushTokens,
   recurringServiceInstances,
   recurringServices,
@@ -72,6 +73,9 @@ async function cleanupTestRows() {
     for (const id of createdEstimateIds) {
       await conn.delete(estimates).where(eq(estimates.id, id));
     }
+    // Phase 10C: a scheduler tick during the run may queue approval-gated
+    // follow-ups for this client — outboundMessages FK-references clients.
+    await conn.delete(outboundMessages).where(eq(outboundMessages.clientId, clientId));
     await conn.delete(clients).where(eq(clients.id, clientId));
   }
   createdRequestIds.length = 0;

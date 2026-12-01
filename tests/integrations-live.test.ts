@@ -24,6 +24,7 @@ import {
   integrationSyncState,
   messageDeliveries,
   notifications,
+  outboundMessages,
   serviceRequests,
 } from "../drizzle/schema";
 import { sendAppointmentReminders } from "../server/recurring-scheduler";
@@ -98,6 +99,9 @@ describe.skipIf(!hasDb)("Phase 7 live (real dev DB)", () => {
       // Only my job's reminder notification — never touch other rows
       // in the shared dev DB.
       if (jobId) await conn.delete(notifications).where(eq(notifications.relatedEntityId, jobId));
+      // Phase 10C: a scheduler tick during the run may queue
+      // approval-gated follow-ups for this client.
+      await conn.delete(outboundMessages).where(eq(outboundMessages.clientId, clientId));
       await conn.delete(clients).where(eq(clients.id, clientId));
     }
     await cleanPhase7Rows();

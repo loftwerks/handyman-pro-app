@@ -2,11 +2,14 @@ import "dotenv/config";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { eq } from "drizzle-orm";
 import {
+  clientCommunications,
   clients,
   invoiceDeliveries,
   invoiceReceipts,
   invoices,
+  messageDeliveries,
   notifications,
+  outboundMessages,
   payments,
   serviceRequests,
 } from "../drizzle/schema";
@@ -44,6 +47,18 @@ async function cleanupTestRows() {
   }
   if (clientId) {
     await conn.delete(notifications).where(eq(notifications.recipientId, clientId));
+    // Phase 10C: the scheduler tick (runSchedulerTick, exercised by this
+    // file) queues approval-gated follow-ups as outboundMessages rows,
+    // which FK-reference clients — remove them before the client.
+    const queued = await conn
+      .select({ id: outboundMessages.id })
+      .from(outboundMessages)
+      .where(eq(outboundMessages.clientId, clientId));
+    for (const { id } of queued) {
+      await conn.delete(messageDeliveries).where(eq(messageDeliveries.relatedId, id));
+      await conn.delete(clientCommunications).where(eq(clientCommunications.relatedId, id));
+    }
+    await conn.delete(outboundMessages).where(eq(outboundMessages.clientId, clientId));
     await conn.delete(clients).where(eq(clients.id, clientId));
   }
   createdInvoiceIds.length = 0;
