@@ -2,6 +2,7 @@ import * as db from "./db";
 import { sendAppointmentReminderChannels, sendQueuedOverdueReminders } from "./integrations/delivery";
 import { getDefaultReminderLeadHours } from "./integrations/service";
 import { runAutomationRules } from "./automations";
+import { pullBidSourcesForBusiness } from "./bidBoard";
 
 /**
  * Recurring Service Scheduler
@@ -33,6 +34,10 @@ export interface SchedulerStatus {
   automationsSent: number;
   automationsQueued: number;
   automationsSkipped: number;
+  /** Phase 10A: bid-board daily pull (per business). */
+  bidPullsRun: number;
+  bidPullsInserted: number;
+  bidPullsSkipped: number;
   lastError: string | null;
   lastRunDurationMs: number | null;
   totalRuns: number;
@@ -54,6 +59,9 @@ const status: SchedulerStatus = {
   automationsSent: 0,
   automationsQueued: 0,
   automationsSkipped: 0,
+  bidPullsRun: 0,
+  bidPullsInserted: 0,
+  bidPullsSkipped: 0,
   lastError: null,
   lastRunDurationMs: null,
   totalRuns: 0,
@@ -81,6 +89,9 @@ function emptyStatus(): SchedulerStatus {
     automationsSent: 0,
     automationsQueued: 0,
     automationsSkipped: 0,
+    bidPullsRun: 0,
+    bidPullsInserted: 0,
+    bidPullsSkipped: 0,
     lastError: null,
     lastRunDurationMs: null,
     totalRuns: 0,
@@ -319,6 +330,34 @@ async function runBusinessTick(businessId: number, runStarted: string): Promise<
     console.error(`[Scheduler] Tick ${runStarted} business ${businessId}: automations failed:`, error);
   }
 
+  // Phase 10A: daily bid-board pull (enabled sam_gov sources, once per
+  // business per day — per-day dedupe lives in bidPullRuns). Own
+  // try/catch — pullBidSourcesForBusiness never throws by design, but
+  // the tick must survive even a bug in the pull. Without a SAM_API_KEY
+  // this records a skipped run per source and inserts nothing.
+  let bidPullsRun = 0;
+  let bidPullsInserted = 0;
+  let bidPullsSkipped = 0;
+  try {
+    const pulls = await pullBidSourcesForBusiness(businessId);
+    bidPullsRun = pulls.pulled;
+    bidPullsInserted = pulls.inserted;
+    bidPullsSkipped = pulls.skipped;
+    if (pulls.errors > 0) {
+      const message = `bid-board pull failed for ${pulls.errors} source(s)`;
+      lastError = lastError ? `${lastError}; ${message}` : message;
+    }
+    if (pulls.sourcesExamined > 0) {
+      console.log(
+        `[Scheduler] Tick ${runStarted} business ${businessId}: bid-board pull sources=${pulls.sourcesExamined}, pulled=${pulls.pulled}, inserted=${pulls.inserted}, skipped=${pulls.skipped}, errors=${pulls.errors}`,
+      );
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    lastError = lastError ? `${lastError}; bid-board pull failed: ${message}` : `bid-board pull failed: ${message}`;
+    console.error(`[Scheduler] Tick ${runStarted} business ${businessId}: bid-board pull failed:`, error);
+  }
+
   const totalRuns = (businessRuns.get(businessId) ?? 0) + 1;
   businessRuns.set(businessId, totalRuns);
   const slice: SchedulerStatus = {
@@ -337,6 +376,9 @@ async function runBusinessTick(businessId: number, runStarted: string): Promise<
     automationsSent,
     automationsQueued,
     automationsSkipped,
+    bidPullsRun,
+    bidPullsInserted,
+    bidPullsSkipped,
     lastError,
     lastRunDurationMs: Date.now() - startedAt,
     totalRuns,
@@ -346,7 +388,7 @@ async function runBusinessTick(businessId: number, runStarted: string): Promise<
     `[Scheduler] Tick ${runStarted} business ${businessId} finished in ${slice.lastRunDurationMs}ms: ` +
       `jobsGenerated=${jobsGenerated}, remindersSent=${remindersSent}, remindersSkipped=${remindersSkipped}, ` +
       `remindersSmsSent=${slice.remindersSmsSent}, remindersEmailSent=${slice.remindersEmailSent}, ` +
-      `estimatesExpired=${estimatesExpired}, invoicesOverdue=${invoicesOverdue}, overdueRemindersQueued=${overdueRemindersQueued}, overdueRemindersSent=${overdueRemindersSent}, automationsRun=${automationsRun}, automationsSent=${automationsSent}, automationsQueued=${automationsQueued}, automationsSkipped=${automationsSkipped}, lastError=${lastError ?? "none"}`,
+      `estimatesExpired=${estimatesExpired}, invoicesOverdue=${invoicesOverdue}, overdueRemindersQueued=${overdueRemindersQueued}, overdueRemindersSent=${overdueRemindersSent}, automationsRun=${automationsRun}, automationsSent=${automationsSent}, automationsQueued=${automationsQueued}, automationsSkipped=${automationsSkipped}, bidPullsRun=${bidPullsRun}, bidPullsInserted=${bidPullsInserted}, bidPullsSkipped=${bidPullsSkipped}, lastError=${lastError ?? "none"}`,
   );
 
   return slice;
@@ -399,6 +441,9 @@ export async function runSchedulerTick(): Promise<SchedulerStatus> {
       agg.automationsSent += slice.automationsSent;
       agg.automationsQueued += slice.automationsQueued;
       agg.automationsSkipped += slice.automationsSkipped;
+      agg.bidPullsRun += slice.bidPullsRun;
+      agg.bidPullsInserted += slice.bidPullsInserted;
+      agg.bidPullsSkipped += slice.bidPullsSkipped;
       if (slice.lastError) errors.push(`business ${business.id}: ${slice.lastError}`);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -413,7 +458,7 @@ export async function runSchedulerTick(): Promise<SchedulerStatus> {
   Object.assign(status, agg);
   console.log(
     `[Scheduler] Tick ${runStarted} finished in ${agg.lastRunDurationMs}ms across ${businesses.filter((b) => db.isBusinessUsable(b)).length} business(es): ` +
-      `jobsGenerated=${agg.jobsGenerated}, remindersSent=${agg.remindersSent}, automationsRun=${agg.automationsRun}, automationsSent=${agg.automationsSent}, automationsQueued=${agg.automationsQueued}, lastError=${agg.lastError ?? "none"}`,
+      `jobsGenerated=${agg.jobsGenerated}, remindersSent=${agg.remindersSent}, automationsRun=${agg.automationsRun}, automationsSent=${agg.automationsSent}, automationsQueued=${agg.automationsQueued}, bidPullsRun=${agg.bidPullsRun}, bidPullsInserted=${agg.bidPullsInserted}, bidPullsSkipped=${agg.bidPullsSkipped}, lastError=${agg.lastError ?? "none"}`,
   );
   return getSchedulerStatus();
 }

@@ -67,6 +67,7 @@ import {
   instantQuotesRouter,
   measurementsRouter,
 } from "./phase9Router";
+import { bidBoardRouter, bidProfileRouter, bidSourcesRouter } from "./bidBoardRouter";
 import { sendEstimateEmail, sendInvoiceEmail } from "./integrations/delivery";
 import { getGoogleCalendarWarnings } from "./integrations/service";
 
@@ -628,6 +629,11 @@ export const appRouter = router({
   automations: automationsRouter,
   campaigns: campaignsRouter,
   finance: financeRouter,
+  // Phase 10A — bid board (opportunity model + ingestion + screening +
+  // scheduler pull). Backend only.
+  bidSources: bidSourcesRouter,
+  bidBoard: bidBoardRouter,
+  bidProfile: bidProfileRouter,
   auth: router({
     me: publicProcedure.query((opts) => opts.ctx.user),
     login: publicProcedure
