@@ -52,6 +52,7 @@ import { sendEmail } from "./integrations/sendgrid";
 import { sendSms } from "./integrations/twilio";
 import type { FetchFn } from "./integrations/quickbooks";
 import { getEffectiveReceptionistSettings } from "./receptionist";
+import { appendLeadNote } from "./pipeline";
 
 // ---------------------------------------------------------------------------
 // CRUD
@@ -454,6 +455,23 @@ async function logSendAttempt(
         status,
       })
       .catch(() => undefined);
+  } else if (row.leadId) {
+    // Phase 10D — lead-addressed sends: leads have no communications
+    // table (Phase 5), so the attempt is recorded on the lead's message
+    // field (the same audit-trail pattern as the pipeline notes). The
+    // messageDeliveries row above is the provider-level record; this
+    // note is what the staff sees on the lead.
+    const outcome =
+      status === "queued"
+        ? `send refused — provider not configured (${error ?? "no provider"}); message stays approved`
+        : status === "failed"
+          ? `send failed: ${error ?? "provider error"}`
+          : "sent";
+    await appendLeadNote(
+      businessId,
+      row.leadId,
+      `Follow-up (${row.kind}) via ${row.channel} to ${row.recipientAddress}: ${outcome}.`,
+    );
   }
 }
 

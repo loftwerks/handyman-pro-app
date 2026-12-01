@@ -78,6 +78,9 @@ import {
   companyDocsRouter,
 } from "./bidPacketRouter";
 import { followUpRouter, receptionistRouter } from "./receptionistRouter";
+import { pipelineRouter } from "./pipelineRouter";
+import { reviewResponsesRouter, socialPostsRouter } from "./socialRouters";
+import * as pipeline from "./pipeline";
 import { sendEstimateEmail, sendInvoiceEmail } from "./integrations/delivery";
 import { getGoogleCalendarWarnings } from "./integrations/service";
 
@@ -658,6 +661,12 @@ export const appRouter = router({
   // behind the owner-approval gate. Backend only.
   receptionist: receptionistRouter,
   followUp: followUpRouter,
+  // Phase 10D — CRM automation: pipeline auto-advance (lead → bid →
+  // contract → completed), social post drafts from real job photos,
+  // review-response drafts. Backend only.
+  pipeline: pipelineRouter,
+  socialPosts: socialPostsRouter,
+  reviewResponses: reviewResponsesRouter,
   auth: router({
     me: publicProcedure.query((opts) => opts.ctx.user),
     login: publicProcedure
@@ -969,7 +978,10 @@ export const appRouter = router({
       .input(
         z
           .object({
-            status: z.enum(["new", "contacted", "quoted", "won", "lost"]).optional(),
+            // Phase 10D — the pipeline stages "bid" | "contract" |
+            // "completed" are filterable here too (they live on the
+            // same leads.status enum).
+            status: z.enum(["new", "contacted", "quoted", "bid", "contract", "won", "completed", "lost"]).optional(),
           })
           .optional()
       )
@@ -1018,7 +1030,7 @@ export const appRouter = router({
       .input(
         z.object({
           id: z.number(),
-          status: z.enum(["new", "contacted", "quoted", "won", "lost"]),
+          status: z.enum(["new", "contacted", "quoted", "bid", "contract", "won", "completed", "lost"]),
         })
       )
       .mutation(async ({ ctx, input }) => {
@@ -1366,7 +1378,11 @@ export const appRouter = router({
           if (rest.status && rest.status !== currentRequest.status) {
             await db.notifyStatusUpdate(ctxBusinessId(ctx), id, rest.status);
             // Phase 5: a job that just completed triggers the review request.
-            if (rest.status === "completed") await db.requestReviewForJob(ctxBusinessId(ctx), id);
+            // Phase 10D: it also moves the lead behind the job to "completed".
+            if (rest.status === "completed") {
+              await db.requestReviewForJob(ctxBusinessId(ctx), id);
+              await pipeline.onJobCompleted(ctxBusinessId(ctx), id);
+            }
           }
           return result;
         }
@@ -1443,7 +1459,11 @@ export const appRouter = router({
         if (input.status && currentRequest && input.status !== currentRequest.status) {
           await db.notifyStatusUpdate(ctxBusinessId(ctx), id, input.status);
           // Phase 5: a job that just completed triggers the review request.
-          if (input.status === "completed") await db.requestReviewForJob(ctxBusinessId(ctx), id);
+          // Phase 10D: it also moves the lead behind the job to "completed".
+          if (input.status === "completed") {
+            await db.requestReviewForJob(ctxBusinessId(ctx), id);
+            await pipeline.onJobCompleted(ctxBusinessId(ctx), id);
+          }
         }
 
         return result;
@@ -2471,7 +2491,11 @@ export const appRouter = router({
     convert: adminProcedure.input(z.object({ id: z.number() })).mutation(async ({ ctx, input }) => {
       const current = await getEstimateOrThrow(ctxBusinessId(ctx), input.id);
       assertEstimateTransition(current.status as EstimateStatus, "converted");
-      return db.convertEstimate(ctxBusinessId(ctx), input.id);
+      const result = await db.convertEstimate(ctxBusinessId(ctx), input.id);
+      // Phase 10D — a job created from an estimate moves the lead
+      // behind it to "contract" (best-effort, never fatal).
+      await pipeline.onJobCreated(ctxBusinessId(ctx), result.serviceRequestId);
+      return result;
     }),
 
     // Unanswered (sent/viewed, no response) estimates with age in days,

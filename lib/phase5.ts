@@ -93,13 +93,16 @@ export function segmentLabel(segment: string | null | undefined): string {
 export type Lead = RouterOutputs["leads"]["list"][number];
 export type LeadStatus = Lead["status"];
 
-export const LEAD_STATUSES: readonly LeadStatus[] = ["new", "contacted", "quoted", "won", "lost"];
+export const LEAD_STATUSES: readonly LeadStatus[] = ["new", "contacted", "quoted", "bid", "contract", "won", "completed", "lost"];
 
 export const LEAD_STATUS_LABELS: Record<LeadStatus, string> = {
   new: "New",
   contacted: "Contacted",
   quoted: "Quoted",
+  bid: "Bid",
+  contract: "Contract",
   won: "Won",
+  completed: "Completed",
   lost: "Lost",
 };
 

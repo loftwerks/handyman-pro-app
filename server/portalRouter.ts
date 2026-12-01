@@ -10,6 +10,7 @@ import type { TrpcContext } from "./_core/context";
 import type { Client, Estimate } from "../drizzle/schema";
 import * as db from "./db";
 import * as portalDb from "./portalDb";
+import * as pipeline from "./pipeline";
 import { createCheckoutSessionForInvoice } from "./stripe";
 import { ctxBusinessId } from "./tenancy";
 
@@ -569,6 +570,9 @@ export const portalRouter = router({
       if (!updated) {
         throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Could not approve estimate" });
       }
+      // Phase 10D — an approved estimate moves the lead behind it to
+      // "contract" (best-effort, never fatal to the approval).
+      await pipeline.onEstimateApproved(pb(ctx), estimate.id);
       return toPortalEstimate(updated);
     }),
 

@@ -17,7 +17,7 @@
  * successful probe (liveVerifiedAt).
  */
 
-export type IntegrationKey = "quickbooks" | "google_calendar" | "twilio" | "sendgrid" | "google_maps";
+export type IntegrationKey = "quickbooks" | "google_calendar" | "twilio" | "sendgrid" | "google_maps" | "google_business";
 
 export const INTEGRATION_KEYS: IntegrationKey[] = [
   "quickbooks",
@@ -25,6 +25,7 @@ export const INTEGRATION_KEYS: IntegrationKey[] = [
   "twilio",
   "sendgrid",
   "google_maps",
+  "google_business",
 ];
 
 export type IntegrationStatusValue = "not_configured" | "configured" | "error";
@@ -36,6 +37,10 @@ export const INTEGRATION_REQUIRED_ENV: Record<IntegrationKey, string[]> = {
   twilio: ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_FROM_NUMBER"],
   sendgrid: ["SENDGRID_API_KEY", "SENDGRID_FROM_EMAIL"],
   google_maps: ["GOOGLE_MAPS_API_KEY"],
+  // Phase 10D — Google Business Profile. CLIENT_ID / CLIENT_SECRET
+  // follow the Phase 7 naming convention; LOCATION_ID names the
+  // Business Profile location the listing belongs to.
+  google_business: ["GOOGLE_BUSINESS_CLIENT_ID", "GOOGLE_BUSINESS_CLIENT_SECRET", "GOOGLE_BUSINESS_LOCATION_ID"],
 };
 
 export const INTEGRATION_OPTIONAL_ENV: Record<IntegrationKey, string[]> = {
@@ -44,6 +49,7 @@ export const INTEGRATION_OPTIONAL_ENV: Record<IntegrationKey, string[]> = {
   twilio: [],
   sendgrid: ["SENDGRID_FROM_NAME"],
   google_maps: [],
+  google_business: ["GOOGLE_BUSINESS_REDIRECT_URI"],
 };
 
 export interface EnvConfig {
@@ -68,6 +74,7 @@ export function getAllEnvConfigs(env: NodeJS.ProcessEnv = process.env): Record<I
     twilio: getEnvConfig("twilio", env),
     sendgrid: getEnvConfig("sendgrid", env),
     google_maps: getEnvConfig("google_maps", env),
+    google_business: getEnvConfig("google_business", env),
   };
 }
 

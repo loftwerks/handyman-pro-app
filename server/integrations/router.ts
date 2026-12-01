@@ -27,6 +27,7 @@ import { getEnvConfig, INTEGRATION_KEYS, type IntegrationKey } from "./config";
 import {
   getAllIntegrationStatuses,
   getIntegrationStatus,
+  getGoogleBusinessListingCheck,
   testConnection,
   updateIntegrationSettings,
   getQuickBooksAuthUrl,
@@ -41,7 +42,7 @@ import { geocodeAddress } from "./maps";
 import { sendEmail } from "./sendgrid";
 import { sendSms } from "./twilio";
 
-const integrationKeySchema = z.enum(["quickbooks", "google_calendar", "twilio", "sendgrid", "google_maps"]);
+const integrationKeySchema = z.enum(INTEGRATION_KEYS as [IntegrationKey, ...IntegrationKey[]]);
 
 const settingsInput = z.object({
   enabled: z.boolean().optional(),
@@ -65,8 +66,17 @@ export const integrationsRouter = router({
     .input(z.object({ integration: integrationKeySchema }))
     .query(({ ctx, input }) => getIntegrationStatus(ctxBusinessId(ctx), input.integration)),
 
-  /** Status of all five integrations (admin). */
+  /** Status of all six integrations (admin). */
   statusAll: adminProcedure.query(({ ctx }) => getAllIntegrationStatuses(ctxBusinessId(ctx))),
+
+  /**
+   * Google Business listing-sync check (admin, Phase 10D): a
+   * deterministic dry-run reporting what HandyPro would publish to the
+   * Google listing (name, address, phone, hours, services, photos).
+   * Refuses honestly with not_configured when unconfigured; posts
+   * nothing, ever.
+   */
+  googleBusinessListing: adminProcedure.query(({ ctx }) => getGoogleBusinessListingCheck(ctxBusinessId(ctx))),
 
   /** Run the real live probe for one integration (admin). Persists the probe result. */
   testConnection: adminProcedure
@@ -123,7 +133,7 @@ export const integrationsRouter = router({
 
   /** Remove the stored OAuth tokens for an integration (admin). Env credentials are untouched. */
   disconnect: adminProcedure
-    .input(z.object({ integration: z.enum(["quickbooks", "google_calendar"]) }))
+    .input(z.object({ integration: z.enum(["quickbooks", "google_calendar", "google_business"]) }))
     .mutation(async ({ ctx, input }) => {
       await disconnectIntegration(ctxBusinessId(ctx), input.integration);
       return { disconnected: true, integration: input.integration };

@@ -691,7 +691,12 @@ export async function completeCall(
         email: null,
         phone: updated.callerNumber,
         serviceCategoryId: null,
-        message: updated.summary ?? null,
+        // Phase 10D — every lead carries a note of how it arrived: the
+        // call summary when one was recorded, otherwise an explicit
+        // arrival note (never a bare null message).
+        message:
+          updated.summary ??
+          `Inbound phone call from ${updated.callerNumber} (${updated.classification}) — no summary recorded.`,
         preferredDate: null,
         preferredTimeWindow: null,
         status: "new",

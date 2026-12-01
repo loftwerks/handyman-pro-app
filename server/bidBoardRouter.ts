@@ -7,10 +7,11 @@
  *   exists; liveVerified only after a real successful pull).
  * - `bidBoard`: opportunities — list (filtered, due-date sorted), get,
  *   manual create (screening applied on create), update (status
- *   transitions incl. 'bid'/'won'/'lost'; pipeline wiring to leads is
- *   10D's job — update returns the opp only), screen (re-run screening
- *   for one opp), pullNow (admin; one source, honest not_configured
- *   when no key), deadlines (due within N days).
+ *   transitions incl. 'bid'/'won'/'lost'; a transition into 'bid' or
+ *   'won' wires the pipeline lead — Phase 10D), markBid (explicit
+ *   bid + lead wiring), screen (re-run screening for one opp), pullNow
+ *   (admin; one source, honest not_configured when no key), deadlines
+ *   (due within N days).
  * - `bidProfile`: the business's bidding profile (admin for update).
  *
  * Scoping (Phase 8 rules): every business procedure uses
@@ -23,6 +24,7 @@ import { TRPCError } from "@trpc/server";
 import { adminProcedure, protectedProcedure, router } from "./_core/trpc";
 import { ctxBusinessId } from "./tenancy";
 import * as bidBoard from "./bidBoard";
+import * as pipeline from "./pipeline";
 import { BID_OPPORTUNITY_STATUSES, BID_SOURCE_KINDS } from "../drizzle/schema";
 
 async function getSourceOrThrow(businessId: number, id: number) {
@@ -183,7 +185,10 @@ export const bidBoardRouter = router({
    * Status transitions incl. 'bid' / 'won' / 'lost'. Field edits are
    * allowed alongside the transition; screening is NOT re-run here
    * (use `screen` for that) so a pipeline move never flips an opp
-   * back to screened_out. Pipeline wiring to leads is 10D's job.
+   * back to screened_out. Pipeline wiring (Phase 10D): a transition
+   * INTO 'bid' creates/links the bid lead (stage 'bid'); a transition
+   * INTO 'won' moves that lead to 'contract'. The wiring is
+   * best-effort — a pipeline failure never fails the status update.
    */
   update: protectedProcedure
     .input(
@@ -211,10 +216,48 @@ export const bidBoardRouter = router({
     )
     .mutation(async ({ ctx, input }) => {
       const businessId = ctxBusinessId(ctx);
-      await getOpportunityOrThrow(businessId, input.id);
+      const before = await getOpportunityOrThrow(businessId, input.id);
       const { id, ...data } = input;
       await bidBoard.updateBidOpportunity(businessId, id, data);
-      return getOpportunityOrThrow(businessId, id);
+      const updated = await getOpportunityOrThrow(businessId, id);
+      // Phase 10D pipeline wiring — only on a real status change into
+      // a tracked state, and never fatal to the update itself.
+      if (input.status && input.status !== before.status) {
+        try {
+          if (input.status === "bid") {
+            await pipeline.applyPipelineEventForOpportunity(businessId, id, "opportunity_tracked");
+          } else if (input.status === "won") {
+            await pipeline.applyPipelineEventForOpportunity(businessId, id, "opportunity_won");
+          }
+        } catch (error) {
+          console.warn(`[BidBoard] Pipeline wiring failed for opportunity ${id}:`, error);
+        }
+      }
+      return updated;
+    }),
+
+  /**
+   * Phase 10D — mark one opportunity as being bid on, and create/link
+   * its pipeline lead in the same call. Returns the opportunity plus
+   * the lead (and whether the lead was just created). Idempotent: a
+   * second call returns the same lead, never a duplicate.
+   */
+  markBid: protectedProcedure
+    .input(z.object({ id: z.number().int().positive() }))
+    .mutation(async ({ ctx, input }) => {
+      const businessId = ctxBusinessId(ctx);
+      const before = await getOpportunityOrThrow(businessId, input.id);
+      if (before.status !== "bid") {
+        await bidBoard.updateBidOpportunity(businessId, input.id, { status: "bid" });
+      }
+      const opportunity = await getOpportunityOrThrow(businessId, input.id);
+      try {
+        const { lead, created } = await pipeline.ensureBidLead(businessId, input.id);
+        return { opportunity, lead, leadCreated: created };
+      } catch (error) {
+        console.warn(`[BidBoard] markBid lead wiring failed for opportunity ${input.id}:`, error);
+        return { opportunity, lead: null, leadCreated: false };
+      }
     }),
 
   /** Re-run screening for one opportunity (screening stages only). */

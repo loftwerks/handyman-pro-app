@@ -14,6 +14,7 @@
 import * as db from "../db";
 import {
   getEnvConfig,
+  INTEGRATION_KEYS,
   quickBooksEnvironment,
   type IntegrationKey,
   type IntegrationStatusValue,
@@ -47,6 +48,7 @@ import {
 } from "./googleCalendar";
 import { sendGridProbeScopes } from "./sendgrid";
 import { twilioProbeAccount } from "./twilio";
+import { getGoogleBusinessStatus, probeGoogleBusiness } from "./googleBusiness";
 import { geocodeAddress, distanceMatrix, orderStopsByMatrix, totalRouteSeconds, type RouteStopInput } from "./maps";
 import type { FetchFn } from "./quickbooks";
 import { dayWindowInZone } from "../scheduling";
@@ -96,9 +98,10 @@ export async function getIntegrationStatus(
   const env = envOf(opts);
   const cfg = getEnvConfig(integration, env);
   const settings = await db.getIntegrationSettings(businessId, integration);
-  const token = integration === "quickbooks" || integration === "google_calendar"
-    ? await db.getIntegrationToken(businessId, integration)
-    : null;
+  const token =
+    integration === "quickbooks" || integration === "google_calendar" || integration === "google_business"
+      ? await db.getIntegrationToken(businessId, integration)
+      : null;
   let status: IntegrationStatusValue = "not_configured";
   if (cfg.configured) {
     status = settings?.lastTestStatus === "failed" ? "error" : "configured";
@@ -126,9 +129,8 @@ export async function getIntegrationStatus(
 }
 
 export async function getAllIntegrationStatuses(businessId: number, opts?: ServiceOptions): Promise<IntegrationStatus[]> {
-  const keys: IntegrationKey[] = ["quickbooks", "google_calendar", "twilio", "sendgrid", "google_maps"];
   const out: IntegrationStatus[] = [];
-  for (const key of keys) out.push(await getIntegrationStatus(businessId, key, opts));
+  for (const key of INTEGRATION_KEYS) out.push(await getIntegrationStatus(businessId, key, opts));
   return out;
 }
 
@@ -233,6 +235,12 @@ export async function testConnection(
       });
       if (!result) throw new Error("Google Maps probe address returned no results.");
       detail = `Google Maps geocoding works (probe: ${result.formattedAddress}).`;
+    } else if (integration === "google_business") {
+      const token = await getValidGoogleBusinessToken(businessId, opts);
+      const locationId = env.GOOGLE_BUSINESS_LOCATION_ID as string;
+      const probe = await probeGoogleBusiness({ accessToken: token.accessToken, locationId, fetchImpl });
+      if (!probe.ok) throw new Error(probe.message ?? "Google Business probe failed.");
+      detail = `Google Business location reachable (${locationId}).`;
     } else if (integration === "quickbooks") {
       const token = await getValidQuickBooksToken(businessId, opts);
       const company = await qbProbeCompany({ ...token, fetchImpl, env });
@@ -387,8 +395,158 @@ export async function getValidGoogleToken(businessId: number, opts?: ServiceOpti
   return { accessToken: stored.accessToken };
 }
 
-export async function disconnectIntegration(businessId: number, integration: "quickbooks" | "google_calendar"): Promise<void> {
+export async function disconnectIntegration(businessId: number, integration: "quickbooks" | "google_calendar" | "google_business"): Promise<void> {
   await db.deleteIntegrationToken(businessId, integration);
+}
+
+// ---------------------------------------------------------------------------
+// Google Business Profile: valid token + listing-sync check (Phase 10D)
+// ---------------------------------------------------------------------------
+
+/** Valid Google Business access token (refreshing when expired). Throws oauth_not_completed / not_configured. */
+export async function getValidGoogleBusinessToken(businessId: number, opts?: ServiceOptions): Promise<{ accessToken: string }> {
+  const env = envOf(opts);
+  const fetchImpl = opts?.fetchImpl ?? fetch;
+  const cfg = getEnvConfig("google_business", env);
+  if (!cfg.configured) throw new Error(`not_configured: missing ${cfg.missingEnvVars.join(", ")}`);
+  const stored = await db.getIntegrationToken(businessId, "google_business");
+  if (!stored) throw new Error("oauth_not_completed: Google Business OAuth has not been completed — connect Google Business first.");
+  const expired = !stored.expiresAt || stored.expiresAt.getTime() - Date.now() < 60_000;
+  if (expired && stored.refreshToken) {
+    const fresh = await refreshGoogleToken({
+      refreshToken: stored.refreshToken,
+      clientId: env.GOOGLE_BUSINESS_CLIENT_ID as string,
+      clientSecret: env.GOOGLE_BUSINESS_CLIENT_SECRET as string,
+      fetchImpl,
+    });
+    await db.upsertIntegrationToken(businessId, "google_business", {
+      accessToken: fresh.access_token,
+      refreshToken: fresh.refresh_token ?? stored.refreshToken,
+      tokenType: fresh.token_type,
+      expiresAt: new Date(Date.now() + fresh.expires_in * 1000),
+      scope: fresh.scope ?? stored.scope,
+      realmId: null,
+    });
+    return { accessToken: fresh.access_token };
+  }
+  if (expired) throw new Error("oauth_not_completed: Google Business access token expired and no refresh token is stored — reconnect Google Business.");
+  return { accessToken: stored.accessToken };
+}
+
+export interface GoogleBusinessListingItem {
+  field: string;
+  label: string;
+  /** What HandyPro would publish (null = nothing to publish). */
+  value: string | null;
+  status: "ready" | "missing";
+  note: string | null;
+}
+
+export interface GoogleBusinessListingCheck {
+  ok: boolean;
+  reason?: "not_configured";
+  missingVars?: string[];
+  /** The Business Profile location id from env (null when unconfigured). */
+  locationId: string | null;
+  items: GoogleBusinessListingItem[];
+  readyCount: number;
+  missingCount: number;
+  note: string;
+}
+
+/**
+ * "Keeps the Google listing current" — a DETERMINISTIC dry-run that
+ * reports what HandyPro would publish to the Google Business listing
+ * (name, address, phone, hours, services, photos) from business
+ * settings + service categories + real job photos. It compares nothing
+ * against Google's live listing (no credentials exist to read it) and
+ * posts NOTHING: it only says what is ready and what is missing.
+ * Refuses honestly with not_configured when the env vars are absent.
+ */
+export async function getGoogleBusinessListingCheck(
+  businessId: number,
+  opts?: ServiceOptions,
+): Promise<GoogleBusinessListingCheck> {
+  const env = envOf(opts);
+  const status = getGoogleBusinessStatus(env);
+  const locationId = (env.GOOGLE_BUSINESS_LOCATION_ID as string | undefined) ?? null;
+  if (!status.configured) {
+    return {
+      ok: false,
+      reason: "not_configured",
+      missingVars: status.missingVars,
+      locationId,
+      items: [],
+      readyCount: 0,
+      missingCount: 0,
+      note: "Google Business is not configured — set GOOGLE_BUSINESS_CLIENT_ID, GOOGLE_BUSINESS_CLIENT_SECRET and GOOGLE_BUSINESS_LOCATION_ID in the server environment first. Nothing was checked or posted.",
+    };
+  }
+  const settings = await db.getBusinessSettings(businessId);
+  const categories = (await db.getServiceCategories(businessId)).filter((c) => c.isActive);
+  const photos = await db.getAllJobPhotos(businessId);
+  const hours =
+    settings?.workingHoursStart && settings?.workingHoursEnd
+      ? `${settings.workingHoursStart}–${settings.workingHoursEnd}`
+      : null;
+  const items: GoogleBusinessListingItem[] = [
+    {
+      field: "name",
+      label: "Business name",
+      value: settings?.businessName ?? null,
+      status: settings?.businessName ? "ready" : "missing",
+      note: settings?.businessName ? null : "Set the business name in Settings first.",
+    },
+    {
+      field: "address",
+      label: "Address",
+      value: settings?.address ?? null,
+      status: settings?.address ? "ready" : "missing",
+      note: settings?.address ? null : "Set the business address in Settings first.",
+    },
+    {
+      field: "phone",
+      label: "Phone",
+      value: settings?.phone ?? null,
+      status: settings?.phone ? "ready" : "missing",
+      note: settings?.phone ? null : "Set the business phone in Settings first.",
+    },
+    {
+      field: "hours",
+      label: "Hours",
+      value: hours,
+      status: hours ? "ready" : "missing",
+      note: hours
+        ? "Daily hours as stored in Settings — per-day hours are not stored in HandyPro, so the listing would use one daily range."
+        : "Set working hours in Settings first.",
+    },
+    {
+      field: "services",
+      label: "Services",
+      value: categories.length > 0 ? categories.map((c) => c.name).join(", ") : null,
+      status: categories.length > 0 ? "ready" : "missing",
+      note: categories.length > 0 ? null : "No active service categories — add services first.",
+    },
+    {
+      field: "photos",
+      label: "Photos",
+      value: photos.length > 0 ? `${photos.length} job photo(s) on file` : null,
+      status: photos.length > 0 ? "ready" : "missing",
+      note:
+        photos.length > 0
+          ? "Real job photos only — the listing would use uploaded job photos, never stock images."
+          : "No job photos uploaded yet — upload photos on a job first.",
+    },
+  ];
+  const readyCount = items.filter((i) => i.status === "ready").length;
+  return {
+    ok: true,
+    locationId,
+    items,
+    readyCount,
+    missingCount: items.length - readyCount,
+    note: "Dry-run only — nothing was posted or changed on Google. This reports what HandyPro would publish from its own data; it does not read the live listing (no live read is possible without credentials).",
+  };
 }
 
 // ---------------------------------------------------------------------------
