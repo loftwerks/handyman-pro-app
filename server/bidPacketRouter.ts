@@ -710,7 +710,16 @@ export const bidOutreachRouter = router({
     .mutation(async ({ ctx, input }) => {
       const businessId = ctxBusinessId(ctx);
       const draft = await getDraftOrThrow(businessId, input.id);
-      const result = await bidOutreach.sendOutreach(businessId, input.id);
+      let result: Awaited<ReturnType<typeof bidOutreach.sendOutreach>>;
+      try {
+        result = await bidOutreach.sendOutreach(businessId, input.id);
+      } catch (error) {
+        // e.g. sending a draft that was never approved.
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
       return { draft: await getDraftOrThrow(businessId, input.id), result, statusBeforeSend: draft.status };
     }),
 });

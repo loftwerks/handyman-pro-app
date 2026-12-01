@@ -9,6 +9,7 @@
  */
 import { describe, it, expect } from "vitest";
 import {
+  buildSampleSolicitationText,
   buildSeedData,
   BUSINESS_2,
   EXPECTED_COUNTS,
@@ -117,6 +118,19 @@ describe("buildSeedData invariants", () => {
     expect(data.bidOpportunities.length).toBe(EXPECTED_COUNTS.bidOpportunities);
     expect(EXPECTED_COUNTS.businessBidProfile).toBe(2);
     expect(EXPECTED_COUNTS.bidPullRuns).toBe(0);
+    // Phase 10B (bidding): 1 solicitation document, 3 takeoffs, 3
+    // checklist items, 4 company docs for business 1 + 1 for business
+    // 2, 1 draft bid form + 1 outreach draft + 1 draft packet (the
+    // form/draft/packet rows are built in the runner).
+    expect(data.bidCompanyDocs.length).toBe(4);
+    expect(BUSINESS_2.bidCompanyDocs.length).toBe(1);
+    expect(data.bidCompanyDocs.length + BUSINESS_2.bidCompanyDocs.length).toBe(EXPECTED_COUNTS.companyDocuments);
+    expect(data.bidTakeoffs.length).toBe(EXPECTED_COUNTS.bidTakeoffs);
+    expect(data.bidChecklistItems.length).toBe(EXPECTED_COUNTS.bidChecklistItems);
+    expect(EXPECTED_COUNTS.bidDocuments).toBe(1);
+    expect(EXPECTED_COUNTS.bidForms).toBe(1);
+    expect(EXPECTED_COUNTS.outreachDrafts).toBe(1);
+    expect(EXPECTED_COUNTS.bidPackets).toBe(1);
     // Flow questions: unique keys, choice questions have options, and
     // every referenced price book key exists.
     for (const flow of data.instantQuoteFlows) {
@@ -438,6 +452,55 @@ describe("buildSeedData invariants", () => {
       expect(opp.sourceIndex).toBeGreaterThanOrEqual(0);
       expect(opp.sourceIndex).toBeLessThan(data.bidSources.length);
     }
+  });
+
+  it("seeds Phase 10B bidding: company docs, takeoffs, checklist, solicitation text", () => {
+    // Company docs: insurance cert + W-9 are metadata-only (no file);
+    // past project + reference carry structured metadata.
+    expect(data.bidCompanyDocs.map((d) => d.kind).sort()).toEqual([
+      "insurance_cert",
+      "past_project",
+      "reference",
+      "w9",
+    ]);
+    const insurance = data.bidCompanyDocs.find((d) => d.kind === "insurance_cert");
+    expect(insurance?.metadata?.carrier).toBe("Acme Insurance Co.");
+    const past = data.bidCompanyDocs.find((d) => d.kind === "past_project");
+    expect(past?.metadata?.client).toBe("City of Detroit");
+    expect(past?.metadata?.value).toBe(180000);
+    expect(past?.metadata?.year).toBe(2025);
+    const reference = data.bidCompanyDocs.find((d) => d.kind === "reference");
+    expect(reference?.metadata?.company).toBe("Great Lakes Builders");
+    expect(BUSINESS_2.bidCompanyDocs[0].kind).toBe("insurance_cert");
+    // Takeoffs: one linked to a real price-book item, one explicitly
+    // $0, one quantity-only.
+    const linked = data.bidTakeoffs.find((t) => t.priceBookKey != null);
+    expect(linked?.priceBookKey).toBe("paint-primer");
+    expect(linked?.quantity).toBe(3);
+    expect(linked?.unit).toBe("ea");
+    expect(data.priceBookItems.find((p) => p.key === "paint-primer")?.unitPrice).toBe(185);
+    const zero = data.bidTakeoffs.find((t) => t.unitPrice === 0);
+    expect(zero?.label).toContain("Drywall");
+    const unpriced = data.bidTakeoffs.find((t) => t.unitPrice === null);
+    expect(unpriced?.label).toContain("curb");
+    expect(unpriced?.quantity).toBe(250);
+    expect(unpriced?.unit).toBe("lf");
+    // Checklist: one done, one pending, one blocked.
+    expect(data.bidChecklistItems.map((c) => c.status).sort()).toEqual(["blocked", "done", "pending"]);
+    expect(data.bidChecklistItems.find((c) => c.status === "done")?.title).toBe("Bid bond (5%)");
+    // The solicitation text (built from the opp's real due date)
+    // contains every pattern the generators match.
+    const dueDate = new Date(NOW);
+    dueDate.setDate(dueDate.getDate() + 15);
+    const text = buildSampleSolicitationText(dueDate);
+    expect(text).toContain("Bids due");
+    expect(text).toContain("Bid bond: 5%");
+    expect(text).toContain("Performance bond: 100%");
+    expect(text).toContain("General liability insurance: $1,000,000");
+    expect(text).toContain("non-collusion affidavit");
+    expect(text).toContain("W-9");
+    expect(text).toContain("250 LF");
+    expect(text).toContain("1,200 SF");
   });
 
   it("seeds Phase 3 field ops: time history, checklists, one signature, no photos", () => {

@@ -695,7 +695,8 @@ export function buildChecklistFromSolicitation(
     const bondMatch = /(bid bond|performance bond|payment bond)/i.exec(line);
     if (bondMatch) {
       const pctMatch = /(\d+(?:\.\d+)?)\s*%/.exec(line);
-      const kind = bondMatch[1].toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
+      const kindLower = bondMatch[1].toLowerCase();
+      const kind = kindLower.charAt(0).toUpperCase() + kindLower.slice(1);
       push({
         category: "bond",
         title: pctMatch ? `${kind} (${pctMatch[1]}%)` : `${kind} (percentage not stated)`,
