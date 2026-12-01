@@ -139,6 +139,13 @@ import {
   outboundMessages,
   phoneCalls,
   receptionistSettings,
+  // Phase 10D: CRM automation (social posts + review responses).
+  socialPosts,
+  InsertSocialPost,
+  SocialPost,
+  reviewResponses,
+  InsertReviewResponse,
+  ReviewResponse,
 } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 import {
@@ -2816,6 +2823,18 @@ export async function getJobPhotos(businessId: number, jobId: number): Promise<J
   return db.select().from(jobPhotos).where(and(eq(jobPhotos.businessId, businessId), eq(jobPhotos.jobId, jobId))).orderBy(jobPhotos.createdAt, jobPhotos.id);
 }
 
+/** Phase 10D — every job photo for the business, newest first (Google Business listing check). */
+export async function getAllJobPhotos(businessId: number): Promise<JobPhoto[]> {
+  const db = await getDb();
+  if (!db) return [];
+
+  return db
+    .select()
+    .from(jobPhotos)
+    .where(eq(jobPhotos.businessId, businessId))
+    .orderBy(desc(jobPhotos.createdAt), desc(jobPhotos.id));
+}
+
 export async function getJobPhotoById(businessId: number, id: number) {
   const db = await getDb();
   if (!db) return null;
@@ -3170,6 +3189,32 @@ export async function getLeadByServiceRequestId(businessId: number, serviceReque
   return result.length > 0 ? result[0] : null;
 }
 
+/** Phase 10D — the lead whose estimate this is (pipeline: estimate approved → contract). */
+export async function getLeadByEstimateId(businessId: number, estimateId: number) {
+  const db = await getDb();
+  if (!db) return null;
+
+  const result = await db
+    .select()
+    .from(leads)
+    .where(and(eq(leads.businessId, businessId), eq(leads.estimateId, estimateId)))
+    .limit(1);
+  return result.length > 0 ? result[0] : null;
+}
+
+/** Phase 10D — the lead created from one bid opportunity (one per opportunity per business). */
+export async function getLeadByBidOpportunityId(businessId: number, bidOpportunityId: number) {
+  const db = await getDb();
+  if (!db) return null;
+
+  const result = await db
+    .select()
+    .from(leads)
+    .where(and(eq(leads.businessId, businessId), eq(leads.bidOpportunityId, bidOpportunityId)))
+    .limit(1);
+  return result.length > 0 ? result[0] : null;
+}
+
 export async function createLead(data: InsertLead) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
@@ -3381,12 +3426,134 @@ export async function getReviewByServiceRequestId(businessId: number, serviceReq
   return result.length > 0 ? result[0] : null;
 }
 
+/** Phase 10D — one review by id (review-response drafts). */
+export async function getReviewById(businessId: number, id: number) {
+  const db = await getDb();
+  if (!db) return null;
+
+  const result = await db
+    .select()
+    .from(clientReviews)
+    .where(and(eq(clientReviews.businessId, businessId), eq(clientReviews.id, id)))
+    .limit(1);
+  return result.length > 0 ? result[0] : null;
+}
+
 export async function createClientReview(data: InsertClientReview) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
 
   const result = await db.insert(clientReviews).values(data);
   return result[0].insertId;
+}
+
+// --- Phase 10D: social posts (deterministic drafts from real job photos) ---
+
+export async function getSocialPosts(
+  businessId: number,
+  filters?: { jobId?: number; status?: string },
+): Promise<SocialPost[]> {
+  const db = await getDb();
+  if (!db) return [];
+  const conditions = [eq(socialPosts.businessId, businessId)];
+  if (filters?.jobId != null) conditions.push(eq(socialPosts.jobId, filters.jobId));
+  if (filters?.status) conditions.push(eq(socialPosts.status, filters.status as SocialPost["status"]));
+  return db
+    .select()
+    .from(socialPosts)
+    .where(and(...conditions))
+    .orderBy(desc(socialPosts.createdAt), desc(socialPosts.id));
+}
+
+export async function getSocialPostById(businessId: number, id: number) {
+  const db = await getDb();
+  if (!db) return null;
+  const result = await db
+    .select()
+    .from(socialPosts)
+    .where(and(eq(socialPosts.businessId, businessId), eq(socialPosts.id, id)))
+    .limit(1);
+  return result.length > 0 ? result[0] : null;
+}
+
+export async function createSocialPost(data: InsertSocialPost) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  const result = await db.insert(socialPosts).values(data);
+  return result[0].insertId;
+}
+
+export async function updateSocialPost(businessId: number, id: number, data: Partial<InsertSocialPost>) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  await db
+    .update(socialPosts)
+    .set(data)
+    .where(and(eq(socialPosts.businessId, businessId), eq(socialPosts.id, id)));
+  return getSocialPostById(businessId, id);
+}
+
+/** Posts awaiting the owner: socialPosts in 'scheduled' (drafts are not counted — only scheduled ones wait). */
+export async function countPendingSocialPosts(businessId: number): Promise<number> {
+  const db = await getDb();
+  if (!db) return 0;
+  const rows = await db
+    .select({ count: sql<number>`COUNT(*)` })
+    .from(socialPosts)
+    .where(and(eq(socialPosts.businessId, businessId), eq(socialPosts.status, "scheduled")));
+  return rows[0]?.count ?? 0;
+}
+
+// --- Phase 10D: review responses (deterministic reply drafts) ---
+
+export async function getReviewResponses(
+  businessId: number,
+  filters?: { reviewId?: number; status?: string },
+): Promise<ReviewResponse[]> {
+  const db = await getDb();
+  if (!db) return [];
+  const conditions = [eq(reviewResponses.businessId, businessId)];
+  if (filters?.reviewId != null) conditions.push(eq(reviewResponses.reviewId, filters.reviewId));
+  if (filters?.status) conditions.push(eq(reviewResponses.status, filters.status as ReviewResponse["status"]));
+  return db
+    .select()
+    .from(reviewResponses)
+    .where(and(...conditions))
+    .orderBy(desc(reviewResponses.createdAt), desc(reviewResponses.id));
+}
+
+export async function getReviewResponseById(businessId: number, id: number) {
+  const db = await getDb();
+  if (!db) return null;
+  const result = await db
+    .select()
+    .from(reviewResponses)
+    .where(and(eq(reviewResponses.businessId, businessId), eq(reviewResponses.id, id)))
+    .limit(1);
+  return result.length > 0 ? result[0] : null;
+}
+
+/** The open (draft/approved) response for one review, if any — drafting is idempotent per review. */
+export async function getOpenReviewResponseByReviewId(businessId: number, reviewId: number) {
+  const rows = await getReviewResponses(businessId, { reviewId });
+  return rows.find((r) => r.status === "draft" || r.status === "approved") ?? null;
+}
+
+export async function createReviewResponse(data: InsertReviewResponse) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  const result = await db.insert(reviewResponses).values(data);
+  return result[0].insertId;
+}
+
+export async function updateReviewResponse(businessId: number, id: number, data: Partial<InsertReviewResponse>) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  await db
+    .update(reviewResponses)
+    .set(data)
+    .where(and(eq(reviewResponses.businessId, businessId), eq(reviewResponses.id, id)));
+  return getReviewResponseById(businessId, id);
 }
 
 /**
@@ -4326,6 +4493,11 @@ export async function deleteTenantData(businessId: number): Promise<void> {
     await wipe(phoneCalls);
     await wipe(callerProfiles);
     await wipe(receptionistSettings);
+    // Phase 10D children (FKs to jobs / reviews) — before their parents
+    // below. socialPosts before serviceRequests; reviewResponses before
+    // clientReviews.
+    await wipe(socialPosts);
+    await wipe(reviewResponses);
     // Estimates (FK clientId -> clients, convertedServiceRequestId -> serviceRequests).
     await wipe(estimates);
     // Recurring instances (FK serviceRequestId -> serviceRequests).

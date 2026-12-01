@@ -134,7 +134,10 @@ export const leads = mysqlTable("leads", {
   // Phase 10C — "phone" is the source for leads created by the AI
   // receptionist from an inbound call (receptionist.completeCall).
   // Like instant_quote, a phone lead never completes firstBooking.
-  source: mysqlEnum("source", ["booking", "portal", "manual", "instant_quote", "phone"]).notNull(),
+  // Phase 10D — "bid" is the source for leads created from a bid
+  // board opportunity (pipeline.ensureBidLead). A bid lead never
+  // completes firstBooking either.
+  source: mysqlEnum("source", ["booking", "portal", "manual", "instant_quote", "phone", "bid"]).notNull(),
   name: varchar("name", { length: 255 }).notNull(),
   email: varchar("email", { length: 320 }),
   phone: varchar("phone", { length: 20 }),
@@ -142,10 +145,22 @@ export const leads = mysqlTable("leads", {
   message: text("message"),
   preferredDate: timestamp("preferredDate"),
   preferredTimeWindow: varchar("preferredTimeWindow", { length: 50 }),
-  status: mysqlEnum("status", ["new", "contacted", "quoted", "won", "lost"]).default("new").notNull(),
+  // Phase 10D — the pipeline stages for the bid/contract flow are
+  // expressed on this same enum (no parallel pipeline table):
+  // "bid" = a lead created from a bid opportunity being pursued;
+  // "contract" = the bid was won / an estimate was approved / a job
+  // was created from the bid; "completed" = that job is done. The
+  // forward order is new < contacted < quoted < bid < contract <
+  // won < completed; "lost" is terminal. See server/pipeline.ts.
+  status: mysqlEnum("status", ["new", "contacted", "quoted", "bid", "contract", "won", "completed", "lost"]).default("new").notNull(),
   clientId: int("clientId"),
   serviceRequestId: int("serviceRequestId"),
   estimateId: int("estimateId"),
+  // Phase 10D — the bid opportunity this lead came from (source
+  // "bid" only). One lead per opportunity per business: enforced in
+  // pipeline.ensureBidLead, not by a unique index (a lead may be
+  // unlinked and re-linked by staff action without a DB error).
+  bidOpportunityId: int("bidOpportunityId").references(() => bidOpportunities.id),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
   },
@@ -2085,3 +2100,102 @@ export const callerProfiles = mysqlTable(
 
 export type CallerProfile = typeof callerProfiles.$inferSelect;
 export type InsertCallerProfile = typeof callerProfiles.$inferInsert;
+
+export const SOCIAL_POST_STATUSES = ["draft", "scheduled", "approved", "posted", "declined"] as const;
+export type SocialPostStatus = (typeof SOCIAL_POST_STATUSES)[number];
+
+export const SOCIAL_POST_PLATFORMS = ["facebook", "instagram"] as const;
+export type SocialPostPlatform = (typeof SOCIAL_POST_PLATFORMS)[number];
+
+/**
+ * Phase 10D — social post drafts from real job photos (Phase 3).
+ *
+ * The body is a DETERMINISTIC draft (rules-based, never labelled AI)
+ * built from real job data only — service performed, location, and
+ * before/after photo references by upload key (server/socialPosts.ts).
+ * The client name is NEVER used: no consent/shareable flag exists on
+ * clients (Phase 5/3 store none), so the draft uses service + location
+ * only until Lord decides how consent is captured (see
+ * phase10d-backend-notes.md). No price, testimonial or metric is ever
+ * invented; missing data becomes a named placeholder and the draft is
+ * flagged needsReview (computed, not a column).
+ *
+ * Approval gate (same hard rule as 10C follow-ups): a post may only
+ * move to 'posted' after explicit owner/admin approval AND only when a
+ * posting provider is configured. No provider exists today, so `post`
+ * always refuses honestly with not_configured and the row stays
+ * 'approved'. Nothing is ever actually posted by this code.
+ */
+export const socialPosts = mysqlTable(
+  "socialPosts",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    jobId: int("jobId").notNull().references(() => serviceRequests.id),
+    /** Real Phase 3 photo upload keys referenced by this draft (JSON). */
+    photoKeys: json("photoKeys").$type<string[]>(),
+    body: text("body").notNull(),
+    /** Platforms this draft targets: "facebook" | "instagram" (JSON). */
+    platforms: json("platforms").$type<string[]>(),
+    status: mysqlEnum("status", [...SOCIAL_POST_STATUSES]).default("draft").notNull(),
+    scheduledFor: timestamp("scheduledFor"),
+    approvedByUserId: int("approvedByUserId"),
+    approvedAt: timestamp("approvedAt"),
+    postedAt: timestamp("postedAt"),
+    providerPostId: varchar("providerPostId", { length: 255 }),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [
+    index("socialPosts_businessId_idx").on(table.businessId),
+    index("socialPosts_job_idx").on(table.jobId),
+    index("socialPosts_status_idx").on(table.status),
+  ],
+);
+
+export type SocialPost = typeof socialPosts.$inferSelect;
+export type InsertSocialPost = typeof socialPosts.$inferInsert;
+
+export const REVIEW_RESPONSE_STATUSES = ["draft", "approved", "sent", "declined"] as const;
+export type ReviewResponseStatus = (typeof REVIEW_RESPONSE_STATUSES)[number];
+
+/**
+ * Phase 10D — deterministic reply drafts for client reviews (Phase 5
+ * clientReviews). The body is built from the review's real content
+ * only (rating + feedback + job title): 4–5 stars get a thank-you
+ * draft, 1–3 stars get a courteous "please contact us" draft that
+ * never admits fault for specifics not stated in the review. No
+ * customer name beyond what the review carries, no invented facts.
+ *
+ * Approval gate (same hard rule as 10C): a response may only move to
+ * 'sent' after explicit owner/admin approval AND only via a configured
+ * provider (Google Business reply — no credentials exist), so `send`
+ * always refuses honestly with not_configured and the row stays
+ * 'approved'. Nothing is ever actually sent by this code.
+ */
+export const reviewResponses = mysqlTable(
+  "reviewResponses",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    reviewId: int("reviewId").notNull().references(() => clientReviews.id),
+    clientId: int("clientId").notNull().references(() => clients.id),
+    serviceRequestId: int("serviceRequestId").references(() => serviceRequests.id),
+    body: text("body").notNull(),
+    status: mysqlEnum("status", [...REVIEW_RESPONSE_STATUSES]).default("draft").notNull(),
+    approvedByUserId: int("approvedByUserId"),
+    approvedAt: timestamp("approvedAt"),
+    sentAt: timestamp("sentAt"),
+    providerMessageId: varchar("providerMessageId", { length: 100 }),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [
+    index("reviewResponses_businessId_idx").on(table.businessId),
+    index("reviewResponses_review_idx").on(table.reviewId),
+    index("reviewResponses_status_idx").on(table.status),
+  ],
+);
+
+export type ReviewResponse = typeof reviewResponses.$inferSelect;
+export type InsertReviewResponse = typeof reviewResponses.$inferInsert;

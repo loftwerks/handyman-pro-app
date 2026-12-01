@@ -148,6 +148,13 @@
       "when": 1796142350299,
       "tag": "0020_plain_karma",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "5",
+      "when": 1796146445733,
+      "tag": "0021_first_grey_gargoyle",
+      "breakpoints": true
     }
   ]
 }
