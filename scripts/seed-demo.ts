@@ -160,10 +160,15 @@ const TABLES_TO_CLEAR: { table: any; sqlName: string }[] = [
   { table: outreachDrafts, sqlName: "outreachDrafts" },
   { table: bidDocuments, sqlName: "bidDocuments" },
   { table: companyDocuments, sqlName: "companyDocuments" },
-  { table: bidOpportunities, sqlName: "bidOpportunities" },
   { table: instantQuotes, sqlName: "instantQuotes" },
   { table: estimateDraftSuggestions, sqlName: "estimateDraftSuggestions" },
   { table: measurements, sqlName: "measurements" },
+  // Phase 10D: leads reference bidOpportunities (bidOpportunityId FK,
+  // ON DELETE NO ACTION) and are referenced by instantQuotes (cleared
+  // above) — so leads go here: after instantQuotes, before the
+  // opportunities, estimates, jobs and clients they point at.
+  { table: leads, sqlName: "leads" },
+  { table: bidOpportunities, sqlName: "bidOpportunities" },
   { table: invoiceReceipts, sqlName: "invoiceReceipts" },
   { table: invoiceDeliveries, sqlName: "invoiceDeliveries" },
   { table: stripeWebhookEvents, sqlName: "stripeWebhookEvents" },
@@ -184,7 +189,6 @@ const TABLES_TO_CLEAR: { table: any; sqlName: string }[] = [
   { table: priceBookItems, sqlName: "priceBookItems" },
   { table: clientReviews, sqlName: "clientReviews" },
   { table: clientCommunications, sqlName: "clientCommunications" },
-  { table: leads, sqlName: "leads" },
   { table: clientNotes, sqlName: "clientNotes" },
   { table: clientProperties, sqlName: "clientProperties" },
   { table: serviceRequests, sqlName: "serviceRequests" },
