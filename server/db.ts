@@ -3605,7 +3605,7 @@ export async function updateReviewResponse(businessId: number, id: number, data:
 // every read normalises them back to objects (never a string to the API).
 // ---------------------------------------------------------------------------
 
-function parseJsonObject<T extends Record<string, unknown>>(value: unknown): T | null {
+function parseJsonObject<T>(value: unknown): T | null {
   if (value && typeof value === "object" && !Array.isArray(value)) return value as T;
   if (typeof value === "string" && value.trim() !== "") {
     try {
@@ -3747,7 +3747,7 @@ export async function updateDocumentTemplate(
 }
 
 function normalizeNightlyDigestRow(row: NightlyDigest): NightlyDigest {
-  return { ...row, digest: parseJsonObject(row.digest) ?? null };
+  return { ...row, digest: parseJsonObject<Record<string, unknown>>(row.digest) ?? null };
 }
 
 export async function getNightlyDigestByDate(businessId: number, date: string): Promise<NightlyDigest | null> {
