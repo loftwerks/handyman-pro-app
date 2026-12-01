@@ -77,6 +77,7 @@ import {
   bidTakeoffsRouter,
   companyDocsRouter,
 } from "./bidPacketRouter";
+import { followUpRouter, receptionistRouter } from "./receptionistRouter";
 import { sendEstimateEmail, sendInvoiceEmail } from "./integrations/delivery";
 import { getGoogleCalendarWarnings } from "./integrations/service";
 
@@ -653,6 +654,10 @@ export const appRouter = router({
   companyDocs: companyDocsRouter,
   bidOutreach: bidOutreachRouter,
   bidPackets: bidPacketsRouter,
+  // Phase 10C — AI receptionist (Twilio Voice) + outbound follow-up
+  // behind the owner-approval gate. Backend only.
+  receptionist: receptionistRouter,
+  followUp: followUpRouter,
   auth: router({
     me: publicProcedure.query((opts) => opts.ctx.user),
     login: publicProcedure

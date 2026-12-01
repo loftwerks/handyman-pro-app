@@ -19,6 +19,7 @@
 import * as db from "./db";
 import * as phase9 from "./phase9";
 import { sendClientMessage } from "./integrations/delivery";
+import { buildFollowUpContent, queueFromAutomation } from "./followUp";
 import type { FetchFn } from "./integrations/quickbooks";
 
 export interface AutomationRunOptions {
@@ -83,21 +84,56 @@ async function runUnansweredQuote(
         continue;
       }
       const client = await db.getClientById(businessId, estimate.clientId);
-      const outcome = client?.email
-        ? await sendClientMessage(
-            businessId,
-            {
-              clientId: client.id,
-              channel: "email",
-              subject: `Estimate ${estimate.estimateNumber} — still waiting for your response`,
-              body:
-                `Hi ${client.name},\n\nJust a quick follow-up: estimate ${estimate.estimateNumber} (${estimate.title}) — $${estimate.total} — is still waiting for your response. Reply to this email or log in to the portal to approve, decline or ask for changes.`,
-              relatedType: "estimate",
-              relatedId: estimate.id,
-            },
-            opts,
-          )
-        : { sent: false as const, channel: "email" as const, reason: "no_recipient" as const };
+      if (!client?.email) {
+        // No email on file: nothing to send or queue; the in-app
+        // reminder above is the only follow-up.
+        await logRun(businessId, rule.id, "estimate", estimate.id, "remind", "queued", "Reminder queued on client record — client has no email");
+        counters.queued += 1;
+        acted += 1;
+        continue;
+      }
+      const followUpSubject = `Estimate ${estimate.estimateNumber} — still waiting for your response`;
+      const followUpBody =
+        `Hi ${client.name},\n\nJust a quick follow-up: estimate ${estimate.estimateNumber} (${estimate.title}) — $${estimate.total} — is still waiting for your response. Reply to this email or log in to the portal to approve, decline or ask for changes.`;
+      // Phase 10C: when the approval gate is on, the follow-up is
+      // queued for the owner instead of being sent directly.
+      const approvalQueued = await queueFromAutomation(businessId, {
+        kind: "estimate_followup",
+        clientId: client.id,
+        estimateId: estimate.id,
+        channel: "email",
+        recipientAddress: client.email,
+        subject: followUpSubject,
+        body: followUpBody,
+      });
+      if (approvalQueued.queued) {
+        await logRun(
+          businessId,
+          rule.id,
+          "estimate",
+          estimate.id,
+          "remind",
+          "queued",
+          approvalQueued.deduped
+            ? "Estimate follow-up already awaiting owner approval — nothing sent"
+            : "Estimate follow-up queued for owner approval — nothing sent",
+        );
+        counters.queued += 1;
+        acted += 1;
+        continue;
+      }
+      const outcome = await sendClientMessage(
+        businessId,
+        {
+          clientId: client.id,
+          channel: "email",
+          subject: followUpSubject,
+          body: followUpBody,
+          relatedType: "estimate",
+          relatedId: estimate.id,
+        },
+        opts,
+      );
       acted += 1;
       if (outcome.sent) {
         await logRun(businessId, rule.id, "estimate", estimate.id, "remind", "sent", `Reminder emailed via ${outcome.channel}`);
@@ -146,6 +182,33 @@ async function runReviewRequest(
     try {
       await db.requestReviewForJob(businessId, job.id);
       acted += 1;
+      // Phase 10C: the review_request rule previously sent nothing
+      // outbound (in-app + portal only). When the approval gate is on,
+      // the outbound review request is drafted into the approval queue
+      // instead — the owner approves before anything goes out. The
+      // in-app request above still happens either way.
+      const client = (await db.getClientById(businessId, job.clientId)) ?? null;
+      const businessSettings = await db.getBusinessSettings(businessId);
+      const channel = client?.email ? "email" : client?.phone ? "sms" : null;
+      const recipientAddress = channel === "email" ? client?.email : client?.phone;
+      let queuedForApproval = false;
+      if (channel && recipientAddress) {
+        const content = buildFollowUpContent("review_request", {
+          businessName: businessSettings?.businessName ?? "HandyPro",
+          clientName: client?.name ?? null,
+          jobTitle: job.title,
+        });
+        const queued = await queueFromAutomation(businessId, {
+          kind: "review_request",
+          clientId: job.clientId,
+          serviceRequestId: job.id,
+          channel,
+          recipientAddress,
+          subject: content.subject,
+          body: content.body,
+        });
+        queuedForApproval = queued.queued;
+      }
       await logRun(
         businessId,
         rule.id,
@@ -153,7 +216,9 @@ async function runReviewRequest(
         job.id,
         "request_review",
         "queued",
-        "Review request queued (in-app + portal); no email provider send",
+        queuedForApproval
+          ? "Review request queued for owner approval — nothing sent"
+          : "Review request queued (in-app + portal); no email provider send",
       );
       counters.queued += 1;
     } catch (error) {
@@ -201,18 +266,47 @@ async function runRecurringReminder(
         relatedEntityType: "recurringService",
         relatedEntityId: service.id,
       });
-      const outcome = client?.email
-        ? await sendClientMessage(
-            businessId,
-            { clientId: client.id, channel: "email", subject: title, body: message, relatedType: "recurringService", relatedId: service.id },
-            opts,
-          )
-        : { sent: false as const, channel: "email" as const, reason: "no_recipient" as const };
+      // Phase 10C: when the approval gate is on, the reminder is queued
+      // for the owner instead of being sent directly. (The recurring
+      // service has no serviceRequestId — the service title + date in
+      // the body identify it.)
+      let queuedForApproval = false;
+      if (client?.email) {
+        const queued = await queueFromAutomation(businessId, {
+          kind: "appointment_reminder",
+          clientId: client.id,
+          channel: "email",
+          recipientAddress: client.email,
+          subject: title,
+          body: message,
+        });
+        queuedForApproval = queued.queued;
+      }
+      const outcome = queuedForApproval
+        ? null
+        : client?.email
+          ? await sendClientMessage(
+              businessId,
+              { clientId: client.id, channel: "email", subject: title, body: message, relatedType: "recurringService", relatedId: service.id },
+              opts,
+            )
+          : { sent: false as const, channel: "email" as const, reason: "no_recipient" as const };
       acted += 1;
-      if (outcome.sent) {
+      if (queuedForApproval) {
+        await logRun(
+          businessId,
+          rule.id,
+          "recurringService",
+          service.id,
+          "remind",
+          "queued",
+          "Appointment reminder queued for owner approval — nothing sent",
+        );
+        counters.queued += 1;
+      } else if (outcome && outcome.sent) {
         await logRun(businessId, rule.id, "recurringService", service.id, "remind", "sent", "Recurring-service reminder emailed");
         counters.sent += 1;
-      } else {
+      } else if (outcome) {
         await logRun(
           businessId,
           rule.id,
@@ -338,25 +432,52 @@ async function runWinback(
     if (last !== undefined && last >= cutoff) continue;
     if (await phase9.hasAutomationRunToday(businessId, rule.id, "client", client.id, "winback")) continue;
     try {
-      const outcome = client.email
-        ? await sendClientMessage(
-            businessId,
-            {
-              clientId: client.id,
-              channel: "email",
-              subject: "We miss you — ready for your next project?",
-              body: `Hi ${client.name},\n\nIt's been a while since your last job with us. If something around the house needs attention, reply to this email and we'll get you booked in.`,
-              relatedType: "client",
-              relatedId: client.id,
-            },
-            opts,
-          )
-        : { sent: false as const, channel: "email" as const, reason: "no_recipient" as const };
+      // Phase 10C: when the approval gate is on, the winback check-in
+      // is queued for the owner instead of being sent directly.
+      let queuedForApproval = false;
+      if (client.email) {
+        const queued = await queueFromAutomation(businessId, {
+          kind: "past_customer_checkin",
+          clientId: client.id,
+          channel: "email",
+          recipientAddress: client.email,
+          subject: "We miss you — ready for your next project?",
+          body: `Hi ${client.name},\n\nIt's been a while since your last job with us. If something around the house needs attention, reply to this email and we'll get you booked in.`,
+        });
+        queuedForApproval = queued.queued;
+      }
+      const outcome = queuedForApproval
+        ? null
+        : client.email
+          ? await sendClientMessage(
+              businessId,
+              {
+                clientId: client.id,
+                channel: "email",
+                subject: "We miss you — ready for your next project?",
+                body: `Hi ${client.name},\n\nIt's been a while since your last job with us. If something around the house needs attention, reply to this email and we'll get you booked in.`,
+                relatedType: "client",
+                relatedId: client.id,
+              },
+              opts,
+            )
+          : { sent: false as const, channel: "email" as const, reason: "no_recipient" as const };
       acted += 1;
-      if (outcome.sent) {
+      if (queuedForApproval) {
+        await logRun(
+          businessId,
+          rule.id,
+          "client",
+          client.id,
+          "winback",
+          "queued",
+          "Past-customer check-in queued for owner approval — nothing sent",
+        );
+        counters.queued += 1;
+      } else if (outcome && outcome.sent) {
         await logRun(businessId, rule.id, "client", client.id, "winback", "sent", "Winback email sent");
         counters.sent += 1;
-      } else {
+      } else if (outcome) {
         // Winback is LOG ONLY when no channel is configured: no message
         // is sent and no queued communication is faked on the record.
         // The run row itself is the log.
