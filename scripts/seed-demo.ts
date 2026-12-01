@@ -78,9 +78,11 @@ import {
   receptionistSettings,
   recurringServiceInstances,
   recurringServices,
+  reviewResponses,
   scheduleSlots,
   serviceCategories,
   serviceRequests,
+  socialPosts,
   stripeWebhookEvents,
   technicians,
   invitations,
@@ -93,6 +95,10 @@ import { generateDeterministicSuggestions } from "../server/aiAssist";
 import { computeMeasurement } from "../server/measurements";
 import { screenOpportunity } from "../server/bidBoard";
 import { getBidDocsDir } from "../server/bidDocs";
+import { getUploadsDir } from "../server/jobPhotos";
+import { ensureBidLead } from "../server/pipeline";
+import { draftSocialPost } from "../server/socialPosts";
+import { draftReviewResponse } from "../server/reviewResponses";
 import { assemblePacket, fillFormFromProfile } from "../server/bidForms";
 import { draftOutreach } from "../server/bidOutreach";
 import { completeCall } from "../server/receptionist";
@@ -129,6 +135,10 @@ import {
 // campaignDeliveries -> campaigns/clients, automationRuns -> rules)
 // are cleared before their parents.
 const TABLES_TO_CLEAR: { table: any; sqlName: string }[] = [
+  // Phase 10D children (socialPosts -> serviceRequests;
+  // reviewResponses -> clientReviews) are cleared before their parents.
+  { table: socialPosts, sqlName: "socialPosts" },
+  { table: reviewResponses, sqlName: "reviewResponses" },
   // Phase 10C children (callDetails -> phoneCalls; outboundMessages ->
   // clients/leads/estimates/invoices/serviceRequests; callerProfiles ->
   // clients) are cleared before their parents.
@@ -589,15 +599,17 @@ async function main(): Promise<void> {
       status: "pending_review",
     });
   }
+  let seededReviewId: number | null = null;
   for (const review of data.reviews) {
     const req = data.requests[review.requestIndex];
-    await conn.insert(clientReviews).values({
+    const reviewResult = await conn.insert(clientReviews).values({
       businessId: 1,
       clientId: clientIds[req.clientIndex],
       serviceRequestId: requestIds[review.requestIndex],
       rating: review.rating,
       feedback: review.feedback,
     });
+    if (seededReviewId === null) seededReviewId = reviewResult[0].insertId;
   }
   for (const comm of data.communications) {
     await conn.insert(clientCommunications).values({
@@ -1095,6 +1107,50 @@ async function main(): Promise<void> {
     }
   }
 
+  // --- 9g. Phase 10D: CRM automation + marketing seed.
+  // (a) Two REAL job photos on the completed faucet job (job 1):
+  // before/after files written to disk under uploads/1/job-photos/
+  // (1x1 PNG placeholders — the files exist and serve, the demo has no
+  // real camera photos; the rows reference them by upload key exactly
+  // as a live upload would). (b) A social post draft built with the
+  // REAL draftSocialPost from that job + its photos. (c) A review
+  // response draft built with the REAL draftReviewResponse for the
+  // seeded 5-star review. (d) The bid lead for the Wayne County opp
+  // built with the REAL ensureBidLead (source "bid", stage "bid").
+  // Both drafts stay 'draft' — nothing is ever posted or sent.
+  const faucetJobId = requestIds[0];
+  const onePxPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+    "base64",
+  );
+  await mkdir(getUploadsDir(1), { recursive: true });
+  const seedPhotoKeys = [
+    `${faucetJobId}-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png`,
+    `${faucetJobId}-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png`,
+  ];
+  const seedPhotoStages = ["before", "after"] as const;
+  const seedPhotoCaptions = [
+    "Faucet base leaking into the cabinet below",
+    "New cartridge and supply lines fitted — leak resolved",
+  ];
+  for (let i = 0; i < seedPhotoKeys.length; i++) {
+    await writeFile(path.join(getUploadsDir(1), seedPhotoKeys[i]), onePxPng);
+    await conn.insert(jobPhotos).values({
+      businessId: 1,
+      jobId: faucetJobId,
+      storageKey: seedPhotoKeys[i],
+      url: `/api/uploads/${seedPhotoKeys[i]}`,
+      caption: seedPhotoCaptions[i],
+      stage: seedPhotoStages[i],
+      uploadedBy: ownerUserId,
+    });
+  }
+  await draftSocialPost(1, faucetJobId, ["facebook", "instagram"]);
+  if (seededReviewId !== null) {
+    await draftReviewResponse(1, seededReviewId);
+  }
+  await ensureBidLead(1, wayneOppId);
+
   // --- 10. Client rollups: totalJobs / totalSpent (paid invoices only). ---
   for (let i = 0; i < clientIds.length; i++) {
     const jobCount = data.requests.filter((r) => r.clientIndex === i).length;
@@ -1398,6 +1454,9 @@ async function main(): Promise<void> {
     { label: "callDetails", table: callDetails, sqlName: "callDetails" },
     { label: "callerProfiles", table: callerProfiles, sqlName: "callerProfiles" },
     { label: "outboundMessages", table: outboundMessages, sqlName: "outboundMessages" },
+    // Phase 10D — CRM automation + marketing tables.
+    { label: "socialPosts", table: socialPosts, sqlName: "socialPosts" },
+    { label: "reviewResponses", table: reviewResponses, sqlName: "reviewResponses" },
   ];
   console.log("[seed] Demo data seeded. Row counts:");
   let mismatch = false;
@@ -1431,11 +1490,12 @@ async function main(): Promise<void> {
   }
   console.log(`[seed]   Recurring service ids: ${recurringIds.join(", ")} (weekly lawn care = ${recurringIds[0]})`);
   console.log(`[seed]   Estimate ids: ${estimateIds.join(", ")} (draft/sent/viewed/approved/declined/expired/converted; next number EST-000008)`);
-  console.log(`[seed]   Field ops: ${data.timeEntries.length} time entries, ${data.checklistItems.length} checklist items, ${data.signatures.length} signature(s), 0 photos (upload verified live)`);
+  console.log(`[seed]   Field ops: ${data.timeEntries.length} time entries, ${data.checklistItems.length} checklist items, ${data.signatures.length} signature(s), 2 photos on the completed faucet job (before/after, real files under uploads/1/job-photos/)`);
   console.log(`[seed]   Phase 9: ${data.instantQuoteFlows.length} instant-quote flows, ${data.instantQuotes.length} pending instant quotes, 1 deterministic suggestion on EST-DEMO-0001, ${data.measurements.length} measurement, ${data.automationRules.length} automation rules (all enabled), ${data.campaigns.length} draft campaign, feature flags all enabled for both businesses`);
   console.log(`[seed]   Phase 10A: ${data.bidOpportunities.length} bid opportunities (2 screened_in, 1 screened_out, 1 bid), bid profiles + SAM.gov/manual sources for both businesses, 0 pull runs (pulls happen live)`);
   console.log(`[seed]   Phase 10B: 1 solicitation document + 3 takeoffs + 3 checklist items + 1 draft bid form + 1 outreach draft + 1 draft packet on the Wayne County opp, 4 company docs (b1) + 1 (b2, metadata only)`);
   console.log(`[seed]   Phase 10C: receptionist settings for both businesses (approval gate on), 3 calls (1 emergency Marcus / 1 new-lead phone lead / 1 missed), 5 call details, 2 caller profiles, 4 outbound messages (draft / pending_approval / approved / declined — none sent)`);
+  console.log(`[seed]   Phase 10D: 1 bid lead (Wayne County opp, source bid, stage bid), 2 job photos on the faucet job, 1 social post draft (facebook + instagram, from the real photos), 1 review-response draft (5-star thank-you) — both drafts, nothing posted or sent`);
 }
 
 // Run only when invoked directly (`pnpm seed` / `tsx scripts/seed-demo.ts`),

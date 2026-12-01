@@ -90,10 +90,12 @@ describe("buildSeedData invariants", () => {
     // Phase 9 adds 2 instant-quote leads (source instant_quote).
     // Phase 10C adds 1 phone lead (source phone, created by the runner
     // via completeCall) + 1 communication (emergency call logged on
-    // Marcus by the runner via completeCall).
+    // Marcus by the runner via completeCall). Phase 10D adds 1 bid lead
+    // (source bid, stage bid, created by the runner via ensureBidLead
+    // for the Wayne County opp).
     expect(data.clientProperties.length).toBe(EXPECTED_COUNTS.clientProperties);
     expect(data.clientNotes.length).toBe(EXPECTED_COUNTS.clientNotes);
-    expect(data.leads.length + data.instantQuoteLeads.length + 1).toBe(EXPECTED_COUNTS.leads);
+    expect(data.leads.length + data.instantQuoteLeads.length + 2).toBe(EXPECTED_COUNTS.leads);
     expect(data.reviews.length).toBe(EXPECTED_COUNTS.clientReviews);
     expect(data.communications.length + 1).toBe(EXPECTED_COUNTS.clientCommunications);
     // Phase 9 (differentiation): 4 flows, 2 pending quotes, 5 rules
@@ -161,6 +163,13 @@ describe("buildSeedData invariants", () => {
     ]);
     expect(EXPECTED_COUNTS.receptionistSettings).toBe(2);
     expect(EXPECTED_COUNTS.callerProfiles).toBe(2);
+    // Phase 10D (CRM automation + marketing): 2 real job photos on the
+    // completed faucet job (before/after), 1 social post draft from
+    // those photos, 1 review-response draft for the seeded 5-star
+    // review, 1 bid lead (counted in the leads line above).
+    expect(EXPECTED_COUNTS.jobPhotos).toBe(2);
+    expect(EXPECTED_COUNTS.socialPosts).toBe(1);
+    expect(EXPECTED_COUNTS.reviewResponses).toBe(1);
     // Flow questions: unique keys, choice questions have options, and
     // every referenced price book key exists.
     for (const flow of data.instantQuoteFlows) {

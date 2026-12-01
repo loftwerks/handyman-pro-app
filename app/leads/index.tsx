@@ -30,7 +30,10 @@ function StatusPill({ status }: { status: LeadStatus }) {
     new: colors.warning,
     contacted: colors.primary,
     quoted: colors.primary,
+    bid: colors.primary,
+    contract: colors.primary,
     won: colors.success,
+    completed: colors.success,
     lost: colors.error,
   };
   const color = statusColors[status] || colors.muted;

@@ -50,16 +50,17 @@ export const EXPECTED_COUNTS = {
   estimates: 8,
   estimateTemplates: 3,
   counters: 4, // per-business `estimate` + `invoice` counter rows (Phase 5/8)
-  // Phase 3 field operations (no seeded photos — upload is verified live)
+  // Phase 3 field operations (2 seeded photos on the completed faucet
+  // job — before/after, real files under uploads/1/job-photos/)
   jobTimeEntries: 5,
   jobChecklistItems: 9,
-  jobPhotos: 0,
+  jobPhotos: 2,
   jobSignatures: 1,
   // Phase 5 (CRM): 2 properties for Marcus (home + rental), 1 note,
   // 2 leads (1 new booking, 1 quoted), 1 review, 3 communications.
   clientProperties: 2,
   clientNotes: 1,
-  leads: 5, // 2 Phase 5 leads + 2 Phase 9 instant-quote leads (source instant_quote) + 1 Phase 10C phone lead (source phone, created by the runner via completeCall)
+  leads: 6, // 2 Phase 5 leads + 2 Phase 9 instant-quote leads (source instant_quote) + 1 Phase 10C phone lead (source phone, created by the runner via completeCall) + 1 Phase 10D bid lead (source bid, stage bid, created by the runner via ensureBidLead for the Wayne County opp)
   clientReviews: 1,
   clientCommunications: 4, // 3 seeded + 1 Phase 10C (emergency call logged on Marcus by the runner via completeCall)
   // Phase 6 (price book + job costing): 19 price book items across
@@ -110,6 +111,12 @@ export const EXPECTED_COUNTS = {
   callDetails: 5,
   callerProfiles: 2,
   outboundMessages: 4,
+  // Phase 10D (CRM automation + marketing): 1 social post draft from
+  // the completed faucet job's real before/after photos, 1
+  // review-response draft for the seeded 5-star review. Both stay
+  // 'draft' — nothing is ever posted or sent.
+  socialPosts: 1,
+  reviewResponses: 1,
 } as const;
 
 export const ESTIMATE_STATUSES = ["draft", "sent", "viewed", "approved", "declined", "expired", "converted"] as const;
