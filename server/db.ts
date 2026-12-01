@@ -150,6 +150,7 @@ import {
   jobDocuments,
   InsertJobDocument,
   JobDocument,
+  JobDocumentContent,
   documentTemplates,
   InsertDocumentTemplate,
   DocumentTemplate,
@@ -3618,7 +3619,7 @@ function parseJsonObject<T extends Record<string, unknown>>(value: unknown): T |
 }
 
 function normalizeJobDocumentRow(row: JobDocument): JobDocument {
-  return { ...row, content: parseJsonObject(row.content) ?? null };
+  return { ...row, content: parseJsonObject<JobDocumentContent>(row.content) ?? null };
 }
 
 export async function getJobDocuments(

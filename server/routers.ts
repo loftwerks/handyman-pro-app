@@ -80,6 +80,12 @@ import {
 import { followUpRouter, receptionistRouter } from "./receptionistRouter";
 import { pipelineRouter } from "./pipelineRouter";
 import { reviewResponsesRouter, socialPostsRouter } from "./socialRouters";
+import {
+  documentTemplatesRouter,
+  jobDocumentsRouter,
+  jobFoldersRouter,
+  nightlyDigestRouter,
+} from "./phase10eRouters";
 import * as pipeline from "./pipeline";
 import { sendEstimateEmail, sendInvoiceEmail } from "./integrations/delivery";
 import { getGoogleCalendarWarnings } from "./integrations/service";
@@ -667,6 +673,13 @@ export const appRouter = router({
   pipeline: pipelineRouter,
   socialPosts: socialPostsRouter,
   reviewResponses: reviewResponsesRouter,
+  // Phase 10E — paperwork (job documents + templates, approval-gated
+  // send/sign), job folders (read aggregation), nightly digest
+  // (generation only — scheduling is the coordinator's job).
+  jobDocuments: jobDocumentsRouter,
+  documentTemplates: documentTemplatesRouter,
+  jobFolders: jobFoldersRouter,
+  nightlyDigest: nightlyDigestRouter,
   auth: router({
     me: publicProcedure.query((opts) => opts.ctx.user),
     login: publicProcedure

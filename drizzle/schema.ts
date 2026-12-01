@@ -1,4 +1,4 @@
-import { int, mysqlEnum, mysqlTable, text, timestamp, varchar, decimal, boolean, json, uniqueIndex, index, primaryKey } from "drizzle-orm/mysql-core";
+import { int, mysqlEnum, mysqlTable, text, timestamp, varchar, decimal, boolean, json, uniqueIndex, index, primaryKey, type AnyMySqlColumn } from "drizzle-orm/mysql-core";
 
 /**
  * Core user table backing auth flow.
@@ -2255,7 +2255,7 @@ export const jobDocuments = mysqlTable(
     /** Per job+kind sequence (change orders increment; others stay 1 unless regenerated). */
     version: int("version").default(1).notNull(),
     /** Previous change order for the same job this row supersedes (null otherwise). */
-    supersedesId: int("supersedesId").references(() => jobDocuments.id),
+    supersedesId: int("supersedesId").references((): AnyMySqlColumn => jobDocuments.id),
     createdByUserId: int("createdByUserId"),
     approvedByUserId: int("approvedByUserId"),
     approvedAt: timestamp("approvedAt"),
