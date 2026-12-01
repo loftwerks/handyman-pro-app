@@ -41,6 +41,7 @@ const SCRATCH_TITLE_PREFIXES = [
   "Roof tear-off ",
   "Rescreen me ",
   "Ingest dedupe ",
+  "Manual dedupe ",
 ];
 
 function makeStaffCtx(businessId: number, role: "owner" | "admin" | "office" = "owner") {
@@ -257,6 +258,35 @@ describe.skipIf(!hasDb)("phase10a — live (real db)", () => {
     scratchOppIds.push(excluded.id);
     expect(excluded.status).toBe("screened_out");
     expect(excluded.screeningNotes).toContain("asbestos abatement");
+  });
+
+  it("manual create dedupes: a second identical submit returns the existing row (QA D1)", async () => {
+    const input = {
+      title: `Manual dedupe ${RUN_ID}`,
+      agency: "City of Detroit",
+      location: "Detroit, MI",
+      state: "MI",
+      description: "Roofing work.",
+      primeOrSub: "prime" as const,
+      bidDueAt: daysFromNow(10),
+      estimatedValue: 70000,
+      bondingRequired: false,
+      licenseRequired: "Residential builder",
+    };
+    const first = await callerB1.bidBoard.createOpportunity(input);
+    scratchOppIds.push(first.id);
+    expect(first.status).toBe("screened_in");
+
+    // Identical second submit (a fresh date object for the same due
+    // instant) returns the same row instead of creating a duplicate.
+    const second = await callerB1.bidBoard.createOpportunity({ ...input, bidDueAt: daysFromNow(10) });
+    expect(second.id).toBe(first.id);
+    expect(second.status).toBe(first.status);
+
+    // And no duplicate row exists in the business.
+    const matching = (await callerB1.bidBoard.list({})).filter((o) => o.title === input.title);
+    expect(matching.length).toBe(1);
+    expect(matching[0].id).toBe(first.id);
   });
 
   it("ingest dedupes by (sourceId + url) and by (title + agency + bidDueAt)", async () => {

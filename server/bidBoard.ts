@@ -286,12 +286,25 @@ export async function insertBidOpportunity(data: InsertBidOpportunity): Promise<
 /**
  * Create one opportunity (manual entry / staff) with screening applied
  * on create: status becomes 'screened_in' or 'screened_out' and the
- * reasons land in screeningNotes. Returns the new id.
+ * reasons land in screeningNotes. Idempotent: a second submit with
+ * the same dedupe key as an existing row (see dedupeKey, shared with
+ * ingestOpportunities) returns the existing row's id instead of
+ * creating a duplicate (QA D1, 2026-12-01 — a double-submitted New
+ * Opportunity form must not create two rows). Returns the new or
+ * existing id.
  */
 export async function createScreenedOpportunity(
   businessId: number,
   data: Omit<InsertBidOpportunity, "businessId" | "status" | "screeningNotes">,
 ): Promise<number> {
+  const duplicate = await findDuplicateBidOpportunity(businessId, {
+    sourceId: data.sourceId ?? null,
+    url: data.url ?? null,
+    title: data.title,
+    agency: data.agency,
+    bidDueAt: data.bidDueAt,
+  });
+  if (duplicate) return duplicate.id;
   const profile = await getBidProfile(businessId);
   const verdict = screenOpportunity(profile, {
     state: data.state,
@@ -446,7 +459,7 @@ export interface IngestResult {
   screenedOut: number;
 }
 
-function dedupeKey(row: { sourceId: number | null; url: string | null; title: string; agency: string; bidDueAt: Date }): string {
+export function dedupeKey(row: { sourceId: number | null; url: string | null; title: string; agency: string; bidDueAt: Date }): string {
   if (row.sourceId != null && row.url) return `url:${row.sourceId}:${row.url}`;
   // Truncate to seconds: MySQL TIMESTAMP stores no fractional seconds,
   // so a DB round-trip drops milliseconds — without this, a re-ingested
@@ -454,6 +467,31 @@ function dedupeKey(row: { sourceId: number | null; url: string | null; title: st
   const due = row.bidDueAt instanceof Date ? row.bidDueAt : new Date(row.bidDueAt);
   const truncated = new Date(Math.floor(due.getTime() / 1000) * 1000);
   return `tad:${row.title.trim().toLowerCase()}|${row.agency.trim().toLowerCase()}|${truncated.toISOString()}`;
+}
+
+/**
+ * Find an existing opportunity in this business with the same dedupe
+ * key as the candidate, or null. Shared by manual create
+ * (createScreenedOpportunity) and, via the identical key, by ingest.
+ */
+export async function findDuplicateBidOpportunity(
+  businessId: number,
+  candidate: { sourceId: number | null; url: string | null; title: string; agency: string; bidDueAt: Date },
+) {
+  const key = dedupeKey(candidate);
+  const existing = await getBidOpportunities(businessId);
+  return (
+    existing.find(
+      (e) =>
+        dedupeKey({
+          sourceId: e.sourceId,
+          url: e.url,
+          title: e.title,
+          agency: e.agency,
+          bidDueAt: e.bidDueAt,
+        }) === key,
+    ) ?? null
+  );
 }
 
 /**

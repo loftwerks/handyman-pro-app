@@ -110,13 +110,13 @@ export default function BidProfileScreen() {
 
   useEffect(() => {
     if (profile && !loaded) {
-      setLicenseTypes((profile.licenseTypes as unknown as string[]) ?? []);
+      setLicenseTypes(profile.licenseTypes ?? []);
       setBondingCapacity(profile.bondingCapacity !== null && profile.bondingCapacity !== undefined ? String(profile.bondingCapacity) : "");
       setBondingSingleLimit(profile.bondingSingleLimit !== null && profile.bondingSingleLimit !== undefined ? String(profile.bondingSingleLimit) : "");
-      setServiceStates((profile.serviceStates as unknown as string[]) ?? []);
+      setServiceStates(profile.serviceStates ?? []);
       setServiceRadiusMiles(profile.serviceRadiusMiles !== null && profile.serviceRadiusMiles !== undefined ? String(profile.serviceRadiusMiles) : "");
-      setKeywords((profile.keywords as unknown as string[]) ?? []);
-      setExcludedKeywords((profile.excludedKeywords as unknown as string[]) ?? []);
+      setKeywords(profile.keywords ?? []);
+      setExcludedKeywords(profile.excludedKeywords ?? []);
       setLoaded(true);
     }
     if (!profile && !isLoading && !loaded) setLoaded(true);

@@ -24,7 +24,7 @@ import {
   mapSamOpportunity,
   probeSamGov,
 } from "../server/integrations/samGov";
-import { screenOpportunity, type BidProfileInput } from "../server/bidBoard";
+import { dedupeKey, screenOpportunity, type BidProfileInput } from "../server/bidBoard";
 import type { BidOpportunity, BidSource, BusinessBidProfile } from "../drizzle/schema";
 
 vi.mock("../server/db", () => {
@@ -339,6 +339,48 @@ describe("screenOpportunity (pure)", () => {
     const a = screenOpportunity(PROFILE, { ...base, state: "OH" });
     const b = screenOpportunity(PROFILE, { ...base, state: "OH" });
     expect(a).toEqual(b);
+  });
+});
+
+describe("dedupeKey (pure — shared by manual create and ingest)", () => {
+  const base = {
+    sourceId: 3 as number | null,
+    url: "https://sam.gov/opp/123" as string | null,
+    title: "Roof Replacement",
+    agency: "City of Detroit",
+    bidDueAt: new Date("2026-12-20T15:00:00.000Z"),
+  };
+
+  it("keys by (sourceId + url) when a url exists", () => {
+    expect(dedupeKey(base)).toBe(dedupeKey({ ...base, title: "Different title", agency: "Other agency" }));
+    expect(dedupeKey(base)).not.toBe(dedupeKey({ ...base, url: "https://sam.gov/opp/456" }));
+    expect(dedupeKey(base)).not.toBe(dedupeKey({ ...base, sourceId: 4 }));
+  });
+
+  it("keys by (title + agency + bidDueAt) when there is no url", () => {
+    const noUrl = { ...base, sourceId: null, url: null };
+    expect(dedupeKey(noUrl)).toBe(dedupeKey({ ...noUrl, sourceId: 9 }));
+    expect(dedupeKey(noUrl)).not.toBe(dedupeKey({ ...noUrl, title: "Other title" }));
+    expect(dedupeKey(noUrl)).not.toBe(dedupeKey({ ...noUrl, agency: "Other agency" }));
+    expect(dedupeKey(noUrl)).not.toBe(dedupeKey({ ...noUrl, bidDueAt: new Date("2026-12-21T15:00:00.000Z") }));
+  });
+
+  it("truncates bidDueAt to whole seconds (MySQL TIMESTAMP drops milliseconds)", () => {
+    const noUrl = { ...base, sourceId: null, url: null };
+    // Same instant after a DB round-trip: milliseconds stripped.
+    expect(dedupeKey(noUrl)).toBe(
+      dedupeKey({ ...noUrl, bidDueAt: new Date("2026-12-20T15:00:00.999Z") }),
+    );
+    expect(dedupeKey(noUrl)).toBe(dedupeKey({ ...noUrl, bidDueAt: new Date("2026-12-20T15:00:00.000Z") }));
+    // A different second is still a different opportunity.
+    expect(dedupeKey(noUrl)).not.toBe(dedupeKey({ ...noUrl, bidDueAt: new Date("2026-12-20T15:00:01.000Z") }));
+  });
+
+  it("normalises title/agency case and whitespace", () => {
+    const noUrl = { ...base, sourceId: null, url: null };
+    expect(dedupeKey(noUrl)).toBe(
+      dedupeKey({ ...noUrl, title: "  ROOF replacement ", agency: "city of detroit" }),
+    );
   });
 });
 
