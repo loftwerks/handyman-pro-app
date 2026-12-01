@@ -26,6 +26,10 @@ import {
   auditLog,
   automationRules,
   automationRuns,
+  bidOpportunities,
+  bidPullRuns,
+  bidSources,
+  businessBidProfile,
   businessFeatureFlags,
   businesses,
   businessSettings,
@@ -73,6 +77,7 @@ import { computeEstimateTotals } from "../server/estimates";
 import { computeIndicativeRange } from "../server/instantQuotes";
 import { generateDeterministicSuggestions } from "../server/aiAssist";
 import { computeMeasurement } from "../server/measurements";
+import { screenOpportunity } from "../server/bidBoard";
 import { FEATURE_FLAG_NAMES } from "../drizzle/schema";
 import { hashPassword } from "../server/_core/passwords";
 import {
@@ -100,6 +105,8 @@ import {
 const TABLES_TO_CLEAR: { table: any; sqlName: string }[] = [
   { table: campaignDeliveries, sqlName: "campaignDeliveries" },
   { table: automationRuns, sqlName: "automationRuns" },
+  { table: bidPullRuns, sqlName: "bidPullRuns" },
+  { table: bidOpportunities, sqlName: "bidOpportunities" },
   { table: instantQuotes, sqlName: "instantQuotes" },
   { table: estimateDraftSuggestions, sqlName: "estimateDraftSuggestions" },
   { table: measurements, sqlName: "measurements" },
@@ -139,6 +146,8 @@ const TABLES_TO_CLEAR: { table: any; sqlName: string }[] = [
   { table: auditLog, sqlName: "auditLog" },
   { table: campaigns, sqlName: "campaigns" },
   { table: automationRules, sqlName: "automationRules" },
+  { table: bidSources, sqlName: "bidSources" },
+  { table: businessBidProfile, sqlName: "businessBidProfile" },
   { table: instantQuoteFlows, sqlName: "instantQuoteFlows" },
   { table: businessFeatureFlags, sqlName: "businessFeatureFlags" },
   { table: businesses, sqlName: "businesses" },
@@ -813,6 +822,63 @@ async function main(): Promise<void> {
     }
   }
 
+  // --- 9d. Phase 10A: bid board — profiles + sources for both
+  // businesses, 4 opportunities for business 1. Every seeded
+  // opportunity is screened with the REAL screenOpportunity function
+  // against the business-1 profile (statuses are computed, never
+  // hand-written), except the pipeline opp, which is screened in and
+  // then moved to 'bid' (forceStatus) to show the pipeline. The
+  // SAM.gov source is seeded enabled with apiKeyConfigured=false —
+  // honest: no SAM_API_KEY exists in server env.
+  await conn.insert(businessBidProfile).values({ businessId: 1, ...data.bidProfile });
+  await conn.insert(businessBidProfile).values({ businessId: business2Id, ...BUSINESS_2.bidProfile });
+  const bidSourceIds: number[] = [];
+  for (const businessId of [1, business2Id]) {
+    for (const source of data.bidSources) {
+      const result = await conn.insert(bidSources).values({
+        businessId,
+        name: source.name,
+        kind: source.kind,
+        baseUrl: source.baseUrl ?? null,
+        apiKeyConfigured: source.kind === "manual",
+        enabled: true,
+      });
+      if (businessId === 1) bidSourceIds.push(result[0].insertId);
+    }
+  }
+  for (const opp of data.bidOpportunities) {
+    const verdict = screenOpportunity(data.bidProfile, {
+      state: opp.state,
+      title: opp.title,
+      description: opp.description,
+      bondingRequired: opp.bondingRequired,
+      estimatedValue: opp.estimatedValue ?? null,
+      licenseRequired: opp.licenseRequired ?? null,
+    });
+    await conn.insert(bidOpportunities).values({
+      businessId: 1,
+      sourceId: bidSourceIds[opp.sourceIndex],
+      title: opp.title,
+      agency: opp.agency,
+      location: opp.location,
+      state: opp.state,
+      serviceArea: opp.serviceArea ?? [],
+      description: opp.description,
+      naicsCode: opp.naicsCode ?? null,
+      setAside: opp.setAside ?? null,
+      primeOrSub: opp.primeOrSub,
+      gcName: opp.gcName ?? null,
+      bidDueAt: atDay(now, opp.dueDayOffset, 17, 0),
+      postedAt: atDay(now, opp.postedDayOffset, 9, 0),
+      estimatedValue: opp.estimatedValue ?? null,
+      bondingRequired: opp.bondingRequired,
+      licenseRequired: opp.licenseRequired ?? null,
+      url: opp.url ?? null,
+      status: opp.forceStatus ?? (verdict.verdict === "in" ? "screened_in" : "screened_out"),
+      screeningNotes: verdict.reasons.length > 0 ? verdict.reasons.join("; ") : null,
+    });
+  }
+
   // --- 10. Client rollups: totalJobs / totalSpent (paid invoices only). ---
   for (let i = 0; i < clientIds.length; i++) {
     const jobCount = data.requests.filter((r) => r.clientIndex === i).length;
@@ -1072,6 +1138,11 @@ async function main(): Promise<void> {
     { label: "automationRuns", table: automationRuns, sqlName: "automationRuns" },
     { label: "campaigns", table: campaigns, sqlName: "campaigns" },
     { label: "campaignDeliveries", table: campaignDeliveries, sqlName: "campaignDeliveries" },
+    // Phase 10A — bid board tables.
+    { label: "businessBidProfile", table: businessBidProfile, sqlName: "businessBidProfile" },
+    { label: "bidSources", table: bidSources, sqlName: "bidSources" },
+    { label: "bidOpportunities", table: bidOpportunities, sqlName: "bidOpportunities" },
+    { label: "bidPullRuns", table: bidPullRuns, sqlName: "bidPullRuns" },
   ];
   console.log("[seed] Demo data seeded. Row counts:");
   let mismatch = false;
@@ -1107,6 +1178,7 @@ async function main(): Promise<void> {
   console.log(`[seed]   Estimate ids: ${estimateIds.join(", ")} (draft/sent/viewed/approved/declined/expired/converted; next number EST-000008)`);
   console.log(`[seed]   Field ops: ${data.timeEntries.length} time entries, ${data.checklistItems.length} checklist items, ${data.signatures.length} signature(s), 0 photos (upload verified live)`);
   console.log(`[seed]   Phase 9: ${data.instantQuoteFlows.length} instant-quote flows, ${data.instantQuotes.length} pending instant quotes, 1 deterministic suggestion on EST-DEMO-0001, ${data.measurements.length} measurement, ${data.automationRules.length} automation rules (all enabled), ${data.campaigns.length} draft campaign, feature flags all enabled for both businesses`);
+  console.log(`[seed]   Phase 10A: ${data.bidOpportunities.length} bid opportunities (2 screened_in, 1 screened_out, 1 bid), bid profiles + SAM.gov/manual sources for both businesses, 0 pull runs (pulls happen live)`);
 }
 
 // Run only when invoked directly (`pnpm seed` / `tsx scripts/seed-demo.ts`),

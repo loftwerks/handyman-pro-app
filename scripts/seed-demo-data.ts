@@ -81,6 +81,15 @@ export const EXPECTED_COUNTS = {
   automationRuns: 0,
   campaigns: 1,
   campaignDeliveries: 0,
+  // Phase 10A (bid board): 1 bidding profile per business, SAM.gov +
+  // manual sources for both businesses, 4 opportunities for b1 (2
+  // screened_in, 1 screened_out, 1 in the pipeline as 'bid').
+  // bidPullRuns starts at 0 — runs are created live by the scheduler
+  // pull / admin pullNow.
+  businessBidProfile: 2,
+  bidSources: 4,
+  bidOpportunities: 4,
+  bidPullRuns: 0,
 } as const;
 
 export const ESTIMATE_STATUSES = ["draft", "sent", "viewed", "approved", "declined", "expired", "converted"] as const;
@@ -470,6 +479,47 @@ export interface SeedData {
     label: string;
     inputs: { lengthFt?: number; widthFt?: number; heightFt?: number; perimeterFt?: number; slopeFactor?: number };
     source: "manual" | "photo" | "satellite";
+  }[];
+  /** Phase 10A (bid board). Bonding limits are whole DOLLARS.
+   * `bidSources` are seeded for BOTH businesses (SAM.gov + manual);
+   * `bidOpportunities` are business 1 only. The runner screens every
+   * seeded opportunity with server/bidBoard.ts screenOpportunity —
+   * statuses are never hand-written, except `forceStatus` on the
+   * pipeline opp (screened in, then moved to 'bid' to show the
+   * pipeline). `sourceIndex` indexes bidSources. */
+  bidProfile: {
+    licenseTypes: string[];
+    bondingCapacity: number;
+    bondingSingleLimit: number;
+    serviceStates: string[];
+    serviceRadiusMiles: number;
+    keywords: string[];
+    excludedKeywords: string[];
+  };
+  bidSources: {
+    name: string;
+    kind: "sam_gov" | "state" | "local" | "gc" | "manual";
+    baseUrl?: string;
+  }[];
+  bidOpportunities: {
+    sourceIndex: number;
+    title: string;
+    agency: string;
+    location: string;
+    state: string;
+    serviceArea?: string[];
+    description: string;
+    naicsCode?: string;
+    setAside?: string;
+    primeOrSub: "prime" | "sub";
+    gcName?: string;
+    dueDayOffset: number;
+    postedDayOffset: number;
+    estimatedValue?: number;
+    bondingRequired: boolean;
+    licenseRequired?: string;
+    url?: string;
+    forceStatus?: "bid";
   }[];
 }
 
@@ -900,6 +950,63 @@ export function buildSeedData(now: Date): SeedData {
       // 24 ft x 16 ft yard -> 80 linear ft of fence.
       { requestIndex: 2, kind: "fence", label: "Back fence run", inputs: { lengthFt: 24, widthFt: 16 }, source: "manual" },
     ],
+    // Phase 10A (bid board). Bonding limits are whole DOLLARS.
+    // The runner screens every seeded opportunity with the real
+    // screenOpportunity function — expected outcomes: opp 1 + 2
+    // screened_in, opp 3 screened_out (OH outside the MI service
+    // area), opp 4 screened in then moved to 'bid' (forceStatus).
+    bidProfile: {
+      licenseTypes: ["residential builder", "commercial builder"],
+      bondingCapacity: 500000,
+      bondingSingleLimit: 250000,
+      serviceStates: ["MI"],
+      serviceRadiusMiles: 100,
+      keywords: ["remodel", "renovation", "roofing", "plumbing"],
+      excludedKeywords: ["asbestos abatement"],
+    },
+    bidSources: [
+      { name: "SAM.gov", kind: "sam_gov", baseUrl: "https://api.sam.gov/opportunities/v2/search" },
+      { name: "Manual entry", kind: "manual" },
+    ],
+    bidOpportunities: [
+      {
+        sourceIndex: 0, title: "City of Detroit — Roof Replacement, Main Library Branch",
+        agency: "City of Detroit", location: "Detroit, MI", state: "MI",
+        serviceArea: ["detroit-metro", "wayne-county"],
+        description: "Roofing replacement and gutter work on the Main Library branch. Tear-off, new membrane and flashing.",
+        naicsCode: "238160", primeOrSub: "prime",
+        dueDayOffset: 10, postedDayOffset: -1,
+        estimatedValue: 120000, bondingRequired: true, licenseRequired: "Residential builder",
+        url: "https://sam.gov/opp/demo-detroit-roof-001",
+      },
+      {
+        sourceIndex: 1, title: "Subcontractor — Plumbing Rough-In, Riverside Apartments",
+        agency: "Great Lakes Builders", location: "Grand Rapids, MI", state: "MI",
+        description: "Plumbing rough-in for a 24-unit apartment build. GC supplies fixtures; sub supplies labour and rough-in materials.",
+        primeOrSub: "sub", gcName: "Great Lakes Builders",
+        dueDayOffset: 5, postedDayOffset: -2,
+        estimatedValue: 85000, bondingRequired: false, licenseRequired: "Commercial builder",
+      },
+      {
+        sourceIndex: 0, title: "Ohio DOT — Rest Area Renovation, I-75",
+        agency: "Ohio Department of Transportation", location: "Toledo, OH", state: "OH",
+        description: "Renovation of rest area facilities including restrooms and roofing repairs.",
+        naicsCode: "236220", primeOrSub: "prime",
+        dueDayOffset: 12, postedDayOffset: -1,
+        estimatedValue: 95000, bondingRequired: false, licenseRequired: "Commercial builder",
+        url: "https://sam.gov/opp/demo-ohio-rest-area-001",
+      },
+      {
+        sourceIndex: 1, title: "Wayne County — Courthouse Lobby Renovation",
+        agency: "Wayne County", location: "Detroit, MI", state: "MI",
+        description: "Lobby renovation including drywall, paint and flooring. Phased work — the building stays open.",
+        naicsCode: "236220", primeOrSub: "prime",
+        dueDayOffset: 15, postedDayOffset: -3,
+        estimatedValue: 180000, bondingRequired: true, licenseRequired: "Commercial builder",
+        url: "https://sam.gov/opp/demo-wayne-courthouse-001",
+        forceStatus: "bid",
+      },
+    ],
   };
 }
 
@@ -997,5 +1104,16 @@ export const BUSINESS_2 = {
     terms: "Net 14.",
     internalNotes: null as string | null,
     customerNotes: null as string | null,
+  },
+  /** Phase 10A (bid board) — trial-appropriate smaller values. Bonding
+   * limits are whole DOLLARS. No seeded opportunities for business 2. */
+  bidProfile: {
+    licenseTypes: ["residential builder"],
+    bondingCapacity: 100000,
+    bondingSingleLimit: 50000,
+    serviceStates: ["MI"],
+    serviceRadiusMiles: 50,
+    keywords: ["remodel", "renovation", "plumbing"],
+    excludedKeywords: ["asbestos abatement"],
   },
 };

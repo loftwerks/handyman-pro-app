@@ -27,6 +27,7 @@ import {
   TAX_RATE_PCT,
 } from "../scripts/seed-demo-data";
 import { computeEstimateTotals } from "../server/estimates";
+import { screenOpportunity } from "../server/bidBoard";
 
 // Fixed reference date: Sunday 2026-11-29 19:44 UTC (= 14:44 EST).
 const NOW = new Date("2026-11-29T19:44:00Z");
@@ -109,6 +110,13 @@ describe("buildSeedData invariants", () => {
     expect(data.campaigns[0].status).toBe("draft");
     expect(data.measurements.length).toBe(EXPECTED_COUNTS.measurements);
     expect(data.measurements[0].kind).toBe("fence");
+    // Phase 10A (bid board): 2 sources seeded per business (SAM.gov +
+    // manual), 4 opportunities for business 1, 1 profile per business,
+    // 0 pull runs (runs are created live).
+    expect(data.bidSources.length * 2).toBe(EXPECTED_COUNTS.bidSources);
+    expect(data.bidOpportunities.length).toBe(EXPECTED_COUNTS.bidOpportunities);
+    expect(EXPECTED_COUNTS.businessBidProfile).toBe(2);
+    expect(EXPECTED_COUNTS.bidPullRuns).toBe(0);
     // Flow questions: unique keys, choice questions have options, and
     // every referenced price book key exists.
     for (const flow of data.instantQuoteFlows) {
@@ -378,6 +386,58 @@ describe("buildSeedData invariants", () => {
     const faucetTotal = Number(invoiceTotals(faucetInv?.items ?? [], TAX_RATE_PCT).total);
     expect(faucetTotal).toBeCloseTo(174.9, 2);
     expect(faucetTotal).toBeLessThan(113.75 + 75);
+  });
+
+  it("seeds Phase 10A bid board: profiles, sources, and screened opportunities", () => {
+    // Business 1 profile is exactly the spec (whole dollars).
+    expect(data.bidProfile).toEqual({
+      licenseTypes: ["residential builder", "commercial builder"],
+      bondingCapacity: 500000,
+      bondingSingleLimit: 250000,
+      serviceStates: ["MI"],
+      serviceRadiusMiles: 100,
+      keywords: ["remodel", "renovation", "roofing", "plumbing"],
+      excludedKeywords: ["asbestos abatement"],
+    });
+    // Business 2 profile is trial-appropriate and smaller.
+    expect(BUSINESS_2.bidProfile.bondingCapacity).toBe(100000);
+    expect(BUSINESS_2.bidProfile.bondingSingleLimit).toBe(50000);
+    expect(BUSINESS_2.bidProfile.serviceRadiusMiles).toBe(50);
+    expect(BUSINESS_2.bidProfile.licenseTypes).toEqual(["residential builder"]);
+    // Sources: SAM.gov + manual, seeded for both businesses.
+    expect(data.bidSources.map((s) => s.kind).sort()).toEqual(["manual", "sam_gov"]);
+    expect(data.bidSources.find((s) => s.kind === "sam_gov")?.baseUrl).toContain("api.sam.gov");
+    // Screening outcomes via the REAL screenOpportunity function —
+    // the runner computes statuses with this same function.
+    const verdicts = data.bidOpportunities.map((opp) =>
+      screenOpportunity(data.bidProfile, {
+        state: opp.state,
+        title: opp.title,
+        description: opp.description,
+        bondingRequired: opp.bondingRequired,
+        estimatedValue: opp.estimatedValue ?? null,
+        licenseRequired: opp.licenseRequired ?? null,
+      }),
+    );
+    expect(verdicts[0].verdict).toBe("in"); // Detroit roof, MI, roofing keyword
+    expect(verdicts[1].verdict).toBe("in"); // GC plumbing sub, MI
+    expect(verdicts[2].verdict).toBe("out"); // Ohio — outside MI service area
+    expect(verdicts[2].reasons.join(" ")).toContain("OH");
+    expect(verdicts[3].verdict).toBe("in"); // Wayne County renovation, bonded $180k < $250k
+    expect(data.bidOpportunities[3].forceStatus).toBe("bid");
+    // Exactly one prime city posting due in 10 days, one GC sub due in
+    // 5 days; all four due in the future relative to NOW.
+    const prime = data.bidOpportunities.find((o) => o.primeOrSub === "prime" && o.dueDayOffset === 10);
+    expect(prime?.agency).toBe("City of Detroit");
+    const sub = data.bidOpportunities.find((o) => o.primeOrSub === "sub");
+    expect(sub?.dueDayOffset).toBe(5);
+    expect(sub?.gcName).toBe("Great Lakes Builders");
+    for (const opp of data.bidOpportunities) {
+      expect(opp.dueDayOffset).toBeGreaterThan(0);
+      expect(opp.postedDayOffset).toBeLessThan(0);
+      expect(opp.sourceIndex).toBeGreaterThanOrEqual(0);
+      expect(opp.sourceIndex).toBeLessThan(data.bidSources.length);
+    }
   });
 
   it("seeds Phase 3 field ops: time history, checklists, one signature, no photos", () => {
