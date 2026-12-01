@@ -90,6 +90,17 @@ export const EXPECTED_COUNTS = {
   bidSources: 4,
   bidOpportunities: 4,
   bidPullRuns: 0,
+  // Phase 10B (bidding): company docs for both businesses (4 b1 + 1
+  // b2), 1 solicitation document + 3 takeoffs + 3 checklist items +
+  // 1 draft bid form + 1 outreach draft + 1 draft packet on the
+  // business-1 'bid' opportunity (Wayne County, opp 4).
+  bidDocuments: 1,
+  bidTakeoffs: 3,
+  bidChecklistItems: 3,
+  bidForms: 1,
+  companyDocuments: 5,
+  outreachDrafts: 1,
+  bidPackets: 1,
 } as const;
 
 export const ESTIMATE_STATUSES = ["draft", "sent", "viewed", "approved", "declined", "expired", "converted"] as const;
@@ -521,6 +532,88 @@ export interface SeedData {
     url?: string;
     forceStatus?: "bid";
   }[];
+  /** Phase 10B (bidding). `bidCompanyDocs` are the business-1 reusable
+   * company documents (insurance cert + W-9 are metadata-only rows —
+   * storageKey null, no real file; see the runner note). `bidTakeoffs`
+   * are on the 'bid' opportunity (Wayne County, opp 4): one linked to
+   * a real price-book item (snapshot price), one explicitly $0
+   * (owner-supplied), one quantity-only (no price yet). The bid form,
+   * outreach draft and packet are built in the runner with the REAL
+   * fill/draft/assemble functions. */
+  bidCompanyDocs: {
+    kind: "license" | "insurance_cert" | "bond_letter" | "w9" | "past_project" | "reference" | "other";
+    title: string;
+    expiresDayOffset?: number;
+    metadata?: Record<string, unknown>;
+  }[];
+  bidTakeoffs: {
+    label: string;
+    quantity: number;
+    unit: "ea" | "lf" | "sf" | "sy" | "cy" | "hr" | "lot";
+    priceBookKey?: string;
+    unitPrice?: number | null;
+    notes?: string;
+  }[];
+  bidChecklistItems: {
+    category: "form" | "certification" | "bond" | "insurance" | "deadline" | "other";
+    title: string;
+    detail: string;
+    status: "pending" | "done" | "na" | "blocked";
+  }[];
+}
+
+/**
+ * Phase 10B — sample solicitation text for the seeded Wayne County
+ * opportunity. Written to disk by the runner as a real .txt bid
+ * document AND pre-filled as the row's extractedText (a .txt
+ * passthrough — exactly what extractText would produce). It is built
+ * from the opportunity's real due date so the deadline the checklist
+ * generator finds always matches the seeded bidDueAt. The text
+ * deliberately contains every pattern the generators match: a bid
+ * deadline (long-form date), bid/performance/payment bonds with
+ * percentages, general liability + workers comp insurance, a
+ * non-collusion affidavit, a bid form, a W-9, an EEO certification,
+ * and takeoff quantities (LF/SF/EA/SY/CY/HR).
+ */
+export function buildSampleSolicitationText(dueDate: Date): string {
+  const longDate = dueDate.toLocaleDateString("en-US", {
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+  });
+  return [
+    "WAYNE COUNTY — COURTHOUSE LOBBY RENOVATION",
+    "Invitation to Bid — Sealed bids will be received by Wayne County.",
+    "",
+    `Bids due ${longDate} at 2:00 PM local time.`,
+    `Submission deadline: ${longDate}, 2:00 PM local time. Late bids will not be accepted.`,
+    "",
+    "BONDING",
+    "Bid bond: 5% of the total bid amount is required with the bid.",
+    "Performance bond: 100% of the contract amount is required from the successful bidder.",
+    "Payment bond: 100% of the contract amount is required from the successful bidder.",
+    "",
+    "INSURANCE",
+    "General liability insurance: $1,000,000 per occurrence / $2,000,000 aggregate.",
+    "Workers compensation insurance is required for all workers on site.",
+    "",
+    "REQUIRED FORMS AND CERTIFICATIONS",
+    "Submit a signed non-collusion affidavit with the bid.",
+    "Form A — Bid Form must be completed in full.",
+    "A current W-9 must be on file.",
+    "EEO certification is required for all bidders.",
+    "",
+    "SCOPE OF WORK — QUANTITIES (for estimating; verify in field):",
+    "- Remove and replace concrete curb: 250 LF",
+    "- Drywall patch and finish, lobby walls: 1,200 SF",
+    "- LED light fixtures, supply and install: 12 EA",
+    "- Carpet tile, lobby: 85 SY",
+    "- Concrete sidewalk replacement: 30 CY",
+    "- General labor, punch-list: 40 HR",
+    "- Paint + primer (White Dove), lobby walls: 3 EA",
+    "",
+    "All work to be completed within 90 calendar days of notice to proceed.",
+  ].join("\n");
 }
 
 export function buildSeedData(now: Date): SeedData {
@@ -1007,6 +1100,95 @@ export function buildSeedData(now: Date): SeedData {
         forceStatus: "bid",
       },
     ],
+    // Phase 10B (bidding) — on the 'bid' opportunity (Wayne County).
+    // Company docs: insurance cert + W-9 are METADATA ONLY (no real
+    // file; the runner stores the note in metadata). No license doc
+    // and no bond letter on file — the seeded packet is therefore an
+    // honest draft with a real missing list.
+    bidCompanyDocs: [
+      {
+        kind: "insurance_cert",
+        title: "General Liability Insurance — Acme Insurance Co.",
+        expiresDayOffset: 365,
+        metadata: {
+          carrier: "Acme Insurance Co.",
+          policyNumber: "GL-2026-DEMO-001",
+          limit: "$1,000,000 per occurrence / $2,000,000 aggregate",
+          note: "Metadata only — no file uploaded in seed",
+        },
+      },
+      {
+        kind: "w9",
+        title: "W-9 — HandyPro Demo Co.",
+        metadata: {
+          businessName: "HandyPro Demo Co.",
+          note: "Metadata only — no file uploaded in seed; no EIN stored, so the W-9 form fill leaves EIN unfilled",
+        },
+      },
+      {
+        kind: "past_project",
+        title: "Past project — Courthouse Lobby, City of Detroit (2025)",
+        metadata: {
+          client: "City of Detroit",
+          value: 180000,
+          year: 2025,
+          description: "Lobby renovation including drywall, paint and flooring, phased while the building stayed open.",
+        },
+      },
+      {
+        kind: "reference",
+        title: "Reference — Great Lakes Builders",
+        metadata: {
+          name: "Sam Whitaker",
+          phone: "(616) 555-0140",
+          email: "sam.whitaker@greatlakesbuilders.example",
+          company: "Great Lakes Builders",
+        },
+      },
+    ],
+    bidTakeoffs: [
+      {
+        label: "Paint + primer (White Dove), lobby walls",
+        quantity: 3,
+        unit: "ea",
+        priceBookKey: "paint-primer",
+        notes: "Linked to the price book — snapshot price $185.00 each.",
+      },
+      {
+        label: "Drywall patch and finish, lobby walls",
+        quantity: 1200,
+        unit: "sf",
+        unitPrice: 0,
+        notes: "Owner-supplied material — explicitly priced at $0.",
+      },
+      {
+        label: "Remove and replace concrete curb",
+        quantity: 250,
+        unit: "lf",
+        unitPrice: null,
+        notes: "Price pending — awaiting supplier quote.",
+      },
+    ],
+    bidChecklistItems: [
+      {
+        category: "bond",
+        title: "Bid bond (5%)",
+        detail: "5% bid bond required per solicitation §2 — bond on file.",
+        status: "done",
+      },
+      {
+        category: "insurance",
+        title: "General liability insurance certificate",
+        detail: "$1,000,000 per occurrence — certificate requested from Acme Insurance Co.",
+        status: "pending",
+      },
+      {
+        category: "bond",
+        title: "Performance bond (100%)",
+        detail: "Surety letter not yet received — blocked until the surety responds.",
+        status: "blocked",
+      },
+    ],
   };
 }
 
@@ -1116,4 +1298,19 @@ export const BUSINESS_2 = {
     keywords: ["remodel", "renovation", "plumbing"],
     excludedKeywords: ["asbestos abatement"],
   },
+  /** Phase 10B — business 2 gets one metadata-only company doc and
+   * nothing else (no opportunities, no packet). */
+  bidCompanyDocs: [
+    {
+      kind: "insurance_cert" as const,
+      title: "General Liability Insurance — Harbor Mutual",
+      expiresDayOffset: 300,
+      metadata: {
+        carrier: "Harbor Mutual",
+        policyNumber: "GL-2026-HC-001",
+        limit: "$1,000,000 per occurrence",
+        note: "Metadata only — no file uploaded in seed",
+      },
+    },
+  ],
 };

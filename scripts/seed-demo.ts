@@ -21,14 +21,21 @@
  * NEVER use these outside this local dev database.
  */
 import "dotenv/config";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import {
   auditLog,
   automationRules,
   automationRuns,
+  bidChecklistItems,
+  bidDocuments,
+  bidForms,
   bidOpportunities,
+  bidPackets,
   bidPullRuns,
   bidSources,
+  bidTakeoffs,
   businessBidProfile,
   businessFeatureFlags,
   businesses,
@@ -40,6 +47,7 @@ import {
   clientProperties,
   clientReviews,
   clients,
+  companyDocuments,
   counters,
   estimateDraftSuggestions,
   estimates,
@@ -58,6 +66,7 @@ import {
   measurements,
   notificationPreferences,
   notifications,
+  outreachDrafts,
   payments,
   portalAccounts,
   priceBookItems,
@@ -78,10 +87,14 @@ import { computeIndicativeRange } from "../server/instantQuotes";
 import { generateDeterministicSuggestions } from "../server/aiAssist";
 import { computeMeasurement } from "../server/measurements";
 import { screenOpportunity } from "../server/bidBoard";
+import { getBidDocsDir } from "../server/bidDocs";
+import { assemblePacket, fillFormFromProfile } from "../server/bidForms";
+import { draftOutreach } from "../server/bidOutreach";
 import { FEATURE_FLAG_NAMES } from "../drizzle/schema";
 import { hashPassword } from "../server/_core/passwords";
 import {
   atDay,
+  buildSampleSolicitationText,
   buildSeedData,
   BUSINESS_2,
   EXPECTED_COUNTS,
@@ -106,6 +119,16 @@ const TABLES_TO_CLEAR: { table: any; sqlName: string }[] = [
   { table: campaignDeliveries, sqlName: "campaignDeliveries" },
   { table: automationRuns, sqlName: "automationRuns" },
   { table: bidPullRuns, sqlName: "bidPullRuns" },
+  // Phase 10B children (takeoffs/checklist/forms/packets/drafts ->
+  // bidDocuments/bidOpportunities; companyDocs is standalone) are
+  // cleared before their parents.
+  { table: bidTakeoffs, sqlName: "bidTakeoffs" },
+  { table: bidChecklistItems, sqlName: "bidChecklistItems" },
+  { table: bidForms, sqlName: "bidForms" },
+  { table: bidPackets, sqlName: "bidPackets" },
+  { table: outreachDrafts, sqlName: "outreachDrafts" },
+  { table: bidDocuments, sqlName: "bidDocuments" },
+  { table: companyDocuments, sqlName: "companyDocuments" },
   { table: bidOpportunities, sqlName: "bidOpportunities" },
   { table: instantQuotes, sqlName: "instantQuotes" },
   { table: estimateDraftSuggestions, sqlName: "estimateDraftSuggestions" },
@@ -846,6 +869,7 @@ async function main(): Promise<void> {
       if (businessId === 1) bidSourceIds.push(result[0].insertId);
     }
   }
+  const bidOppIds: number[] = [];
   for (const opp of data.bidOpportunities) {
     const verdict = screenOpportunity(data.bidProfile, {
       state: opp.state,
@@ -855,7 +879,7 @@ async function main(): Promise<void> {
       estimatedValue: opp.estimatedValue ?? null,
       licenseRequired: opp.licenseRequired ?? null,
     });
-    await conn.insert(bidOpportunities).values({
+    const oppResult = await conn.insert(bidOpportunities).values({
       businessId: 1,
       sourceId: bidSourceIds[opp.sourceIndex],
       title: opp.title,
@@ -877,7 +901,97 @@ async function main(): Promise<void> {
       status: opp.forceStatus ?? (verdict.verdict === "in" ? "screened_in" : "screened_out"),
       screeningNotes: verdict.reasons.length > 0 ? verdict.reasons.join("; ") : null,
     });
+    bidOppIds.push(oppResult[0].insertId);
   }
+
+  // --- 9e. Phase 10B: bidding — company docs, solicitation document,
+  // takeoffs, checklist, bid form, outreach draft, packet — all on the
+  // business-1 'bid' opportunity (Wayne County, opp 4). The bid form,
+  // outreach draft and packet are built with the REAL fill / draft /
+  // assemble functions (same pattern as 10A screening in the runner).
+  // The solicitation text file is written to disk under
+  // uploads/1/bid-docs/ AND pre-filled as the row's extractedText (a
+  // .txt passthrough — exactly what extractText would produce).
+  const wayneOppId = bidOppIds[3];
+  const wayneDueAt = atDay(now, 15, 17, 0);
+  for (const doc of data.bidCompanyDocs) {
+    await conn.insert(companyDocuments).values({
+      businessId: 1,
+      kind: doc.kind,
+      title: doc.title,
+      fileName: null,
+      storageKey: null,
+      expiresAt: doc.expiresDayOffset != null ? atDay(now, doc.expiresDayOffset, 9, 0) : null,
+      metadata: doc.metadata ?? null,
+    });
+  }
+  const solicitationText = buildSampleSolicitationText(wayneDueAt);
+  const solicitationFileName = "wayne-county-solicitation.txt";
+  await mkdir(getBidDocsDir(1), { recursive: true });
+  await writeFile(path.join(getBidDocsDir(1), solicitationFileName), solicitationText, "utf8");
+  const bidDocResult = await conn.insert(bidDocuments).values({
+    businessId: 1,
+    opportunityId: wayneOppId,
+    kind: "solicitation",
+    fileName: solicitationFileName,
+    mimeType: "text/plain",
+    storageKey: solicitationFileName,
+    sizeBytes: Buffer.byteLength(solicitationText, "utf8"),
+    extractedText: solicitationText,
+    pageCount: 1,
+    uploadedByUserId: ownerUserId,
+  });
+  const bidDocId = bidDocResult[0].insertId;
+  for (const takeoff of data.bidTakeoffs) {
+    const linkedPrice =
+      takeoff.priceBookKey != null ? priceBookIdByKey.get(takeoff.priceBookKey) : undefined;
+    const unitPrice =
+      linkedPrice != null
+        ? Number(data.priceBookItems.find((p) => p.key === takeoff.priceBookKey)?.unitPrice ?? 0)
+        : takeoff.unitPrice ?? null;
+    const lineTotal =
+      unitPrice != null ? (takeoff.quantity * unitPrice).toFixed(2) : null;
+    await conn.insert(bidTakeoffs).values({
+      businessId: 1,
+      opportunityId: wayneOppId,
+      documentId: bidDocId,
+      label: takeoff.label,
+      quantity: takeoff.quantity.toFixed(2),
+      unit: takeoff.unit,
+      priceBookItemId: linkedPrice ?? null,
+      unitPrice: unitPrice != null ? unitPrice.toFixed(2) : null,
+      lineTotal,
+      notes: takeoff.notes ?? null,
+    });
+  }
+  for (const item of data.bidChecklistItems) {
+    await conn.insert(bidChecklistItems).values({
+      businessId: 1,
+      opportunityId: wayneOppId,
+      category: item.category,
+      title: item.title,
+      detail: item.detail,
+      dueAt: null,
+      status: item.status,
+      sourceDocumentId: bidDocId,
+    });
+  }
+  // Draft bid form, filled from the real profile (bid amount comes
+  // from the priced takeoff total: $555.00).
+  await fillFormFromProfile(1, wayneOppId, "bid_form");
+  // Draft sub outreach to the GC (template built from the opp +
+  // takeoff quantities; status stays 'draft' — nothing is sent).
+  await draftOutreach(
+    1,
+    wayneOppId,
+    "sub",
+    "Great Lakes Builders",
+    "estimating@greatlakesbuilders.example",
+    ownerUserId,
+  );
+  // Draft packet — honestly incomplete (no license doc, no bond
+  // letter, forms not ready, checklist items pending/blocked).
+  await assemblePacket(1, wayneOppId);
 
   // --- 10. Client rollups: totalJobs / totalSpent (paid invoices only). ---
   for (let i = 0; i < clientIds.length; i++) {
@@ -923,6 +1037,18 @@ async function main(): Promise<void> {
     passwordHash: staffPasswordHash,
   });
   const b2OwnerUserId = b2OwnerResult[0].insertId;
+  // Phase 10B — business 2 gets one metadata-only company doc.
+  for (const doc of BUSINESS_2.bidCompanyDocs) {
+    await conn.insert(companyDocuments).values({
+      businessId: business2Id,
+      kind: doc.kind,
+      title: doc.title,
+      fileName: null,
+      storageKey: null,
+      expiresAt: doc.expiresDayOffset != null ? atDay(now, doc.expiresDayOffset, 9, 0) : null,
+      metadata: doc.metadata ?? null,
+    });
+  }
   const b2TechUserResult = await conn.insert(users).values({
     businessId: business2Id,
     openId: BUSINESS_2.technicianUser.openId,
@@ -1143,6 +1269,14 @@ async function main(): Promise<void> {
     { label: "bidSources", table: bidSources, sqlName: "bidSources" },
     { label: "bidOpportunities", table: bidOpportunities, sqlName: "bidOpportunities" },
     { label: "bidPullRuns", table: bidPullRuns, sqlName: "bidPullRuns" },
+    // Phase 10B — bidding tables.
+    { label: "bidDocuments", table: bidDocuments, sqlName: "bidDocuments" },
+    { label: "bidTakeoffs", table: bidTakeoffs, sqlName: "bidTakeoffs" },
+    { label: "bidChecklistItems", table: bidChecklistItems, sqlName: "bidChecklistItems" },
+    { label: "bidForms", table: bidForms, sqlName: "bidForms" },
+    { label: "companyDocuments", table: companyDocuments, sqlName: "companyDocuments" },
+    { label: "outreachDrafts", table: outreachDrafts, sqlName: "outreachDrafts" },
+    { label: "bidPackets", table: bidPackets, sqlName: "bidPackets" },
   ];
   console.log("[seed] Demo data seeded. Row counts:");
   let mismatch = false;
@@ -1179,6 +1313,7 @@ async function main(): Promise<void> {
   console.log(`[seed]   Field ops: ${data.timeEntries.length} time entries, ${data.checklistItems.length} checklist items, ${data.signatures.length} signature(s), 0 photos (upload verified live)`);
   console.log(`[seed]   Phase 9: ${data.instantQuoteFlows.length} instant-quote flows, ${data.instantQuotes.length} pending instant quotes, 1 deterministic suggestion on EST-DEMO-0001, ${data.measurements.length} measurement, ${data.automationRules.length} automation rules (all enabled), ${data.campaigns.length} draft campaign, feature flags all enabled for both businesses`);
   console.log(`[seed]   Phase 10A: ${data.bidOpportunities.length} bid opportunities (2 screened_in, 1 screened_out, 1 bid), bid profiles + SAM.gov/manual sources for both businesses, 0 pull runs (pulls happen live)`);
+  console.log(`[seed]   Phase 10B: 1 solicitation document + 3 takeoffs + 3 checklist items + 1 draft bid form + 1 outreach draft + 1 draft packet on the Wayne County opp, 4 company docs (b1) + 1 (b2, metadata only)`);
 }
 
 // Run only when invoked directly (`pnpm seed` / `tsx scripts/seed-demo.ts`),
