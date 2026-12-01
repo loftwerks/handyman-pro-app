@@ -1426,3 +1426,156 @@ export const campaignDeliveries = mysqlTable(
 
 export type CampaignDelivery = typeof campaignDeliveries.$inferSelect;
 export type InsertCampaignDelivery = typeof campaignDeliveries.$inferInsert;
+
+/**
+ * Phase 10A — bid board (commercial bidding, part 1: opportunity
+ * model + ingestion + screening + scheduler pull).
+ *
+ * Money is whole DOLLARS everywhere in this slice (bondingCapacity,
+ * bondingSingleLimit, estimatedValue are int dollars) — documented
+ * here and in phase10a-backend-notes.md so a later cents migration
+ * does not silently misread them.
+ *
+ * Screening is a pure function (server/bidBoard.ts screenOpportunity)
+ * — there is deliberately NO bidScreeningRules table. A screened-out
+ * opportunity is stored with status 'screened_out' + reasons in
+ * screeningNotes, never silently dropped.
+ *
+ * Keys live ONLY in server env (SAM_API_KEY). `bidSources.apiKeyConfigured`
+ * is a stored boolean flag only — never a key. The live truth for a
+ * sam_gov source is env, reported by bidSources.status.
+ */
+export const BID_SOURCE_KINDS = ["sam_gov", "state", "local", "gc", "manual"] as const;
+export type BidSourceKind = (typeof BID_SOURCE_KINDS)[number];
+
+export const bidSources = mysqlTable(
+  "bidSources",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    name: varchar("name", { length: 255 }).notNull(),
+    kind: mysqlEnum("kind", [...BID_SOURCE_KINDS]).notNull(),
+    baseUrl: text("baseUrl"),
+    /** Stored flag only — the key itself lives in server env, never here. */
+    apiKeyConfigured: boolean("apiKeyConfigured").default(false).notNull(),
+    enabled: boolean("enabled").default(true).notNull(),
+    lastPulledAt: timestamp("lastPulledAt"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  (table) => [index("bidSources_businessId_idx").on(table.businessId)],
+);
+
+export type BidSource = typeof bidSources.$inferSelect;
+export type InsertBidSource = typeof bidSources.$inferInsert;
+
+export const BID_OPPORTUNITY_STATUSES = [
+  "new",
+  "screened_in",
+  "screened_out",
+  "bid",
+  "won",
+  "lost",
+  "expired",
+] as const;
+export type BidOpportunityStatus = (typeof BID_OPPORTUNITY_STATUSES)[number];
+
+export const bidOpportunities = mysqlTable(
+  "bidOpportunities",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    sourceId: int("sourceId").references(() => bidSources.id),
+    title: varchar("title", { length: 255 }).notNull(),
+    agency: varchar("agency", { length: 255 }).notNull(),
+    /** Free-text location, e.g. "Detroit, MI". */
+    location: varchar("location", { length: 255 }).notNull(),
+    /** Two-letter state code, e.g. "MI" — the screening service-area key. */
+    state: varchar("state", { length: 10 }).notNull(),
+    /** Service-area tags, e.g. ["detroit-metro", "wayne-county"]. */
+    serviceArea: json("serviceArea").$type<string[]>(),
+    description: text("description"),
+    naicsCode: varchar("naicsCode", { length: 10 }),
+    setAside: varchar("setAside", { length: 255 }),
+    primeOrSub: mysqlEnum("primeOrSub", ["prime", "sub"]).default("prime").notNull(),
+    /** Prime/GC name for sub opportunities. */
+    gcName: varchar("gcName", { length: 255 }),
+    bidDueAt: timestamp("bidDueAt").notNull(),
+    postedAt: timestamp("postedAt"),
+    /** Whole dollars. Null = unknown. */
+    estimatedValue: int("estimatedValue"),
+    bondingRequired: boolean("bondingRequired").default(false).notNull(),
+    licenseRequired: varchar("licenseRequired", { length: 255 }),
+    url: text("url"),
+    status: mysqlEnum("status", [...BID_OPPORTUNITY_STATUSES]).default("new").notNull(),
+    /** Screening verdict reasons (screened_out) or notes. */
+    screeningNotes: text("screeningNotes"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [index("bidOpportunities_businessId_idx").on(table.businessId)],
+);
+
+export type BidOpportunity = typeof bidOpportunities.$inferSelect;
+export type InsertBidOpportunity = typeof bidOpportunities.$inferInsert;
+
+/**
+ * Phase 10A — one bidding profile per business. The screening
+ * function reads this row; a missing row means "no profile" and
+ * screening returns 'out' with a reason saying so (an opp must never
+ * silently pass with no profile behind it). Bonding limits are whole
+ * dollars. JSON arrays are stored as JSON columns (same repo quirk as
+ * Phase 7/9: drizzle/mysql2 returns them as strings — parse on read).
+ */
+export const businessBidProfile = mysqlTable(
+  "businessBidProfile",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    licenseTypes: json("licenseTypes").$type<string[]>(),
+    /** Whole dollars — total bonding capacity. */
+    bondingCapacity: int("bondingCapacity"),
+    /** Whole dollars — max single job the business can bond. */
+    bondingSingleLimit: int("bondingSingleLimit"),
+    serviceStates: json("serviceStates").$type<string[]>(),
+    serviceRadiusMiles: int("serviceRadiusMiles"),
+    keywords: json("keywords").$type<string[]>(),
+    excludedKeywords: json("excludedKeywords").$type<string[]>(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [
+    index("businessBidProfile_businessId_idx").on(table.businessId),
+    uniqueIndex("businessBidProfile_business_unique").on(table.businessId),
+  ],
+);
+
+export type BusinessBidProfile = typeof businessBidProfile.$inferSelect;
+export type InsertBusinessBidProfile = typeof businessBidProfile.$inferInsert;
+
+/**
+ * Phase 10A — one row per bid-board pull attempt (scheduler daily
+ * pull + admin pullNow). The (businessId, sourceId, calendar day)
+ * tuple is the per-day dedupe key: the scheduler never pulls the same
+ * source twice in one day. `status` is honest: 'ok' only after a real
+ * fetch + ingest, 'skipped' when unconfigured/disabled/already pulled,
+ * 'error' with the message in `note`.
+ */
+export const bidPullRuns = mysqlTable(
+  "bidPullRuns",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    sourceId: int("sourceId").notNull().references(() => bidSources.id),
+    pulledAt: timestamp("pulledAt").defaultNow().notNull(),
+    status: mysqlEnum("status", ["ok", "skipped", "error"]).default("skipped").notNull(),
+    inserted: int("inserted").default(0).notNull(),
+    duplicates: int("duplicates").default(0).notNull(),
+    screenedIn: int("screenedIn").default(0).notNull(),
+    screenedOut: int("screenedOut").default(0).notNull(),
+    note: text("note"),
+  },
+  (table) => [index("bidPullRuns_businessId_idx").on(table.businessId)],
+);
+
+export type BidPullRun = typeof bidPullRuns.$inferSelect;
+export type InsertBidPullRun = typeof bidPullRuns.$inferInsert;
