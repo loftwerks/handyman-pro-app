@@ -769,7 +769,7 @@ describe("bid packet routers (mocked db)", () => {
       address: "1000 Woodward Ave, Detroit, MI 48226",
     } as never);
     mockedDb.getPriceBookItemById.mockImplementation(async (businessId: number, id: number) =>
-      businessId === 1 ? { id, name: "Paint + primer (White Dove)", unitPrice: "185.00", active: true } : null,
+      (businessId === 1 ? { id, name: "Paint + primer (White Dove)", unitPrice: "185.00", active: true } : null) as never,
     );
     mockedDb.getEstimateById.mockResolvedValue({ id: 1, status: "draft" } as never);
 
@@ -823,7 +823,7 @@ describe("bid packet routers (mocked db)", () => {
     mockedBidTakeoffs.unlinkTakeoffFromPriceBook.mockResolvedValue({ ...TAKEOFF, priceBookItemId: null, unitPrice: null, lineTotal: null });
     mockedBidTakeoffs.applyTakeoffToEstimate.mockResolvedValue({
       takeoff: TAKEOFF,
-      estimate: { id: 1, status: "draft", total: "745.80" },
+      estimate: { id: 1, status: "draft", total: "745.80" } as never,
       priceNote: null,
     });
 

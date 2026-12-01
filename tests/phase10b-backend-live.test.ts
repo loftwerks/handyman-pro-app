@@ -131,11 +131,11 @@ describe.skipIf(!hasDb)("phase10b — live (real db)", () => {
 
     // Scratch opportunity (MI, keyword match → screened_in, no bonding).
     const created = await callerB1.bidBoard.createOpportunity({
-      title: `Lobby remodel ${RUN_ID}`,
+      title: `10B scratch opp ${RUN_ID}`,
       agency: `Wayne County ${RUN_ID}`,
       location: "Detroit, MI",
       state: "MI",
-      description: "Lobby remodel scratch opportunity for Phase 10B live tests.",
+      description: "10B scratch opportunity for Phase 10B live tests.",
       primeOrSub: "prime",
       bidDueAt: new Date(Date.now() + 10 * 24 * 60 * 60 * 1000),
       estimatedValue: 50000,
