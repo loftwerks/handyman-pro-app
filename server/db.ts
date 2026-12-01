@@ -146,6 +146,16 @@ import {
   reviewResponses,
   InsertReviewResponse,
   ReviewResponse,
+  // Phase 10E: paperwork (job documents + templates) + nightly digests.
+  jobDocuments,
+  InsertJobDocument,
+  JobDocument,
+  documentTemplates,
+  InsertDocumentTemplate,
+  DocumentTemplate,
+  nightlyDigests,
+  InsertNightlyDigest,
+  NightlyDigest,
 } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 import {
@@ -3538,13 +3548,14 @@ export async function countPendingSocialPosts(businessId: number): Promise<numbe
 
 export async function getReviewResponses(
   businessId: number,
-  filters?: { reviewId?: number; status?: string },
+  filters?: { reviewId?: number; status?: string; serviceRequestId?: number },
 ): Promise<ReviewResponse[]> {
   const db = await getDb();
   if (!db) return [];
   const conditions = [eq(reviewResponses.businessId, businessId)];
   if (filters?.reviewId != null) conditions.push(eq(reviewResponses.reviewId, filters.reviewId));
   if (filters?.status) conditions.push(eq(reviewResponses.status, filters.status as ReviewResponse["status"]));
+  if (filters?.serviceRequestId != null) conditions.push(eq(reviewResponses.serviceRequestId, filters.serviceRequestId));
   return db
     .select()
     .from(reviewResponses)
@@ -3584,6 +3595,234 @@ export async function updateReviewResponse(businessId: number, id: number, data:
     .set(data)
     .where(and(eq(reviewResponses.businessId, businessId), eq(reviewResponses.id, id)));
   return getReviewResponseById(businessId, id);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 10E — paperwork: job documents, document templates, nightly digests.
+// JSON columns (content / digest) come back from MySQL as strings in this
+// setup (same driver behaviour as Phase 10D's social-post columns), so
+// every read normalises them back to objects (never a string to the API).
+// ---------------------------------------------------------------------------
+
+function parseJsonObject<T extends Record<string, unknown>>(value: unknown): T | null {
+  if (value && typeof value === "object" && !Array.isArray(value)) return value as T;
+  if (typeof value === "string" && value.trim() !== "") {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as T) : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function normalizeJobDocumentRow(row: JobDocument): JobDocument {
+  return { ...row, content: parseJsonObject(row.content) ?? null };
+}
+
+export async function getJobDocuments(
+  businessId: number,
+  filters?: { jobId?: number; kind?: string; status?: string },
+): Promise<JobDocument[]> {
+  const db = await getDb();
+  if (!db) return [];
+  const conditions = [eq(jobDocuments.businessId, businessId)];
+  if (filters?.jobId != null) conditions.push(eq(jobDocuments.jobId, filters.jobId));
+  if (filters?.kind) conditions.push(eq(jobDocuments.kind, filters.kind as JobDocument["kind"]));
+  if (filters?.status) conditions.push(eq(jobDocuments.status, filters.status as JobDocument["status"]));
+  const rows = await db
+    .select()
+    .from(jobDocuments)
+    .where(and(...conditions))
+    .orderBy(desc(jobDocuments.createdAt), desc(jobDocuments.id));
+  return rows.map(normalizeJobDocumentRow);
+}
+
+export async function getJobDocumentById(businessId: number, id: number): Promise<JobDocument | null> {
+  const db = await getDb();
+  if (!db) return null;
+  const result = await db
+    .select()
+    .from(jobDocuments)
+    .where(and(eq(jobDocuments.businessId, businessId), eq(jobDocuments.id, id)))
+    .limit(1);
+  return result.length > 0 ? normalizeJobDocumentRow(result[0]) : null;
+}
+
+/** Latest change order for a job (by version, then id) — the row a new one supersedes. */
+export async function getLatestChangeOrder(businessId: number, jobId: number): Promise<JobDocument | null> {
+  const rows = await getJobDocuments(businessId, { jobId, kind: "change_order" });
+  const live = rows.filter((r) => r.status !== "void");
+  if (live.length === 0) return null;
+  live.sort((a, b) => b.version - a.version || b.id - a.id);
+  return live[0];
+}
+
+export async function createJobDocument(data: InsertJobDocument): Promise<number> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  const result = await db.insert(jobDocuments).values(data);
+  return result[0].insertId;
+}
+
+export async function updateJobDocument(businessId: number, id: number, data: Partial<InsertJobDocument>) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  await db
+    .update(jobDocuments)
+    .set(data)
+    .where(and(eq(jobDocuments.businessId, businessId), eq(jobDocuments.id, id)));
+  return getJobDocumentById(businessId, id);
+}
+
+export async function getDocumentTemplates(businessId: number, kind?: string): Promise<DocumentTemplate[]> {
+  const db = await getDb();
+  if (!db) return [];
+  const conditions = [eq(documentTemplates.businessId, businessId)];
+  if (kind) conditions.push(eq(documentTemplates.kind, kind as DocumentTemplate["kind"]));
+  return db
+    .select()
+    .from(documentTemplates)
+    .where(and(...conditions))
+    .orderBy(desc(documentTemplates.isDefault), documentTemplates.name);
+}
+
+export async function getDocumentTemplateById(businessId: number, id: number): Promise<DocumentTemplate | null> {
+  const db = await getDb();
+  if (!db) return null;
+  const result = await db
+    .select()
+    .from(documentTemplates)
+    .where(and(eq(documentTemplates.businessId, businessId), eq(documentTemplates.id, id)))
+    .limit(1);
+  return result.length > 0 ? result[0] : null;
+}
+
+/** The default template for a kind, if the business marked one. */
+export async function getDefaultDocumentTemplate(
+  businessId: number,
+  kind: string,
+): Promise<DocumentTemplate | null> {
+  const rows = await getDocumentTemplates(businessId, kind);
+  return rows.find((r) => r.isDefault) ?? null;
+}
+
+export async function createDocumentTemplate(data: InsertDocumentTemplate): Promise<number> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  if (data.isDefault) {
+    // One default per business+kind: clear the old one first.
+    await db
+      .update(documentTemplates)
+      .set({ isDefault: false })
+      .where(and(eq(documentTemplates.businessId, data.businessId), eq(documentTemplates.kind, data.kind)));
+  }
+  const result = await db.insert(documentTemplates).values(data);
+  return result[0].insertId;
+}
+
+export async function updateDocumentTemplate(
+  businessId: number,
+  id: number,
+  data: Partial<InsertDocumentTemplate>,
+) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  if (data.isDefault) {
+    const existing = await getDocumentTemplateById(businessId, id);
+    if (existing) {
+      await db
+        .update(documentTemplates)
+        .set({ isDefault: false })
+        .where(and(eq(documentTemplates.businessId, businessId), eq(documentTemplates.kind, existing.kind)));
+    }
+  }
+  await db
+    .update(documentTemplates)
+    .set(data)
+    .where(and(eq(documentTemplates.businessId, businessId), eq(documentTemplates.id, id)));
+  return getDocumentTemplateById(businessId, id);
+}
+
+function normalizeNightlyDigestRow(row: NightlyDigest): NightlyDigest {
+  return { ...row, digest: parseJsonObject(row.digest) ?? null };
+}
+
+export async function getNightlyDigestByDate(businessId: number, date: string): Promise<NightlyDigest | null> {
+  const db = await getDb();
+  if (!db) return null;
+  const result = await db
+    .select()
+    .from(nightlyDigests)
+    .where(and(eq(nightlyDigests.businessId, businessId), eq(nightlyDigests.date, date)))
+    .limit(1);
+  return result.length > 0 ? normalizeNightlyDigestRow(result[0]) : null;
+}
+
+export async function getLatestNightlyDigest(businessId: number): Promise<NightlyDigest | null> {
+  const db = await getDb();
+  if (!db) return null;
+  const result = await db
+    .select()
+    .from(nightlyDigests)
+    .where(eq(nightlyDigests.businessId, businessId))
+    .orderBy(desc(nightlyDigests.date), desc(nightlyDigests.id))
+    .limit(1);
+  return result.length > 0 ? normalizeNightlyDigestRow(result[0]) : null;
+}
+
+/**
+ * Insert or replace the digest for (businessId, date). Returns whether
+ * the row was newly created (false = an existing row was replaced).
+ */
+export async function upsertNightlyDigest(
+  businessId: number,
+  date: string,
+  digest: Record<string, unknown>,
+  generatedByUserId?: number | null,
+): Promise<{ created: boolean; row: NightlyDigest | null }> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  const existing = await getNightlyDigestByDate(businessId, date);
+  if (existing) {
+    await db
+      .update(nightlyDigests)
+      .set({ digest, generatedAt: new Date(), generatedByUserId: generatedByUserId ?? null })
+      .where(eq(nightlyDigests.id, existing.id));
+    return { created: false, row: await getNightlyDigestByDate(businessId, date) };
+  }
+  await db.insert(nightlyDigests).values({
+    businessId,
+    date,
+    digest,
+    generatedByUserId: generatedByUserId ?? null,
+  });
+  return { created: true, row: await getNightlyDigestByDate(businessId, date) ?? null };
+}
+
+/** Estimates converted into this job (convertedServiceRequestId = jobId), newest first. */
+export async function getEstimatesForServiceRequest(businessId: number, serviceRequestId: number) {
+  const db = await getDb();
+  if (!db) return [];
+  const rows = await db
+    .select()
+    .from(estimates)
+    .where(and(eq(estimates.businessId, businessId), eq(estimates.convertedServiceRequestId, serviceRequestId)))
+    .orderBy(desc(estimates.createdAt), desc(estimates.id));
+  return rows.map(normalizeEstimateRow);
+}
+
+/** Invoices raised against this job (serviceRequestId = jobId), newest first. */
+export async function getInvoicesForServiceRequest(businessId: number, serviceRequestId: number) {
+  const db = await getDb();
+  if (!db) return [];
+  const rows = await db
+    .select()
+    .from(invoices)
+    .where(and(eq(invoices.businessId, businessId), eq(invoices.serviceRequestId, serviceRequestId)))
+    .orderBy(desc(invoices.createdAt), desc(invoices.id));
+  return rows.map(normalizeInvoiceRow);
 }
 
 /**
@@ -4528,6 +4767,12 @@ export async function deleteTenantData(businessId: number): Promise<void> {
     // clientReviews.
     await wipe(socialPosts);
     await wipe(reviewResponses);
+    // Phase 10E children (FK jobId -> serviceRequests; self-FK on
+    // jobDocuments) — before serviceRequests below. nightlyDigests has
+    // no FK but is tenant data all the same.
+    await wipe(jobDocuments);
+    await wipe(documentTemplates);
+    await wipe(nightlyDigests);
     // Estimates (FK clientId -> clients, convertedServiceRequestId -> serviceRequests).
     await wipe(estimates);
     // Recurring instances (FK serviceRequestId -> serviceRequests).

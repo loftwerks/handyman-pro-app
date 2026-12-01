@@ -2199,3 +2199,141 @@ export const reviewResponses = mysqlTable(
 
 export type ReviewResponse = typeof reviewResponses.$inferSelect;
 export type InsertReviewResponse = typeof reviewResponses.$inferInsert;
+
+export const JOB_DOCUMENT_KINDS = ["contract", "change_order", "pay_app", "material_order"] as const;
+export type JobDocumentKind = (typeof JOB_DOCUMENT_KINDS)[number];
+
+export const JOB_DOCUMENT_STATUSES = ["draft", "approved", "sent", "signed", "void"] as const;
+export type JobDocumentStatus = (typeof JOB_DOCUMENT_STATUSES)[number];
+
+/**
+ * Phase 10E — paperwork: generated documents for one JOB (per-job,
+ * unlike the Phase 10B bidDocuments which belong to a bid
+ * opportunity). A document is a DETERMINISTIC render of real job
+ * data (client, estimate lines with Phase 6 price-book snapshots,
+ * invoice/payment ledger, job cost entries) — never labelled AI,
+ * never invented. `content` is the structured body (headings,
+ * paragraphs, lines, totals, named placeholders + needsReview flag);
+ * the PDF is rendered on demand from it (server/jobDocuments.ts),
+ * so no file bytes are stored on disk and no serve route is needed
+ * (unlike 10B's uploaded files — see phase10e-backend-notes.md).
+ *
+ * State machine: draft → approved → sent → signed; void from
+ * draft/approved. 'decline' (router) also lands on 'void' — it is
+ * the pre-approval rejection, void is the post-approval one.
+ * Change orders are versioned: a new change order for a job
+ * supersedes the previous one (supersedesId); superseded rows stay
+ * readable, never deleted or overwritten.
+ *
+ * 'signed' is a STAFF-RECORDED state (signedByName + signedAt):
+ * no e-signature provider exists, so this is never a cryptographic
+ * claim — the PDF says so plainly.
+ */
+export interface JobDocumentContent {
+  heading: string;
+  paragraphs: string[];
+  lines: { description: string; quantity: number; unitPrice: number; total: number; note?: string | null }[];
+  totals: { label: string; value: string }[];
+  /** Named pieces of missing data (e.g. "[no invoice on file yet]"). */
+  placeholders: string[];
+  /** True when any placeholder is present — the owner must review. */
+  needsReview: boolean;
+  /** Lines considered but deliberately left out, with the reason. */
+  excludedLines?: { description: string; reason: string }[];
+}
+
+export const jobDocuments = mysqlTable(
+  "jobDocuments",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    jobId: int("jobId").notNull().references(() => serviceRequests.id),
+    kind: mysqlEnum("kind", [...JOB_DOCUMENT_KINDS]).notNull(),
+    title: varchar("title", { length: 255 }).notNull(),
+    content: json("content").$type<JobDocumentContent>(),
+    status: mysqlEnum("status", [...JOB_DOCUMENT_STATUSES]).default("draft").notNull(),
+    /** Per job+kind sequence (change orders increment; others stay 1 unless regenerated). */
+    version: int("version").default(1).notNull(),
+    /** Previous change order for the same job this row supersedes (null otherwise). */
+    supersedesId: int("supersedesId").references(() => jobDocuments.id),
+    createdByUserId: int("createdByUserId"),
+    approvedByUserId: int("approvedByUserId"),
+    approvedAt: timestamp("approvedAt"),
+    sentAt: timestamp("sentAt"),
+    /** Staff-recorded signature only — no e-signature provider exists. */
+    signedAt: timestamp("signedAt"),
+    signedByName: varchar("signedByName", { length: 255 }),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [
+    index("jobDocuments_businessId_idx").on(table.businessId),
+    index("jobDocuments_job_idx").on(table.jobId),
+    index("jobDocuments_status_idx").on(table.status),
+  ],
+);
+
+export type JobDocument = typeof jobDocuments.$inferSelect;
+export type InsertJobDocument = typeof jobDocuments.$inferInsert;
+
+/**
+ * Phase 10E — document templates: per-business, per-kind body
+ * templates with {{named}} placeholders ({{clientName}},
+ * {{jobAddress}}, {{jobTitle}}, {{businessName}}, {{total}}).
+ * Unknown placeholders are left verbatim and listed in the
+ * generated content's placeholders + needsReview — never silently
+ * dropped or invented. A template is optional: generation falls
+ * back to the built-in deterministic body when none is marked
+ * default for the kind.
+ */
+export const documentTemplates = mysqlTable(
+  "documentTemplates",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    kind: mysqlEnum("kind", [...JOB_DOCUMENT_KINDS]).notNull(),
+    name: varchar("name", { length: 255 }).notNull(),
+    bodyTemplate: text("bodyTemplate").notNull(),
+    isDefault: boolean("isDefault").default(false).notNull(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [
+    index("documentTemplates_businessId_idx").on(table.businessId),
+    index("documentTemplates_kind_idx").on(table.kind),
+  ],
+);
+
+export type DocumentTemplate = typeof documentTemplates.$inferSelect;
+export type InsertDocumentTemplate = typeof documentTemplates.$inferInsert;
+
+/**
+ * Phase 10E — nightly digests: one stored digest per business per
+ * calendar date ("YYYY-MM-DD" in the BUSINESS timezone). The digest
+ * JSON is built by the pure builder in server/nightlyDigest.ts from
+ * real rows only — never invented, never sampled. Generation is
+ * idempotent per (businessId, date): re-running returns the stored
+ * digest unless forced, in which case it regenerates and replaces.
+ * The scheduler tick generates today's digest best-effort (once per
+ * day per business via this row); the nightly scheduled job
+ * regenerates with force to pick up the full day.
+ */
+export const nightlyDigests = mysqlTable(
+  "nightlyDigests",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    /** Calendar date in the business timezone ("YYYY-MM-DD"). */
+    date: varchar("date", { length: 10 }).notNull(),
+    digest: json("digest").$type<Record<string, unknown>>(),
+    generatedAt: timestamp("generatedAt").defaultNow().notNull(),
+    generatedByUserId: int("generatedByUserId"),
+  },
+  (table) => [
+    index("nightlyDigests_businessId_idx").on(table.businessId),
+    uniqueIndex("nightlyDigests_business_date_unique").on(table.businessId, table.date),
+  ],
+);
+
+export type NightlyDigest = typeof nightlyDigests.$inferSelect;
+export type InsertNightlyDigest = typeof nightlyDigests.$inferInsert;
