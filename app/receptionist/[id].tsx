@@ -38,7 +38,7 @@ function Label({ children }: { children: string }) {
   return <Text className="text-sm text-muted">{children}</Text>;
 }
 
-function Value({ children }: { children: string }) {
+function Value({ children }: { children: React.ReactNode }) {
   return <Text className="text-base text-foreground mt-1">{children}</Text>;
 }
 
