@@ -24,6 +24,11 @@
 import type { Express, Request, Response } from "express";
 import { verifyTwilioSignature } from "./twilio";
 import { handleTwilioInboundSms, handleTwilioStatusWebhook } from "./delivery";
+import {
+  handleVoiceGather,
+  handleVoiceInbound,
+  handleVoiceStatus,
+} from "../receptionist";
 import { handleGoogleCallback, handleQuickBooksCallback } from "./service";
 
 function fullUrl(req: Request): string {
@@ -93,6 +98,53 @@ export function registerIntegrationRoutes(app: Express): void {
       void clientId;
     } catch (error) {
       console.error("[Integrations] Twilio inbound webhook failed:", error);
+      res.sendStatus(500);
+    }
+  });
+
+  // Phase 10C — Twilio Voice receptionist. Same signature check as the
+  // SMS webhooks: an unverified call is rejected 403 and nothing is
+  // created. A VERIFIED call that cannot be served (number unclaimed,
+  // Voice unconfigured, receptionist disabled) gets an error TwiML
+  // saying the receptionist is unavailable — never a fake greeting.
+  app.post("/api/integrations/twilio/voice", async (req: Request, res: Response) => {
+    if (!verifyTwilio(req)) {
+      res.sendStatus(403);
+      return;
+    }
+    try {
+      const { twiml } = await handleVoiceInbound(twilioParams(req));
+      res.type("text/xml").send(twiml);
+    } catch (error) {
+      console.error("[Integrations] Twilio voice webhook failed:", error);
+      res.sendStatus(500);
+    }
+  });
+
+  app.post("/api/integrations/twilio/voice/gather", async (req: Request, res: Response) => {
+    if (!verifyTwilio(req)) {
+      res.sendStatus(403);
+      return;
+    }
+    try {
+      const { twiml } = await handleVoiceGather(twilioParams(req));
+      res.type("text/xml").send(twiml);
+    } catch (error) {
+      console.error("[Integrations] Twilio voice gather webhook failed:", error);
+      res.sendStatus(500);
+    }
+  });
+
+  app.post("/api/integrations/twilio/voice/status", async (req: Request, res: Response) => {
+    if (!verifyTwilio(req)) {
+      res.sendStatus(403);
+      return;
+    }
+    try {
+      const updated = await handleVoiceStatus(twilioParams(req));
+      res.json({ ok: true, updated });
+    } catch (error) {
+      console.error("[Integrations] Twilio voice status webhook failed:", error);
       res.sendStatus(500);
     }
   });
