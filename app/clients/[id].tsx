@@ -34,6 +34,7 @@ import {
   formatCallDuration,
   useCallsForClient,
 } from "@/lib/phase10c";
+import { useDraftReviewResponse } from "@/lib/phase10d";
 
 function Section({ title, actionLabel, onAction, children }: {
   title: string;
@@ -164,6 +165,30 @@ export default function ClientDetailScreen() {
   // clients.detail keeps its 10 sections; this is a small link-only
   // addition, not a restructure.
   const { calls: clientCalls } = useCallsForClient(Number.isNaN(clientId) ? null : clientId);
+  // Phase 10D: draft a review reply from a review on this record.
+  // reviewResponses.draft is idempotent per review — a second draft
+  // returns the existing open row (created:false) instead of a
+  // duplicate, and the screen opens that row.
+  const [draftReviewResult, setDraftReviewResult] = useState<string | null>(null);
+  const draftReviewMutation = useDraftReviewResponse();
+
+  const handleDraftReviewReply = (reviewId: number) => {
+    draftReviewMutation.mutate(
+      { reviewId },
+      {
+        onSuccess: (result) => {
+          setDraftReviewResult(
+            result.created
+              ? "Reply draft created."
+              : "An open draft already exists for this review — opening it.",
+          );
+          void utils.reviewResponses.list.invalidate();
+          router.push(`/review-responses/${result.response.id}` as never);
+        },
+        onError: (err) => setDraftReviewResult(err.message || "Could not draft the reply."),
+      },
+    );
+  };
 
   const [showPropertyForm, setShowPropertyForm] = useState(false);
   const [editingPropertyId, setEditingPropertyId] = useState<number | null>(null);
@@ -834,6 +859,9 @@ export default function ClientDetailScreen() {
 
         {/* Reviews */}
         <Section title="Reviews">
+          {draftReviewResult ? (
+            <Text className="text-sm text-foreground mb-2">{draftReviewResult}</Text>
+          ) : null}
           {detail.reviews.length > 0 ? (
             detail.reviews.map((review) => (
               <View key={review.id} className="py-3 border-b border-border">
@@ -851,6 +879,17 @@ export default function ClientDetailScreen() {
                 {review.feedback ? (
                   <Text className="text-base text-foreground mt-2">{review.feedback}</Text>
                 ) : null}
+                {/* Phase 10D — draft a deterministic reply for this review. */}
+                <Pressable
+                  onPress={() => handleDraftReviewReply(review.id)}
+                  disabled={draftReviewMutation.isPending}
+                  style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+                  className="mt-2"
+                >
+                  <Text className="text-base text-primary font-medium">
+                    {draftReviewMutation.isPending ? "Drafting…" : "Draft reply →"}
+                  </Text>
+                </Pressable>
               </View>
             ))
           ) : (
