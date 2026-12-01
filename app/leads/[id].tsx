@@ -8,6 +8,11 @@
  * staff in this screen's state only, so it can be passed to the
  * customer. It is never stored in the app (no AsyncStorage, no query
  * cache write): leaving this screen loses it by design.
+ *
+ * Phase 10D: bid-opportunity link (source "bid"), the pipeline
+ * note history (dated audit lines from the message field,
+ * read-only), and the manual pipeline advance — wired to
+ * pipeline.applyEvent only, never a local-only state change.
  */
 import { ScrollView, Text, View, Pressable, TextInput, ActivityIndicator, Alert } from "react-native";
 import { useRouter, useLocalSearchParams } from "expo-router";
@@ -24,6 +29,15 @@ import {
   serviceCategoryName,
   type LeadConvertResult,
 } from "@/lib/phase5";
+import {
+  formatShortDateTime,
+  nextPipelineEvents,
+  pipelineApplyResultLabel,
+  pipelineNoteLines,
+  useBidOpportunity,
+  usePipelineApplyEvent,
+  type PipelineAdvanceOption,
+} from "@/lib/phase10d";
 
 function InfoRow({ label, value }: { label: string; value: string | null | undefined }) {
   if (!value) return null;
@@ -50,6 +64,10 @@ export default function LeadDetailScreen() {
   const { data: lead, isLoading } = trpc.leads.get.useQuery({ id: leadId });
   // Lead rows carry only serviceCategoryId; resolve the name for display.
   const { data: categories } = trpc.categories.list.useQuery();
+  // Phase 10D — the bid opportunity this lead came from (source "bid" only).
+  const { opportunity: bidOpportunity } = useBidOpportunity(lead?.bidOpportunityId ?? null);
+  const [advanceResult, setAdvanceResult] = useState<string | null>(null);
+  const applyEventMutation = usePipelineApplyEvent();
   const { data: clientMatches } = trpc.clients.list.useQuery(
     { search: clientSearch || undefined },
     { enabled: clientSearch.trim().length > 0 },
@@ -94,6 +112,34 @@ export default function LeadDetailScreen() {
     );
   };
 
+  // Phase 10D — manual pipeline advance, wired to pipeline.applyEvent
+  // only (never a local-only state change). The backend enforces the
+  // forward-only rule table and writes the dated note.
+  const handleAdvance = (option: PipelineAdvanceOption) => {
+    Alert.alert(
+      option.label + "?",
+      `This applies the pipeline event "${option.event}" to ${lead?.name ?? "this lead"}. The backend moves the lead forward (or reports no change) and adds a dated note.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: option.label,
+          onPress: () =>
+            applyEventMutation.mutate(
+              { leadId, event: option.event, source: option.source },
+              {
+                onSuccess: (applied) => {
+                  setAdvanceResult(pipelineApplyResultLabel(applied));
+                  void utils.leads.get.invalidate({ id: leadId });
+                  void utils.leads.list.invalidate();
+                },
+                onError: (err) => setAdvanceResult(err.message || "Could not advance the lead."),
+              },
+            ),
+        },
+      ],
+    );
+  };
+
   if (isLoading) {
     return (
       <ScreenContainer edges={["top", "left", "right", "bottom"]} className="items-center justify-center">
@@ -118,6 +164,10 @@ export default function LeadDetailScreen() {
   }
 
   const converted = lead.status === "won" || convertResult !== null;
+  // Phase 10D — pipeline advance options from this lead's stage +
+  // linked records, and its dated audit lines (read-only).
+  const advanceOptions = nextPipelineEvents(lead);
+  const noteLines = pipelineNoteLines(lead.message);
 
   return (
     <ScreenContainer edges={["top", "left", "right", "bottom"]}>
@@ -184,6 +234,90 @@ export default function LeadDetailScreen() {
               );
             })}
           </View>
+        </View>
+
+        {/* Phase 10D — bid opportunity link (source "bid" only) */}
+        {lead.bidOpportunityId ? (
+          <View className="px-4 py-4 border-b border-border">
+            <Text className="text-sm font-semibold text-muted uppercase tracking-wide mb-3">
+              Bid opportunity
+            </Text>
+            {bidOpportunity ? (
+              <>
+                <Text className="text-base font-semibold text-foreground">{bidOpportunity.title}</Text>
+                <Text className="text-sm text-muted mt-1">
+                  {bidOpportunity.agency} · {bidOpportunity.location} · due{" "}
+                  {formatShortDateTime(bidOpportunity.bidDueAt)}
+                </Text>
+                <Pressable
+                  onPress={() => router.push(`/bid-board/${bidOpportunity.id}` as never)}
+                  style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+                  className="mt-2"
+                >
+                  <Text className="text-base text-primary font-medium">Open the bid board detail →</Text>
+                </Pressable>
+              </>
+            ) : (
+              <Text className="text-sm text-muted">
+                Bid opportunity #{lead.bidOpportunityId} (no longer available)
+              </Text>
+            )}
+          </View>
+        ) : null}
+
+        {/* Phase 10D — pipeline notes (dated audit lines, read-only) */}
+        <View className="px-4 py-4 border-b border-border">
+          <Text className="text-sm font-semibold text-muted uppercase tracking-wide mb-3">
+            Pipeline notes
+          </Text>
+          {noteLines.length > 0 ? (
+            noteLines.map((line, index) => (
+              <Text key={index} className="text-base text-foreground mb-2">
+                {line}
+              </Text>
+            ))
+          ) : (
+            <Text className="text-base text-muted">No pipeline events recorded yet.</Text>
+          )}
+        </View>
+
+        {/* Phase 10D — manual pipeline advance (pipeline.applyEvent only) */}
+        <View className="px-4 py-4 border-b border-border">
+          <Text className="text-sm font-semibold text-muted uppercase tracking-wide mb-3">
+            Pipeline advance
+          </Text>
+          {advanceOptions.length > 0 ? (
+            <>
+              <Text className="text-sm text-muted mb-3">
+                These apply a real pipeline event — the backend moves the lead forward (or
+                reports no change) and adds a dated note. Stages never move backwards.
+              </Text>
+              {advanceOptions.map((option) => (
+                <Pressable
+                  key={option.event}
+                  onPress={() => handleAdvance(option)}
+                  disabled={applyEventMutation.isPending}
+                  style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+                  className="bg-primary/10 py-3 rounded-xl items-center mb-2"
+                >
+                  {applyEventMutation.isPending ? (
+                    <ActivityIndicator size="small" color={colors.primary} />
+                  ) : (
+                    <Text className="text-sm font-semibold text-primary">{option.label}</Text>
+                  )}
+                </Pressable>
+              ))}
+              {advanceResult ? (
+                <Text className="text-sm text-foreground mt-1">{advanceResult}</Text>
+              ) : null}
+            </>
+          ) : (
+            <Text className="text-base text-muted">
+              No manual advance applies to this lead right now — the pipeline moves on its own
+              when the real event happens (estimate approved, job created or completed, or a
+              bid board status change).
+            </Text>
+          )}
         </View>
 
         {/* Convert */}
