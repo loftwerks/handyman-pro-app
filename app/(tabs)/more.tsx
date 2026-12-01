@@ -6,6 +6,7 @@ import { IconSymbol } from "@/components/ui/icon-symbol";
 import { useColors } from "@/hooks/use-colors";
 import { useMe, isBusinessAdmin } from "@/lib/phase8";
 import { usePendingFollowUpCount } from "@/lib/phase10c";
+import { usePendingSocialPostCount } from "@/lib/phase10d";
 
 interface MenuItemProps {
   title: string;
@@ -72,6 +73,8 @@ export default function MoreScreen() {
   const showAdminLinks = isBusinessAdmin(role);
   // Phase 10C: pending follow-up approvals badge on the More menu.
   const { count: pendingFollowUpCount } = usePendingFollowUpCount();
+  // Phase 10D: scheduled social posts badge on the More menu.
+  const { count: pendingSocialPostCount } = usePendingSocialPostCount();
 
   return (
     <ScreenContainer className="px-4">
@@ -159,6 +162,12 @@ export default function MoreScreen() {
             onPress={() => router.push("/leads" as any)}
           />
           <MenuItem
+            title="Pipeline board"
+            subtitle="Leads grouped by stage — bid links and manual advance"
+            icon="person.badge.plus"
+            onPress={() => router.push("/pipeline" as any)}
+          />
+          <MenuItem
             title="Instant Quotes"
             subtitle="Review public quote requests"
             icon="doc.text.fill"
@@ -211,6 +220,19 @@ export default function MoreScreen() {
               icon="paperplane.fill"
               badgeCount={pendingFollowUpCount}
               onPress={() => router.push("/follow-up" as any)}
+            />
+            <MenuItem
+              title="Social posts"
+              subtitle="Drafts from real jobs — approve before anything is posted"
+              icon="doc.text.fill"
+              badgeCount={pendingSocialPostCount}
+              onPress={() => router.push("/social-posts" as any)}
+            />
+            <MenuItem
+              title="Review replies"
+              subtitle="Deterministic reply drafts for Google reviews"
+              icon="doc.text.fill"
+              onPress={() => router.push("/review-responses" as any)}
             />
           </MenuSection>
         ) : null}

@@ -33,6 +33,7 @@ import {
 } from "@/lib/phase6";
 import { dueRelativeLabel, useBidDeadlines } from "@/lib/phase10a";
 import { usePendingFollowUpCount } from "@/lib/phase10c";
+import { usePendingSocialPostCount } from "@/lib/phase10d";
 
 interface StatCardProps {
   title: string;
@@ -203,6 +204,8 @@ export default function DashboardScreen() {
   // Phase 10C: follow-up approvals waiting — the card below renders
   // only when the count is above 0 (hidden at 0, by design).
   const { count: pendingFollowUpCount } = usePendingFollowUpCount();
+  // Phase 10D: scheduled social posts — same pattern, hidden at 0.
+  const { count: pendingSocialPostCount } = usePendingSocialPostCount();
   const { data: invoices } = trpc.invoices.list.useQuery();
   const { data: allRequests } = trpc.requests.list.useQuery();
 
@@ -454,6 +457,26 @@ export default function DashboardScreen() {
             </View>
             <Text className="text-sm text-muted mt-1">
               Follow-up messages waiting for owner approval — nothing goes out until you approve it.
+            </Text>
+          </Pressable>
+        )}
+
+        {/* Phase 10D — scheduled social posts. Shown only when N > 0
+            (hidden at 0, by design); tap → the social posts list. */}
+        {pendingSocialPostCount > 0 && (
+          <Pressable
+            onPress={() => router.push("/social-posts" as any)}
+            style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+            className="bg-warning/10 rounded-xl p-4 border border-warning/40 mb-6"
+          >
+            <View className="flex-row items-center justify-between">
+              <Text className="text-base font-semibold text-foreground">
+                Social posts scheduled: {pendingSocialPostCount}
+              </Text>
+              <Text className="text-sm text-primary font-medium">Review →</Text>
+            </View>
+            <Text className="text-sm text-muted mt-1">
+              Social posts scheduled and waiting for owner approval — nothing is posted until you approve it.
             </Text>
           </Pressable>
         )}
