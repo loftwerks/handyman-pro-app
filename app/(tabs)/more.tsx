@@ -162,6 +162,12 @@ export default function MoreScreen() {
             onPress={() => router.push("/bid-board" as any)}
           />
           <MenuItem
+            title="Company Documents"
+            subtitle="Licenses, insurance, W-9s, past projects, references"
+            icon="doc.text.fill"
+            onPress={() => router.push("/company-docs" as any)}
+          />
+          <MenuItem
             title="Customer Portal"
             subtitle="Customer self-service"
             icon="person.2.fill"

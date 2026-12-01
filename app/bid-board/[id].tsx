@@ -30,6 +30,15 @@ import {
   useUpdateOpportunity,
   type DueUrgency,
 } from "@/lib/phase10a";
+import {
+  completenessSummary,
+  useBidChecklist,
+  useBidDocuments,
+  useBidForms,
+  useBidPacket,
+  useBidTakeoffs,
+  useOutreachDrafts,
+} from "@/lib/phase10b";
 
 function Field({ label, value }: { label: string; value: string }) {
   return (
@@ -61,6 +70,14 @@ export default function BidOpportunityDetailScreen() {
   const { sources } = useBidSources();
   const updateMutation = useUpdateOpportunity();
   const screenMutation = useScreenOpportunity();
+  // Phase 10B — bidding summary (documents / takeoff / checklist / forms / packet / outreach).
+  const oppIdForBidding = oppId !== null && !Number.isNaN(oppId) ? oppId : null;
+  const { documents: bidDocuments } = useBidDocuments(oppIdForBidding);
+  const { takeoffs: bidTakeoffs } = useBidTakeoffs(oppIdForBidding);
+  const { items: bidChecklist } = useBidChecklist(oppIdForBidding);
+  const { forms: bidForms } = useBidForms(oppIdForBidding);
+  const { packet: bidPacket } = useBidPacket(oppIdForBidding);
+  const { drafts: outreachDrafts } = useOutreachDrafts(oppIdForBidding);
 
   const invalidate = () => {
     void utils.bidBoard.list.invalidate();
@@ -255,6 +272,41 @@ export default function BidOpportunityDetailScreen() {
           </Text>
         ) : null}
         {error ? <Text className="text-sm text-error mb-3">{error}</Text> : null}
+
+        {/* Phase 10B — Bid documents / takeoff / packet */}
+        <Text className="text-base font-semibold text-foreground mb-2">Bid documents / takeoff / packet</Text>
+        <View className="bg-surface rounded-xl p-4 border border-border mb-4">
+          <Text className="text-sm text-foreground">
+            {bidDocuments.length} document(s) · {bidTakeoffs.length} takeoff line(s) ·{" "}
+            {bidChecklist.filter((i) => i.status === "done" || i.status === "na").length} of{" "}
+            {bidChecklist.length} checklist items done · {bidForms.length} form(s)
+          </Text>
+          <Text className="text-sm text-muted mt-1">
+            Packet: {bidPacket ? `${bidPacket.status} — ${completenessSummary(bidPacket.completeness as { total: number; done: number; blocked: number; missing: string[] } | null)}` : "no packet yet — assemble from the Packet screen"}
+          </Text>
+          <Text className="text-sm text-muted mt-1">{outreachDrafts.length} outreach draft(s)</Text>
+          <View className="flex-row flex-wrap gap-2 mt-3">
+            {(
+              [
+                ["Documents", "documents"],
+                ["Takeoff", "takeoff"],
+                ["Checklist", "checklist"],
+                ["Forms", "forms"],
+                ["Bid packet", "packet"],
+                ["Outreach", "outreach"],
+              ] as const
+            ).map(([label, segment]) => (
+              <Pressable
+                key={segment}
+                onPress={() => router.push(`/bid-board/${opp.id}/${segment}` as never)}
+                style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+                className="bg-surface px-3 py-2 rounded-full border border-border"
+              >
+                <Text className="text-foreground text-sm font-semibold">{label}</Text>
+              </Pressable>
+            ))}
+          </View>
+        </View>
 
         {/* Status actions */}
         <Text className="text-base font-semibold text-foreground mb-2">Actions</Text>
