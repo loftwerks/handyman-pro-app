@@ -3,7 +3,10 @@
  *
  * - A takeoff is a measured quantity for one opportunity (label,
  *   quantity, unit). It is created by STAFF confirming a generator
- *   candidate (or by hand) — never auto-created.
+ *   candidate (or by hand) — never auto-created. `createBidTakeoff`
+ *   is IDEMPOTENT: confirming the same candidate twice returns the
+ *   existing row instead of a duplicate (QA D1, 2026-12-01 — same
+ *   pattern as 10A createScreenedOpportunity).
  * - `linkTakeoffToPriceBook` snapshots the CURRENT price-book
  *   unitPrice onto the takeoff (Phase 6 rule) and recomputes
  *   lineTotal. A later price-book change never re-prices the takeoff.
@@ -59,9 +62,50 @@ export async function getBidTakeoffById(businessId: number, id: number) {
   return result.length > 0 ? result[0] : null;
 }
 
+/**
+ * PURE: dedupe key for a takeoff row — (documentId, label, quantity,
+ * unit). The label is compared case- and whitespace-insensitively
+ * (mirror of the 10A dedupeKey normalisation: trim + lowercase, plus
+ * collapsing internal whitespace); quantity is normalised to 2
+ * decimals, the DB storage format, so 250 and "250.00" match.
+ */
+export function takeoffDedupeKey(row: {
+  documentId: number | null;
+  label: string;
+  quantity: string | number;
+  unit: string;
+}): string {
+  return `${row.documentId ?? "null"}|${row.label.trim().replace(/\s+/g, " ").toLowerCase()}|${toMoney(Number(row.quantity))}|${row.unit}`;
+}
+
+/**
+ * Find an existing takeoff for this business + opportunity with the
+ * same dedupe key as the candidate, or null. Same pattern as 10A
+ * findDuplicateBidOpportunity (load the opp's rows, compare keys).
+ */
+export async function findDuplicateBidTakeoff(
+  businessId: number,
+  opportunityId: number,
+  candidate: { documentId: number | null; label: string; quantity: string | number; unit: string },
+) {
+  const key = takeoffDedupeKey(candidate);
+  const existing = await getBidTakeoffs(businessId, opportunityId);
+  return existing.find((t) => takeoffDedupeKey(t) === key) ?? null;
+}
+
 export async function createBidTakeoff(data: InsertBidTakeoff): Promise<number> {
   const dbConn = await getDb();
   if (!dbConn) throw new Error("Database not available");
+  // Idempotent create (QA D1, 2026-12-01): confirming the same
+  // candidate twice returns the existing row's id instead of creating
+  // a duplicate — a double-tap / retry on "confirm" is harmless.
+  const duplicate = await findDuplicateBidTakeoff(data.businessId, data.opportunityId, {
+    documentId: data.documentId ?? null,
+    label: data.label,
+    quantity: data.quantity,
+    unit: data.unit,
+  });
+  if (duplicate) return duplicate.id;
   const quantity = Number(data.quantity);
   const unitPrice = data.unitPrice != null ? Number(data.unitPrice) : null;
   const result = await dbConn.insert(bidTakeoffs).values({

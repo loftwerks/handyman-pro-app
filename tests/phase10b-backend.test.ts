@@ -33,7 +33,8 @@ import {
   extractTextFromPdfBytes,
   extractTextFromPlainText,
 } from "../server/bidDocs";
-import { buildFormFieldValues, computePacketCompleteness } from "../server/bidForms";
+import { buildFormFieldValues, checklistDedupeKey, computePacketCompleteness } from "../server/bidForms";
+import { takeoffDedupeKey } from "../server/bidTakeoffs";
 import { buildOutreachDraft } from "../server/bidOutreach";
 import { generateInvoicePdf } from "../server/invoicePdf";
 import { buildSampleSolicitationText } from "../scripts/seed-demo-data";
@@ -540,6 +541,47 @@ describe("buildChecklistFromSolicitation", () => {
       4,
     );
     expect(candidates.filter((c) => c.category === "deadline")).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Pure: confirm dedupe keys (QA D1/D2 — idempotent create / confirm)
+// ---------------------------------------------------------------------------
+
+describe("takeoffDedupeKey", () => {
+  const base = { documentId: 12, label: "Remove and replace concrete curb", quantity: 250, unit: "lf" };
+
+  it("matches the same takeoff despite case, whitespace and quantity format", () => {
+    expect(takeoffDedupeKey({ ...base, label: "  remove  and REPLACE concrete curb " })).toBe(
+      takeoffDedupeKey(base),
+    );
+    expect(takeoffDedupeKey({ ...base, quantity: "250.00" })).toBe(takeoffDedupeKey(base));
+    expect(takeoffDedupeKey({ ...base, quantity: 250.0 })).toBe(takeoffDedupeKey(base));
+  });
+
+  it("differs when document, label, quantity or unit differ", () => {
+    expect(takeoffDedupeKey({ ...base, documentId: 13 })).not.toBe(takeoffDedupeKey(base));
+    expect(takeoffDedupeKey({ ...base, documentId: null })).not.toBe(takeoffDedupeKey(base));
+    expect(takeoffDedupeKey({ ...base, label: "Remove and replace concrete sidewalk" })).not.toBe(
+      takeoffDedupeKey(base),
+    );
+    expect(takeoffDedupeKey({ ...base, quantity: 251 })).not.toBe(takeoffDedupeKey(base));
+    expect(takeoffDedupeKey({ ...base, unit: "sf" })).not.toBe(takeoffDedupeKey(base));
+  });
+});
+
+describe("checklistDedupeKey", () => {
+  const base = { category: "bond", title: "Bid bond (5%)" };
+
+  it("matches the same item despite case and whitespace", () => {
+    expect(checklistDedupeKey({ ...base, title: "  bid  BOND (5%) " })).toBe(checklistDedupeKey(base));
+  });
+
+  it("differs when category or title differ", () => {
+    expect(checklistDedupeKey({ ...base, category: "insurance" })).not.toBe(checklistDedupeKey(base));
+    expect(checklistDedupeKey({ ...base, title: "Performance bond (100%)" })).not.toBe(
+      checklistDedupeKey(base),
+    );
   });
 });
 

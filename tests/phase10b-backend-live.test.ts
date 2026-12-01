@@ -103,6 +103,7 @@ describe.skipIf(!hasDb)("phase10b — live (real db)", () => {
   let scratchDocId = 0;
   let scratchPdfDocId = 0;
   let scratchFlateDocId = 0;
+  const scratchDedupeDocIds: number[] = [];
   let scratchLicenseDocId = 0;
   let scratchOutreachId = 0;
   const scratchTakeoffIds: number[] = [];
@@ -186,6 +187,9 @@ describe.skipIf(!hasDb)("phase10b — live (real db)", () => {
     if (scratchDocId) await conn.delete(bidDocuments).where(eq(bidDocuments.id, scratchDocId)).catch(() => undefined);
     if (scratchPdfDocId) await conn.delete(bidDocuments).where(eq(bidDocuments.id, scratchPdfDocId)).catch(() => undefined);
     if (scratchFlateDocId) await conn.delete(bidDocuments).where(eq(bidDocuments.id, scratchFlateDocId)).catch(() => undefined);
+    for (const id of scratchDedupeDocIds) {
+      await conn.delete(bidDocuments).where(eq(bidDocuments.id, id)).catch(() => undefined);
+    }
     if (scratchOppId) {
       await conn.delete(bidPackets).where(eq(bidPackets.opportunityId, scratchOppId)).catch(() => undefined);
       await conn.delete(bidOpportunities).where(eq(bidOpportunities.id, scratchOppId)).catch(() => undefined);
@@ -489,6 +493,75 @@ describe.skipIf(!hasDb)("phase10b — live (real db)", () => {
     const completeness = result.completeness as { total: number; missing: string[] };
     expect(completeness.total).toBe(11);
     expect(completeness.missing.length).toBeGreaterThan(0);
+  });
+
+  it("takeoff create dedupes: confirming the same candidate twice returns the same row (QA D1)", async () => {
+    const uploaded = await callerB1.bidDocs.upload({
+      opportunityId: scratchOppId,
+      kind: "solicitation",
+      fileName: `dedupe-solicitation-${RUN_ID}.txt`,
+      base64: Buffer.from(`Dedupe solicitation ${RUN_ID}\n- Remove and replace concrete curb: 250 LF\n`, "utf8").toString(
+        "base64",
+      ),
+      contentType: "text/plain",
+    });
+    scratchDedupeDocIds.push(uploaded!.id);
+    scratchDocStorageKeys.push(uploaded!.storageKey);
+
+    const input = {
+      opportunityId: scratchOppId,
+      documentId: uploaded!.id,
+      label: `Remove and replace concrete curb ${RUN_ID}`,
+      quantity: 250,
+      unit: "lf" as const,
+    };
+    const first = await callerB1.bidTakeoffs.create(input);
+    scratchTakeoffIds.push(first!.id);
+
+    // Identical second confirm (the double-tap / retry case) returns
+    // the existing row instead of creating a duplicate.
+    const second = await callerB1.bidTakeoffs.create(input);
+    expect(second!.id).toBe(first!.id);
+
+    const matching = (await callerB1.bidTakeoffs.list({ opportunityId: scratchOppId })).filter(
+      (t) => t!.label === input.label,
+    );
+    expect(matching).toHaveLength(1);
+    expect(matching[0]!.id).toBe(first!.id);
+  });
+
+  it("checklist confirm dedupes: confirming the same candidate twice returns the same row (QA D2)", async () => {
+    const item = { category: "bond" as const, title: `Bid bond (5%) ${RUN_ID}` };
+    const first = await callerB1.bidChecklist.confirm({ opportunityId: scratchOppId, items: [item] });
+    expect(first).toHaveLength(1);
+    scratchChecklistIds.push(first[0]!.id);
+
+    // Same candidate again, with different casing/whitespace — still
+    // the same row (the QA case: ids 15+16 for "Bid bond (5%)").
+    const second = await callerB1.bidChecklist.confirm({
+      opportunityId: scratchOppId,
+      items: [{ category: "bond" as const, title: `  BID  bond (5%) ${RUN_ID} ` }],
+    });
+    expect(second).toHaveLength(1);
+    expect(second[0]!.id).toBe(first[0]!.id);
+
+    // A duplicate inside one batch also returns the existing row twice.
+    const batch = await callerB1.bidChecklist.confirm({
+      opportunityId: scratchOppId,
+      items: [
+        { category: "form" as const, title: `Bid form ${RUN_ID}` },
+        { category: "form" as const, title: `Bid form ${RUN_ID}` },
+      ],
+    });
+    expect(batch).toHaveLength(2);
+    expect(batch[0]!.id).toBe(batch[1]!.id);
+    scratchChecklistIds.push(batch[0]!.id);
+
+    const matching = (await callerB1.bidChecklist.list({ opportunityId: scratchOppId })).filter(
+      (c) => c!.title === item.title,
+    );
+    expect(matching).toHaveLength(1);
+    expect(matching[0]!.id).toBe(first[0]!.id);
   });
 
   it("cross-tenant reads return NOT_FOUND on every 10B router", async () => {

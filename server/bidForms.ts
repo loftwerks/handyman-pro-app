@@ -3,7 +3,11 @@
  *
  * - Checklist rows are created by STAFF confirming generator
  *   candidates (confirmChecklistCandidates, bulk) or by hand; the
- *   generator never creates rows itself.
+ *   generator never creates rows itself. Confirm is IDEMPOTENT:
+ *   confirming the same candidate twice returns the existing row
+ *   instead of a duplicate (QA D2, 2026-12-01 — same pattern as 10A
+ *   createScreenedOpportunity; a duplicate pending item would block
+ *   packet assembly).
  * - `fillFormFromProfile` is DETERMINISTIC (Phase 9 §3): values come
  *   only from the business settings row, the bid profile, company
  *   documents, and the opportunity's takeoff total. A value that is
@@ -88,6 +92,32 @@ export async function createBidChecklistItem(data: InsertBidChecklistItem): Prom
   return result[0].insertId;
 }
 
+/**
+ * PURE: dedupe key for a checklist item — (category, title). The title
+ * is compared case- and whitespace-insensitively (mirror of the 10A
+ * dedupeKey normalisation: trim + lowercase, plus collapsing internal
+ * whitespace so "Bid  bond (5%)" matches "Bid bond (5%)").
+ */
+export function checklistDedupeKey(row: { category: string; title: string }): string {
+  return `${row.category}|${row.title.trim().replace(/\s+/g, " ").toLowerCase()}`;
+}
+
+/**
+ * Find an existing checklist item for this business + opportunity
+ * with the same dedupe key as the candidate, or null. Same pattern
+ * as 10A findDuplicateBidOpportunity (load the opp's rows, compare
+ * keys).
+ */
+export async function findDuplicateBidChecklistItem(
+  businessId: number,
+  opportunityId: number,
+  candidate: { category: BidChecklistCategory; title: string },
+) {
+  const key = checklistDedupeKey(candidate);
+  const existing = await getBidChecklistItems(businessId, opportunityId);
+  return existing.find((c) => checklistDedupeKey(c) === key) ?? null;
+}
+
 /** Bulk-confirm generator candidates into real rows. Returns the created ids. */
 export async function confirmChecklistCandidates(
   businessId: number,
@@ -102,6 +132,18 @@ export async function confirmChecklistCandidates(
 ): Promise<number[]> {
   const ids: number[] = [];
   for (const item of items) {
+    // Idempotent confirm (QA D2, 2026-12-01): a candidate confirmed
+    // twice returns the existing row's id instead of creating a
+    // duplicate. Checked per item so a duplicate inside one batch
+    // also dedupes (the first insert is visible to the second lookup).
+    const duplicate = await findDuplicateBidChecklistItem(businessId, opportunityId, {
+      category: item.category,
+      title: item.title,
+    });
+    if (duplicate) {
+      ids.push(duplicate.id);
+      continue;
+    }
     ids.push(
       await createBidChecklistItem({
         businessId,
