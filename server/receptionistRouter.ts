@@ -2,11 +2,13 @@
  * Phase 10C — receptionist + follow-up routers (backend only).
  *
  * - `receptionist`: settings (admin for update), voice status, call
- *   list/get, callsForClient (calls are NOT a section of
+ *   list/get, calls.details, callsForClient (calls are NOT a section of
  *   clients.detail — that 10-section Phase 5 contract is left
- *   untouched; calls surface through this dedicated query), completeCall
- *   (staff manual path), callerProfile lookup, identify.
- * - `followUp`: list/get, draft (deterministic template), approve /
+ *   untouched; calls surface through this dedicated query), createCall
+ *   (staff manual log-a-call), completeCall (staff manual path),
+ *   callerProfile lookup, identify.
+ * - `followUp`: list/get, draft (deterministic template), update
+ *   (edit a draft / pending-approval body/subject), approve /
  *   decline / send (admin — the approval gate), pendingCount.
  *
  * Scoping (Phase 8 rules): every business procedure uses
@@ -27,6 +29,7 @@ import {
   OUTBOUND_MESSAGE_KINDS,
   OUTBOUND_MESSAGE_STATUSES,
   PHONE_CALL_CLASSIFICATIONS,
+  PHONE_CALL_DIRECTIONS,
   PHONE_CALL_HANDLED_BY,
 } from "../drizzle/schema";
 
@@ -64,6 +67,20 @@ const settingsUpdateSchema = z.object({
   emergencyKeywords: z.array(z.string().min(1)).optional(),
   enabled: z.boolean().optional(),
   requireApprovalForAutomatedFollowUps: z.boolean().optional(),
+});
+
+const createCallInputSchema = z.object({
+  phoneNumber: z.string().min(7).max(20),
+  callerName: z.string().min(1).max(255).optional().nullable(),
+  direction: z.enum(PHONE_CALL_DIRECTIONS).optional(),
+  classification: classificationSchema.optional(),
+  handledBy: handledBySchema.optional(),
+  startedAt: z.coerce.date().optional().nullable(),
+  notes: z.string().max(5000).optional().nullable(),
+  summary: z.string().max(5000).optional().nullable(),
+  details: z
+    .array(z.object({ fieldKey: z.string().min(1).max(100), fieldValue: z.string().min(1).max(5000) }))
+    .optional(),
 });
 
 const completeCallOutcomeSchema = z.object({
@@ -123,6 +140,28 @@ export const receptionistRouter = router({
     get: protectedProcedure
       .input(z.object({ id: z.number().int().positive() }))
       .query(async ({ ctx, input }) => getCallOrThrow(ctxBusinessId(ctx), input.id)),
+
+    /** Structured details captured on one call, oldest first. */
+    details: protectedProcedure
+      .input(z.object({ callId: z.number().int().positive() }))
+      .query(async ({ ctx, input }) => {
+        await getCallOrThrow(ctxBusinessId(ctx), input.callId);
+        return receptionist.getCallDetails(ctxBusinessId(ctx), input.callId);
+      }),
+  }),
+
+  /**
+   * Staff manual path: log a call directly (Log-a-call screen).
+   * No auto-classification, no lead creation — those happen on
+   * completeCall. The caller is identified (client/lead link + name
+   * from the match) and a callerProfile is created for a new number.
+   */
+  createCall: protectedProcedure.input(createCallInputSchema).mutation(async ({ ctx, input }) => {
+    try {
+      return await receptionist.createCall(ctxBusinessId(ctx), input);
+    } catch (error) {
+      throw toBadRequest(error);
+    }
   }),
 
   /** Calls for one client — the dedicated query (clients.detail keeps its 10 sections). */
@@ -222,6 +261,36 @@ export const followUpRouter = router({
       await getMessageOrThrow(businessId, input.id);
       try {
         return await followUp.approveOutboundMessage(businessId, input.id, ctx.user.id);
+      } catch (error) {
+        throw toBadRequest(error);
+      }
+    }),
+
+  /**
+   * Owner/admin edit of a draft / pending-approval message's wording —
+   * fix it before approving instead of declining + re-drafting.
+   * Approved/sent/declined/failed rows are immutable (BAD_REQUEST).
+   */
+  update: adminProcedure
+    .input(
+      z
+        .object({
+          id: z.number().int().positive(),
+          body: z.string().min(1).max(20000).optional(),
+          subject: z.string().max(255).optional().nullable(),
+        })
+        .refine((v) => v.body != null || v.subject !== undefined, {
+          message: "At least one of body or subject is required",
+        }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const businessId = ctxBusinessId(ctx);
+      await getMessageOrThrow(businessId, input.id);
+      try {
+        return await followUp.updateOutboundMessageContent(businessId, input.id, {
+          body: input.body,
+          subject: input.subject,
+        });
       } catch (error) {
         throw toBadRequest(error);
       }

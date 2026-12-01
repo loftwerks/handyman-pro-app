@@ -106,6 +106,29 @@ export async function updateOutboundMessage(
   return getOutboundMessageById(businessId, id);
 }
 
+/**
+ * Edit the body/subject of an outbound message — ONLY while it is a
+ * 'draft' or 'pending_approval'. Approved/sent/declined/failed rows
+ * are immutable: the owner fixes the wording before approving instead
+ * of declining + re-drafting. Throws on a missing row or a locked
+ * status (the router maps both).
+ */
+export async function updateOutboundMessageContent(
+  businessId: number,
+  id: number,
+  data: { body?: string; subject?: string | null },
+): Promise<OutboundMessage | null> {
+  const row = await getOutboundMessageById(businessId, id);
+  if (!row) throw new Error(`Outbound message ${id} not found`);
+  if (row.status !== "draft" && row.status !== "pending_approval") {
+    throw new Error(`Outbound message ${id} is ${row.status} — only drafts or pending approvals can be edited`);
+  }
+  const patch: Partial<InsertOutboundMessage> = {};
+  if (data.body != null) patch.body = data.body;
+  if (data.subject !== undefined) patch.subject = data.subject;
+  return updateOutboundMessage(businessId, id, patch);
+}
+
 /** Approvals awaiting the owner: outboundMessages in 'pending_approval'. */
 export async function countPendingOutboundMessages(businessId: number): Promise<number> {
   const dbConn = await getDb();

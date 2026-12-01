@@ -45,6 +45,7 @@ import {
   type Lead,
   type PhoneCall,
   type PhoneCallClassification,
+  type PhoneCallDirection,
   type PhoneCallHandledBy,
   type ReceptionistSettings,
 } from "../drizzle/schema";
@@ -265,6 +266,67 @@ export async function updatePhoneCall(
   return getPhoneCallById(businessId, id);
 }
 
+export interface CreateCallInput {
+  phoneNumber: string;
+  callerName?: string | null;
+  direction?: PhoneCallDirection;
+  classification?: PhoneCallClassification;
+  handledBy?: PhoneCallHandledBy;
+  startedAt?: Date | null;
+  notes?: string | null;
+  summary?: string | null;
+  details?: CallDetailInput[];
+}
+
+/**
+ * Staff manual path: log a call directly (Log-a-call screen). The
+ * caller is identified — client/lead link + name from the match when
+ * present — and a callerProfile row is created for a new number with
+ * callCount 0 (the count bumps on completeCall, not here). The
+ * classification defaults to 'unknown' and is NOT auto-classified
+ * here; it is set by completeCall or passed explicitly. No Lead is
+ * created here — lead creation happens on completeCall, per the
+ * existing flow.
+ */
+export async function createCall(businessId: number, input: CreateCallInput): Promise<PhoneCall | null> {
+  const normalized = normalizePhone(input.phoneNumber);
+  if (!normalized) throw new Error(`Cannot log a call for unusable number: ${input.phoneNumber}`);
+  const identified = await identifyCaller(businessId, normalized);
+  const callerName =
+    input.callerName ?? identified.client?.name ?? identified.lead?.name ?? identified.profile?.displayName ?? null;
+  const callId = await createPhoneCall({
+    businessId,
+    callerNumber: normalized,
+    callerName,
+    direction: input.direction ?? "inbound",
+    classification: input.classification ?? "unknown",
+    clientId: identified.client?.id ?? null,
+    leadId: identified.lead?.id ?? null,
+    providerCallSid: null,
+    startedAt: input.startedAt ?? new Date(),
+    durationSeconds: null,
+    transcript: null,
+    summary: input.summary ?? null,
+    urgent: false,
+    handledBy: input.handledBy ?? "staff",
+    completedAt: null,
+    notes: input.notes ?? null,
+  });
+  // New number: remember the caller (callCount 0 — the count bumps on
+  // completeCall). An existing profile is left untouched.
+  if (!identified.profile) {
+    await upsertCallerProfile(businessId, {
+      phoneNumber: normalized,
+      displayName: callerName ?? `Unknown caller ${normalized}`,
+      clientId: identified.client?.id ?? null,
+    }).catch(() => undefined);
+  }
+  if (input.details && input.details.length > 0) {
+    await captureCallDetails(businessId, callId, input.details);
+  }
+  return getPhoneCallById(businessId, callId);
+}
+
 // ---------------------------------------------------------------------------
 // Call details (structured capture)
 // ---------------------------------------------------------------------------
@@ -276,7 +338,7 @@ export async function getCallDetails(businessId: number, callId: number) {
     .select()
     .from(callDetails)
     .where(and(eq(callDetails.businessId, businessId), eq(callDetails.callId, callId)))
-    .orderBy(callDetails.id);
+    .orderBy(callDetails.createdAt, callDetails.id);
 }
 
 export interface CallDetailInput {

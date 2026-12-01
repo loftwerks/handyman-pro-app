@@ -29,6 +29,7 @@ import {
 } from "../server/integrations/twilioVoice";
 import { verifyTwilioSignature } from "../server/integrations/twilio";
 import type {
+  CallDetail,
   CallerProfile,
   OutboundMessage,
   PhoneCall,
@@ -68,6 +69,8 @@ vi.mock("../server/receptionist", async (importOriginal) => {
     getPhoneCallById: fn(),
     getPhoneCalls: fn(),
     getPhoneCallsForClient: fn(),
+    getCallDetails: fn(),
+    createCall: fn(),
     getCallerProfileByPhone: fn(),
     identifyCaller: fn(),
     completeCall: fn(),
@@ -82,6 +85,7 @@ vi.mock("../server/followUp", async (importOriginal) => {
     getOutboundMessages: fn(),
     getOutboundMessageById: fn(),
     draftFollowUp: fn(),
+    updateOutboundMessageContent: fn(),
     approveOutboundMessage: fn(),
     declineOutboundMessage: fn(),
     sendOutboundMessage: fn(),
@@ -191,6 +195,15 @@ const PROFILE: CallerProfile = {
   notes: null,
   createdAt: new Date("2026-01-01T00:00:00Z"),
   updatedAt: new Date("2026-01-01T00:00:00Z"),
+};
+
+const DETAIL: CallDetail = {
+  id: 1,
+  businessId: 1,
+  callId: 1,
+  fieldKey: "service_needed",
+  fieldValue: "Fix leaking kitchen faucet",
+  createdAt: new Date("2026-01-01T10:01:00Z"),
 };
 
 const MESSAGE: OutboundMessage = {
@@ -677,6 +690,34 @@ describe("receptionist router", () => {
     await expectCode(caller.receptionist.completeCall({ callId: 999 }), "NOT_FOUND");
   });
 
+  it("createCall passes the input through and returns the created call; a bad number is BAD_REQUEST", async () => {
+    mockedReceptionist.createCall.mockResolvedValue(CALL);
+    const caller = callerFor(officeUser);
+    const created = await caller.receptionist.createCall({
+      phoneNumber: "(313) 555-0142",
+      summary: "Logged by staff.",
+      details: [{ fieldKey: "service_needed", fieldValue: "leak repair" }],
+    });
+    expect(created).toEqual(CALL);
+    expect(mockedReceptionist.createCall).toHaveBeenCalledWith(1, {
+      phoneNumber: "(313) 555-0142",
+      summary: "Logged by staff.",
+      details: [{ fieldKey: "service_needed", fieldValue: "leak repair" }],
+    });
+    mockedReceptionist.createCall.mockRejectedValue(new Error("Cannot log a call for unusable number: 000-0000"));
+    await expectCode(caller.receptionist.createCall({ phoneNumber: "000-0000" }), "BAD_REQUEST");
+  });
+
+  it("calls.details returns the call's details; a missing or cross-tenant call is NOT_FOUND", async () => {
+    mockedReceptionist.getPhoneCallById.mockResolvedValue(CALL);
+    mockedReceptionist.getCallDetails.mockResolvedValue([DETAIL]);
+    const caller = callerFor(ownerUser);
+    expect(await caller.receptionist.calls.details({ callId: 1 })).toEqual([DETAIL]);
+    expect(mockedReceptionist.getCallDetails).toHaveBeenCalledWith(1, 1);
+    mockedReceptionist.getPhoneCallById.mockResolvedValue(null);
+    await expectCode(caller.receptionist.calls.details({ callId: 999 }), "NOT_FOUND");
+  });
+
   it("callerProfile returns the profile or null; identify returns the match", async () => {
     mockedReceptionist.getCallerProfileByPhone.mockResolvedValue(PROFILE);
     const caller = callerFor(ownerUser);
@@ -723,6 +764,38 @@ describe("followUp router", () => {
       caller.followUp.draft({ kind: "estimate_followup", channel: "email", target: {} }),
       "BAD_REQUEST",
     );
+  });
+
+  it("update edits a draft or pending-approval body/subject and is admin-only", async () => {
+    mockedFollowUp.getOutboundMessageById.mockResolvedValue(MESSAGE);
+    mockedFollowUp.updateOutboundMessageContent.mockResolvedValue({ ...MESSAGE, body: "Hi Angela, edited." });
+    const caller = callerFor(ownerUser);
+    const edited = await caller.followUp.update({ id: 1, body: "Hi Angela, edited." });
+    expect(edited?.body).toBe("Hi Angela, edited.");
+    expect(mockedFollowUp.updateOutboundMessageContent).toHaveBeenCalledWith(1, 1, {
+      body: "Hi Angela, edited.",
+      subject: undefined,
+    });
+    const pending = { ...MESSAGE, status: "pending_approval" as const };
+    mockedFollowUp.getOutboundMessageById.mockResolvedValue(pending);
+    mockedFollowUp.updateOutboundMessageContent.mockResolvedValue({ ...pending, subject: "New subject" });
+    expect((await caller.followUp.update({ id: 1, subject: "New subject" }))?.subject).toBe("New subject");
+    await expectCode(callerFor(officeUser).followUp.update({ id: 1, body: "x" }), "FORBIDDEN");
+    await expectCode(callerFor(techUser).followUp.update({ id: 1, body: "x" }), "FORBIDDEN");
+    await expectCode(caller.followUp.update({ id: 1 }), "BAD_REQUEST");
+  });
+
+  it("update refuses approved/sent/declined/failed rows as BAD_REQUEST and missing rows as NOT_FOUND", async () => {
+    const caller = callerFor(ownerUser);
+    for (const status of ["approved", "sent", "declined", "failed"] as const) {
+      mockedFollowUp.getOutboundMessageById.mockResolvedValue({ ...MESSAGE, status });
+      mockedFollowUp.updateOutboundMessageContent.mockRejectedValue(
+        new Error(`Outbound message 1 is ${status} — only drafts or pending approvals can be edited`),
+      );
+      await expectCode(caller.followUp.update({ id: 1, body: "Too late." }), "BAD_REQUEST");
+    }
+    mockedFollowUp.getOutboundMessageById.mockResolvedValue(null);
+    await expectCode(caller.followUp.update({ id: 999, body: "x" }), "NOT_FOUND");
   });
 
   it("approve / decline / send are admin-only; missing rows are NOT_FOUND", async () => {

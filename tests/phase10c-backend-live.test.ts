@@ -46,6 +46,7 @@ const RUN_ID = Date.now().toString(36);
 /** Scratch phone numbers (fictional 313 numbers, never a real client). */
 const SCRATCH_PHONE = "3135550199";
 const SCRATCH_PHONE_2 = "3135550188";
+const SCRATCH_PHONE_3 = "3135550166";
 
 function makeStaffCtx(businessId: number, role: "owner" | "admin" | "office" | "technician" = "owner") {
   const user = {
@@ -84,7 +85,7 @@ async function expectCode(promise: Promise<unknown>, code: string) {
 const scratchCallIds: number[] = [];
 const scratchLeadIds: number[] = [];
 const scratchMessageIds: number[] = [];
-const scratchPhones = new Set<string>([SCRATCH_PHONE, SCRATCH_PHONE_2]);
+const scratchPhones = new Set<string>([SCRATCH_PHONE, SCRATCH_PHONE_2, SCRATCH_PHONE_3]);
 
 async function cleanupScratch(): Promise<void> {
   const conn = await db.getDb();
@@ -365,6 +366,111 @@ describe("phase10c live", () => {
     expect(matches.length).toBe(1);
     expect(matches[0].source).toBe("phone");
     expect(matches[0].name).toBe(`Unknown caller ${SCRATCH_PHONE_2}`);
+  });
+
+  it("createCall links a matched client, creates a profile for a new number, and creates no lead", async () => {
+    if (!hasDb) return;
+    // Matched client: Marcus's number links client 1 + his name, stays unclassified.
+    const marcusCall = await b1.receptionist.createCall({
+      phoneNumber: "(313) 555-0142",
+      summary: "Logged by staff.",
+    });
+    expect(marcusCall).not.toBeNull();
+    scratchCallIds.push(marcusCall!.id);
+    expect(marcusCall?.clientId).toBe(1);
+    expect(marcusCall?.leadId).toBeNull();
+    expect(marcusCall?.callerName).toBe("Marcus Johnson");
+    expect(marcusCall?.classification).toBe("unknown");
+    expect(marcusCall?.handledBy).toBe("staff");
+    expect(marcusCall?.completedAt).toBeNull();
+    // Fresh number: profile created with callCount 0, no lead, explicit classification kept.
+    const leadsBefore = (await db.getLeads(1)).length;
+    const fresh = await b1.receptionist.createCall({
+      phoneNumber: SCRATCH_PHONE_3,
+      callerName: "Scratch Caller",
+      classification: "other",
+      details: [{ fieldKey: "service_needed", fieldValue: "leak repair" }],
+    });
+    expect(fresh).not.toBeNull();
+    scratchCallIds.push(fresh!.id);
+    expect(fresh?.clientId).toBeNull();
+    expect(fresh?.leadId).toBeNull();
+    expect(fresh?.classification).toBe("other");
+    expect(fresh?.callerName).toBe("Scratch Caller");
+    const profile = await receptionist.getCallerProfileByPhone(1, SCRATCH_PHONE_3);
+    expect(profile).not.toBeNull();
+    expect(profile?.displayName).toBe("Scratch Caller");
+    expect(profile?.callCount).toBe(0);
+    expect(profile?.lastCalledAt).toBeNull();
+    expect((await db.getLeads(1)).length).toBe(leadsBefore);
+    // Details round-trip through the new query, oldest first.
+    const details = await b1.receptionist.calls.details({ callId: fresh!.id });
+    expect(details.map((d) => `${d.fieldKey}: ${d.fieldValue}`)).toEqual(["service_needed: leak repair"]);
+    // The row is invisible to the other tenant.
+    await expectCode(b2.receptionist.calls.get({ id: fresh!.id }), "NOT_FOUND");
+    await expectCode(b2.receptionist.calls.details({ callId: fresh!.id }), "NOT_FOUND");
+  });
+
+  it("calls.details returns the seeded call's details oldest first", async () => {
+    if (!hasDb) return;
+    const calls = await receptionist.getPhoneCalls(1);
+    // The seeded emergency call (not the scratch Marcus call logged by
+    // the createCall test above, which shares the number).
+    const emergency = calls.find((c) => c.callerNumber === "3135550142" && c.classification === "emergency")!;
+    expect(emergency).toBeDefined();
+    const details = await b1.receptionist.calls.details({ callId: emergency.id });
+    expect(details.map((d) => d.fieldKey)).toEqual(["service_needed", "address", "callback_number"]);
+  });
+
+  it("followUp.update edits draft and pending_approval wording, then approve keeps the new body; locked rows refuse", async () => {
+    if (!hasDb) return;
+    const { message } = await b1.followUp.draft({
+      kind: "review_request",
+      channel: "email",
+      target: { clientId: 1 },
+    });
+    scratchMessageIds.push(message.id);
+    const editedDraft = await b1.followUp.update({ id: message.id, body: "Hi Marcus,\n\nEdited before approval." });
+    expect(editedDraft?.body).toContain("Edited before approval");
+    expect(editedDraft?.status).toBe("draft");
+    // Pending-approval row: queue one for a distinct target (a tick row
+    // for the same target dedupes to the same pending_approval row).
+    const queued = await followUp.queueFromAutomation(1, {
+      kind: "past_customer_checkin",
+      clientId: 10,
+      channel: "email",
+      recipientAddress: "grace.miller@example.com",
+      subject: "Checking in — ready for your next project?",
+      body: "Hi Grace Miller,\n\nOriginal body.",
+    });
+    expect(queued.queued).toBe(true);
+    expect(queued.message).not.toBeNull();
+    expect(queued.message?.status).toBe("pending_approval");
+    scratchMessageIds.push(queued.message!.id);
+    const editedPending = await b1.followUp.update({
+      id: queued.message!.id,
+      subject: "Edited subject",
+      body: "Hi Grace Miller,\n\nEdited body.",
+    });
+    expect(editedPending?.subject).toBe("Edited subject");
+    expect(editedPending?.body).toContain("Edited body");
+    expect(editedPending?.status).toBe("pending_approval");
+    // Approve the draft: the edited body survives approval.
+    const approved = await b1.followUp.approve({ id: message.id });
+    expect(approved?.status).toBe("approved");
+    expect(approved?.body).toContain("Edited before approval");
+    // Approved + declined rows are immutable now.
+    await expectCode(b1.followUp.update({ id: message.id, body: "Too late." }), "BAD_REQUEST");
+    const declined = (await followUp.getOutboundMessages(1)).find(
+      (m) => m.status === "declined" && m.kind === "past_customer_checkin",
+    );
+    expect(declined).toBeDefined();
+    await expectCode(b1.followUp.update({ id: declined!.id, body: "Nope." }), "BAD_REQUEST");
+    // Cross-tenant: b2 cannot see or edit either row.
+    await expectCode(b2.followUp.update({ id: message.id, body: "x" }), "NOT_FOUND");
+    await expectCode(b2.followUp.update({ id: queued.message!.id, body: "x" }), "NOT_FOUND");
+    // Office staff cannot edit (admin-only).
+    await expectCode(office.followUp.update({ id: queued.message!.id, body: "x" }), "FORBIDDEN");
   });
 
   it("approval gate end-to-end: draft -> approve -> send refuses not_configured, row stays approved", async () => {
