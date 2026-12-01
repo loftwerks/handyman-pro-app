@@ -32,6 +32,7 @@ import {
   startOfWeek,
 } from "@/lib/phase6";
 import { dueRelativeLabel, useBidDeadlines } from "@/lib/phase10a";
+import { usePendingFollowUpCount } from "@/lib/phase10c";
 
 interface StatCardProps {
   title: string;
@@ -198,8 +199,10 @@ export default function DashboardScreen() {
   const { data: schedulerStatus } = trpc.system.schedulerStatus.useQuery();
   const { data: overdueInvoices, refetch: refetchOverdue } = trpc.invoices.overdue.useQuery();
   const { data: unanswered } = trpc.estimates.unanswered.useQuery();
-  // Phase 10A: bids due within 14 days, for the "Bids due soon" card.
   const { deadlines: bidsDueSoon } = useBidDeadlines(14);
+  // Phase 10C: follow-up approvals waiting — the card below renders
+  // only when the count is above 0 (hidden at 0, by design).
+  const { count: pendingFollowUpCount } = usePendingFollowUpCount();
   const { data: invoices } = trpc.invoices.list.useQuery();
   const { data: allRequests } = trpc.requests.list.useQuery();
 
@@ -432,6 +435,27 @@ export default function DashboardScreen() {
               </Pressable>
             ))}
           </View>
+        )}
+
+        {/* Phase 10C — approvals waiting. Shown only when N > 0 (hidden
+            at 0, by design); tap → the follow-up approval queue. The
+            revenue figures above are untouched. */}
+        {pendingFollowUpCount > 0 && (
+          <Pressable
+            onPress={() => router.push("/follow-up" as any)}
+            style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+            className="bg-warning/10 rounded-xl p-4 border border-warning/40 mb-6"
+          >
+            <View className="flex-row items-center justify-between">
+              <Text className="text-base font-semibold text-foreground">
+                Approvals waiting: {pendingFollowUpCount}
+              </Text>
+              <Text className="text-sm text-primary font-medium">Review →</Text>
+            </View>
+            <Text className="text-sm text-muted mt-1">
+              Follow-up messages waiting for owner approval — nothing goes out until you approve it.
+            </Text>
+          </Pressable>
         )}
 
         {/* Scheduler status — a stale last run or an error means the daily

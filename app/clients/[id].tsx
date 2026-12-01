@@ -28,6 +28,12 @@ import {
   type ClientProperty,
 } from "@/lib/phase5";
 import { CommunicationStatusPill } from "@/components/integration-status-badge";
+import {
+  callClassificationLabel,
+  formatCallDate,
+  formatCallDuration,
+  useCallsForClient,
+} from "@/lib/phase10c";
 
 function Section({ title, actionLabel, onAction, children }: {
   title: string;
@@ -154,6 +160,10 @@ export default function ClientDetailScreen() {
 
   const { data: detail, isLoading } = trpc.clients.detail.useQuery({ id: clientId });
   const { data: allTags } = trpc.clients.tags.useQuery();
+  // Phase 10C: the client's phone calls via the dedicated query —
+  // clients.detail keeps its 10 sections; this is a small link-only
+  // addition, not a restructure.
+  const { calls: clientCalls } = useCallsForClient(Number.isNaN(clientId) ? null : clientId);
 
   const [showPropertyForm, setShowPropertyForm] = useState(false);
   const [editingPropertyId, setEditingPropertyId] = useState<number | null>(null);
@@ -790,6 +800,35 @@ export default function ClientDetailScreen() {
             ))
           ) : (
             <EmptyRow text="No communications logged yet" />
+          )}
+        </Section>
+
+        {/* Phone calls (Phase 10C): the client's calls via
+            receptionist.callsForClient — a small link-only addition;
+            clients.detail itself is untouched (still 10 sections). */}
+        <Section title="Phone calls">
+          {clientCalls.length > 0 ? (
+            clientCalls.map((call) => (
+              <Pressable
+                key={call.id}
+                onPress={() => router.push(`/receptionist/${call.id}` as never)}
+                style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+                className="py-3 border-b border-border"
+              >
+                <View className="flex-row items-center justify-between">
+                  <Text className="text-base font-medium text-foreground">
+                    {callClassificationLabel(call.classification)}
+                    {call.urgent ? " · URGENT" : ""}
+                  </Text>
+                  <Text className="text-sm text-muted">{formatCallDate(call.startedAt)}</Text>
+                </View>
+                <Text className="text-sm text-muted mt-1">
+                  {call.callerNumber} · {formatCallDuration(call.durationSeconds)}
+                </Text>
+              </Pressable>
+            ))
+          ) : (
+            <EmptyRow text="No phone calls logged for this client" />
           )}
         </Section>
 

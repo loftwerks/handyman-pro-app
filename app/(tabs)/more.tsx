@@ -5,16 +5,18 @@ import { ScreenContainer } from "@/components/screen-container";
 import { IconSymbol } from "@/components/ui/icon-symbol";
 import { useColors } from "@/hooks/use-colors";
 import { useMe, isBusinessAdmin } from "@/lib/phase8";
+import { usePendingFollowUpCount } from "@/lib/phase10c";
 
 interface MenuItemProps {
   title: string;
   subtitle?: string;
-  icon: "person.fill" | "location.fill" | "creditcard.fill" | "person.2.fill" | "gear" | "wrench.fill" | "calendar" | "person.badge.plus" | "doc.text.fill" | "chart.bar.fill" | "link" | "clock.fill" | "paperplane.fill";
+  icon: "person.fill" | "location.fill" | "creditcard.fill" | "person.2.fill" | "gear" | "wrench.fill" | "calendar" | "person.badge.plus" | "doc.text.fill" | "chart.bar.fill" | "link" | "clock.fill" | "paperplane.fill" | "phone.fill";
   onPress: () => void;
   showBadge?: boolean;
+  badgeCount?: number;
 }
 
-function MenuItem({ title, subtitle, icon, onPress, showBadge }: MenuItemProps) {
+function MenuItem({ title, subtitle, icon, onPress, showBadge, badgeCount }: MenuItemProps) {
   const colors = useColors();
 
   return (
@@ -31,6 +33,11 @@ function MenuItem({ title, subtitle, icon, onPress, showBadge }: MenuItemProps) 
         {subtitle && <Text className="text-sm text-muted mt-1">{subtitle}</Text>}
       </View>
       <View className="flex-row items-center">
+        {badgeCount !== undefined && badgeCount > 0 ? (
+          <View className="bg-error rounded-full px-2 py-1 mr-2 min-w-[24px] items-center">
+            <Text className="text-xs font-bold text-white">{badgeCount}</Text>
+          </View>
+        ) : null}
         {showBadge && (
           <View className="w-2 h-2 rounded-full bg-error mr-2" />
         )}
@@ -63,6 +70,8 @@ export default function MoreScreen() {
   // users must never see this entry point (design §5).
   const { isPlatformAdmin, role } = useMe();
   const showAdminLinks = isBusinessAdmin(role);
+  // Phase 10C: pending follow-up approvals badge on the More menu.
+  const { count: pendingFollowUpCount } = usePendingFollowUpCount();
 
   return (
     <ScreenContainer className="px-4">
@@ -168,6 +177,12 @@ export default function MoreScreen() {
             onPress={() => router.push("/company-docs" as any)}
           />
           <MenuItem
+            title="Receptionist"
+            subtitle="Phone calls answered by the receptionist"
+            icon="phone.fill"
+            onPress={() => router.push("/receptionist" as any)}
+          />
+          <MenuItem
             title="Customer Portal"
             subtitle="Customer self-service"
             icon="person.2.fill"
@@ -189,6 +204,13 @@ export default function MoreScreen() {
               subtitle="Email and SMS campaigns to clients"
               icon="paperplane.fill"
               onPress={() => router.push("/campaigns" as any)}
+            />
+            <MenuItem
+              title="Follow-up approvals"
+              subtitle="Approve follow-up messages before anything goes out"
+              icon="paperplane.fill"
+              badgeCount={pendingFollowUpCount}
+              onPress={() => router.push("/follow-up" as any)}
             />
           </MenuSection>
         ) : null}
