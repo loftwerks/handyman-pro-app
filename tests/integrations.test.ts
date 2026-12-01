@@ -1289,10 +1289,10 @@ describe("delivery paths", () => {
 // ===========================================================================
 
 describe("integrations router", () => {
-  it("statusAll reports not_configured for all five with no env", async () => {
+  it("statusAll reports not_configured for all six with no env", async () => {
     const caller = appRouter.createCaller(makeCtx(adminUser));
     const all = await caller.integrations.statusAll();
-    expect(all).toHaveLength(5);
+    expect(all).toHaveLength(6);
     for (const row of all) {
       expect(row.status).toBe("not_configured");
       expect(row.liveVerified).toBe(false);

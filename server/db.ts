@@ -3449,6 +3449,35 @@ export async function createClientReview(data: InsertClientReview) {
 
 // --- Phase 10D: social posts (deterministic drafts from real job photos) ---
 
+/**
+ * MySQL returns JSON columns as JSON *strings* in this setup (the same
+ * driver behaviour Phase 7 documents for integrationSettings.configJson
+ * and 10A normalises for bidOpportunities.serviceArea). The Drizzle
+ * types say string[], so every social-post read normalises both JSON
+ * columns — without this the API hands the app a string where it
+ * expects an array. Invalid JSON never throws — it falls back to [].
+ */
+function parseJsonStringArray(value: unknown): string[] {
+  if (Array.isArray(value)) return value.filter((v): v is string => typeof v === "string");
+  if (typeof value === "string" && value.trim() !== "") {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function normalizeSocialPostRow(row: SocialPost): SocialPost {
+  return {
+    ...row,
+    photoKeys: parseJsonStringArray(row.photoKeys),
+    platforms: parseJsonStringArray(row.platforms),
+  };
+}
+
 export async function getSocialPosts(
   businessId: number,
   filters?: { jobId?: number; status?: string },
@@ -3458,11 +3487,12 @@ export async function getSocialPosts(
   const conditions = [eq(socialPosts.businessId, businessId)];
   if (filters?.jobId != null) conditions.push(eq(socialPosts.jobId, filters.jobId));
   if (filters?.status) conditions.push(eq(socialPosts.status, filters.status as SocialPost["status"]));
-  return db
+  const rows = await db
     .select()
     .from(socialPosts)
     .where(and(...conditions))
     .orderBy(desc(socialPosts.createdAt), desc(socialPosts.id));
+  return rows.map(normalizeSocialPostRow);
 }
 
 export async function getSocialPostById(businessId: number, id: number) {
@@ -3473,7 +3503,7 @@ export async function getSocialPostById(businessId: number, id: number) {
     .from(socialPosts)
     .where(and(eq(socialPosts.businessId, businessId), eq(socialPosts.id, id)))
     .limit(1);
-  return result.length > 0 ? result[0] : null;
+  return result.length > 0 ? normalizeSocialPostRow(result[0]) : null;
 }
 
 export async function createSocialPost(data: InsertSocialPost) {

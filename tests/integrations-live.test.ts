@@ -214,7 +214,7 @@ describe.skipIf(!hasDb)("Phase 7 live (real dev DB)", () => {
   it("statusAll is honest with no provider credentials in env", async () => {
     const caller = appRouter.createCaller(makeStaffCtx());
     const all = await caller.integrations.statusAll();
-    expect(all).toHaveLength(5);
+    expect(all).toHaveLength(6);
     for (const row of all) {
       // No integration env vars exist in this environment, so every
       // integration reports not_configured — never "connected".
