@@ -790,7 +790,28 @@ describe("dashboard.overview", () => {
     const result = await caller.dashboard.overview();
     expect(result.timezone).toBe("America/New_York");
     expect(Number(result.revenueThisMonth)).toBeGreaterThanOrEqual(300);
-    expect(result.revenueLastMonth).toBe("100.00");
+    // Last-month revenue is computed from the fixture, not hardcoded:
+    // the fixture's paid invoices carry fixed November 2026 paidAt dates,
+    // which were "this month" in November and became "last month" on
+    // Dec 1, 2026. Derive the expectation from the same rows so the
+    // test stays green across the month boundary (the bucketing logic
+    // is still under test — a mis-bucketed row changes the sum).
+    const etYearMonth = (d: Date) =>
+      new Intl.DateTimeFormat("en-CA", {
+        timeZone: "America/New_York",
+        year: "numeric",
+        month: "2-digit",
+      }).format(d);
+    const lastMonthKey = etYearMonth(
+      new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 15, 12)),
+    );
+    const expectedLastMonth = invoices
+      .filter(
+        (i: any) =>
+          i.status === "paid" && i.paidAt && etYearMonth(new Date(i.paidAt)) === lastMonthKey,
+      )
+      .reduce((sum: number, i: any) => sum + Number(i.amountPaid), 0);
+    expect(result.revenueLastMonth).toBe(expectedLastMonth.toFixed(2));
     expect(result.overdueCount).toBe(1);
     expect(result.overdueBalance).toBe("233.20");
     expect(result.unansweredCount).toBe(1);
