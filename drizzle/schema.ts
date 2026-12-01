@@ -131,7 +131,10 @@ export const leads = mysqlTable("leads", {
   // public instant-quote submission (instantQuotes.submit). It is NOT a
   // booking: hasBookingLead() still counts only source "booking", so an
   // instant quote never completes the onboarding firstBooking step.
-  source: mysqlEnum("source", ["booking", "portal", "manual", "instant_quote"]).notNull(),
+  // Phase 10C — "phone" is the source for leads created by the AI
+  // receptionist from an inbound call (receptionist.completeCall).
+  // Like instant_quote, a phone lead never completes firstBooking.
+  source: mysqlEnum("source", ["booking", "portal", "manual", "instant_quote", "phone"]).notNull(),
   name: varchar("name", { length: 255 }).notNull(),
   email: varchar("email", { length: 320 }),
   phone: varchar("phone", { length: 20 }),
@@ -1844,3 +1847,241 @@ export const bidPackets = mysqlTable(
 
 export type BidPacket = typeof bidPackets.$inferSelect;
 export type InsertBidPacket = typeof bidPackets.$inferInsert;
+
+// ---------------------------------------------------------------------------
+// Phase 10C — AI receptionist + outbound follow-up (owner approval gate)
+// ---------------------------------------------------------------------------
+
+/**
+ * Phase 10C — one receptionist-settings row per business. `voicePersona`
+ * is free text describing the receptionist's MANNER (e.g. "warm,
+ * Southern manners") — it shapes the greeting SCRIPT, never a voice
+ * model: there is no voice cloning and no AI voice. `voiceNumber` is
+ * the business's Twilio voice number (E.164 digits); the inbound voice
+ * webhook routes a call to a business by matching the called number
+ * (`To`) against this field — without it a call cannot be attributed
+ * to a business and is refused with an error TwiML. `emergencyKeywords`
+ * drives the deterministic classifier (receptionist.classifyCall).
+ * `requireApprovalForAutomatedFollowUps` (default TRUE) is Lord's
+ * hard rule: when true, automation rules that would send a follow-up
+ * message queue it as `pending_approval` instead of sending.
+ */
+export const DEFAULT_EMERGENCY_KEYWORDS: readonly string[] = [
+  "flood",
+  "burst pipe",
+  "no heat",
+  "no water",
+  "gas leak",
+  "sewage",
+  "fire",
+  "emergency",
+];
+
+export const receptionistSettings = mysqlTable(
+  "receptionistSettings",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    greetingName: varchar("greetingName", { length: 255 }),
+    voicePersona: text("voicePersona"),
+    voiceNumber: varchar("voiceNumber", { length: 20 }),
+    businessHoursJson: json("businessHoursJson").$type<{ open: string; close: string; days: string[] } | null>(),
+    afterHoursMessage: text("afterHoursMessage"),
+    emergencyKeywords: json("emergencyKeywords").$type<string[]>(),
+    enabled: boolean("enabled").default(true).notNull(),
+    requireApprovalForAutomatedFollowUps: boolean("requireApprovalForAutomatedFollowUps").default(true).notNull(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [
+    index("receptionistSettings_businessId_idx").on(table.businessId),
+    uniqueIndex("receptionistSettings_business_unique").on(table.businessId),
+  ],
+);
+
+export type ReceptionistSettings = typeof receptionistSettings.$inferSelect;
+export type InsertReceptionistSettings = typeof receptionistSettings.$inferInsert;
+
+export const PHONE_CALL_DIRECTIONS = ["inbound", "outbound"] as const;
+export type PhoneCallDirection = (typeof PHONE_CALL_DIRECTIONS)[number];
+
+export const PHONE_CALL_CLASSIFICATIONS = ["new_lead", "customer", "emergency", "vendor", "other", "unknown"] as const;
+export type PhoneCallClassification = (typeof PHONE_CALL_CLASSIFICATIONS)[number];
+
+export const PHONE_CALL_HANDLED_BY = ["receptionist", "staff", "missed"] as const;
+export type PhoneCallHandledBy = (typeof PHONE_CALL_HANDLED_BY)[number];
+
+/**
+ * Phase 10C — one row per phone call. `callerNumber` is the Phase 7
+ * normalised form (digits only, US country code stripped). `transcript`
+ * holds the captured details ONLY from a real webhook payload (Twilio
+ * speech recognition) or staff-entered notes — it is never a
+ * fabricated transcript and stays empty until then. `providerCallSid`
+ * is the Twilio CallSid, the correlation key for the gather/status
+ * callbacks. `completedAt` makes completeCall idempotent: a second
+ * completion is a no-op.
+ */
+export const phoneCalls = mysqlTable(
+  "phoneCalls",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    callerNumber: varchar("callerNumber", { length: 20 }).notNull(),
+    callerName: varchar("callerName", { length: 255 }),
+    direction: mysqlEnum("direction", [...PHONE_CALL_DIRECTIONS]).default("inbound").notNull(),
+    classification: mysqlEnum("classification", [...PHONE_CALL_CLASSIFICATIONS]).default("unknown").notNull(),
+    clientId: int("clientId").references(() => clients.id),
+    leadId: int("leadId").references(() => leads.id),
+    providerCallSid: varchar("providerCallSid", { length: 64 }),
+    startedAt: timestamp("startedAt").defaultNow().notNull(),
+    durationSeconds: int("durationSeconds"),
+    transcript: text("transcript"),
+    summary: text("summary"),
+    urgent: boolean("urgent").default(false).notNull(),
+    handledBy: mysqlEnum("handledBy", [...PHONE_CALL_HANDLED_BY]).default("receptionist").notNull(),
+    completedAt: timestamp("completedAt"),
+    notes: text("notes"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [
+    index("phoneCalls_businessId_idx").on(table.businessId),
+    index("phoneCalls_callerNumber_idx").on(table.callerNumber),
+    index("phoneCalls_providerCallSid_idx").on(table.providerCallSid),
+    index("phoneCalls_clientId_idx").on(table.clientId),
+    index("phoneCalls_leadId_idx").on(table.leadId),
+  ],
+);
+
+export type PhoneCall = typeof phoneCalls.$inferSelect;
+export type InsertPhoneCall = typeof phoneCalls.$inferInsert;
+
+/**
+ * Phase 10C — structured capture: one row per detail the receptionist
+ * collected on a call (service needed, address, preferred time,
+ * callback number, ...). Deleting a call removes its details.
+ */
+export const callDetails = mysqlTable(
+  "callDetails",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    callId: int("callId").notNull().references(() => phoneCalls.id, { onDelete: "cascade" }),
+    fieldKey: varchar("fieldKey", { length: 100 }).notNull(),
+    fieldValue: text("fieldValue").notNull(),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+  },
+  (table) => [
+    index("callDetails_businessId_idx").on(table.businessId),
+    index("callDetails_callId_idx").on(table.callId),
+  ],
+);
+
+export type CallDetail = typeof callDetails.$inferSelect;
+export type InsertCallDetail = typeof callDetails.$inferInsert;
+
+export const OUTBOUND_MESSAGE_KINDS = [
+  "appointment_reminder",
+  "estimate_followup",
+  "review_request",
+  "past_customer_checkin",
+  "other",
+] as const;
+export type OutboundMessageKind = (typeof OUTBOUND_MESSAGE_KINDS)[number];
+
+export const OUTBOUND_MESSAGE_CHANNELS = ["sms", "email"] as const;
+export type OutboundMessageChannel = (typeof OUTBOUND_MESSAGE_CHANNELS)[number];
+
+export const OUTBOUND_MESSAGE_STATUSES = [
+  "draft",
+  "pending_approval",
+  "approved",
+  "sent",
+  "declined",
+  "failed",
+  "not_configured",
+] as const;
+export type OutboundMessageStatus = (typeof OUTBOUND_MESSAGE_STATUSES)[number];
+
+/** The four follow-up kinds the approval gate covers. */
+export const FOLLOW_UP_KINDS: readonly OutboundMessageKind[] = [
+  "appointment_reminder",
+  "estimate_followup",
+  "review_request",
+  "past_customer_checkin",
+];
+
+/**
+ * Phase 10C — outbound follow-up messages behind a HARD owner-approval
+ * gate. The state machine: draft → approved → sent; draft →
+ * pending_approval → approved → sent; draft/approved/pending_approval
+ * → declined. `send` is refused unless the row is 'approved'. When the
+ * provider is unconfigured the send returns {sent:false,
+ * reason:'not_configured'} and the row STAYS 'approved' — it never
+ * flips to 'sent' or 'failed' on a config refusal; 'failed' is only
+ * for a real provider error. 'not_configured' is a reserved status
+ * value (no flow sets it today). Nothing in the seed is ever 'sent':
+ * no message was ever actually delivered.
+ */
+export const outboundMessages = mysqlTable(
+  "outboundMessages",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    kind: mysqlEnum("kind", [...OUTBOUND_MESSAGE_KINDS]).notNull(),
+    clientId: int("clientId").references(() => clients.id),
+    leadId: int("leadId").references(() => leads.id),
+    estimateId: int("estimateId").references(() => estimates.id),
+    invoiceId: int("invoiceId").references(() => invoices.id),
+    serviceRequestId: int("serviceRequestId").references(() => serviceRequests.id),
+    channel: mysqlEnum("channel", [...OUTBOUND_MESSAGE_CHANNELS]).notNull(),
+    recipientAddress: varchar("recipientAddress", { length: 320 }).notNull(),
+    subject: varchar("subject", { length: 255 }),
+    body: text("body").notNull(),
+    status: mysqlEnum("status", [...OUTBOUND_MESSAGE_STATUSES]).default("draft").notNull(),
+    approvedByUserId: int("approvedByUserId"),
+    approvedAt: timestamp("approvedAt"),
+    sentAt: timestamp("sentAt"),
+    providerMessageId: varchar("providerMessageId", { length: 100 }),
+    failureReason: text("failureReason"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [
+    index("outboundMessages_businessId_idx").on(table.businessId),
+    index("outboundMessages_status_idx").on(table.status),
+    index("outboundMessages_kind_idx").on(table.kind),
+  ],
+);
+
+export type OutboundMessage = typeof outboundMessages.$inferSelect;
+export type InsertOutboundMessage = typeof outboundMessages.$inferInsert;
+
+/**
+ * Phase 10C — "remembers callers by name the next time they call".
+ * One row per phone number per business, built from CRM matches + call
+ * history (callCount / lastCalledAt bump on every completed call).
+ * `phoneNumber` is the Phase 7 normalised form (digits only).
+ */
+export const callerProfiles = mysqlTable(
+  "callerProfiles",
+  {
+    id: int("id").autoincrement().primaryKey(),
+    businessId: int("businessId").notNull(),
+    phoneNumber: varchar("phoneNumber", { length: 20 }).notNull(),
+    displayName: varchar("displayName", { length: 255 }).notNull(),
+    clientId: int("clientId").references(() => clients.id),
+    callCount: int("callCount").default(0).notNull(),
+    lastCalledAt: timestamp("lastCalledAt"),
+    notes: text("notes"),
+    createdAt: timestamp("createdAt").defaultNow().notNull(),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  },
+  (table) => [
+    index("callerProfiles_businessId_idx").on(table.businessId),
+    uniqueIndex("callerProfiles_business_phone_unique").on(table.businessId, table.phoneNumber),
+  ],
+);
+
+export type CallerProfile = typeof callerProfiles.$inferSelect;
+export type InsertCallerProfile = typeof callerProfiles.$inferInsert;
