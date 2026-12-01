@@ -117,6 +117,15 @@ export const EXPECTED_COUNTS = {
   // 'draft' — nothing is ever posted or sent.
   socialPosts: 1,
   reviewResponses: 1,
+  // Phase 10E (paperwork + nightly digest): 4 default templates (one
+  // per kind, b1), 5 job documents (b1: draft contract, APPROVED
+  // change order v1, draft pay app, draft material order — all on the
+  // faucet job; b2: 1 draft contract on its deck job), 1 stored
+  // nightly digest for today (b1 only — b2 gets one from the
+  // scheduler tick, not the seed).
+  jobDocuments: 5,
+  documentTemplates: 4,
+  nightlyDigests: 1,
 } as const;
 
 export const ESTIMATE_STATUSES = ["draft", "sent", "viewed", "approved", "declined", "expired", "converted"] as const;

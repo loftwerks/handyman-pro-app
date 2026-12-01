@@ -61,13 +61,16 @@ import {
   invoices,
   jobChecklistItems,
   jobCostEntries,
+  jobDocuments,
   jobPhotos,
   jobSignatures,
   jobTimeEntries,
   leads,
   measurements,
+  nightlyDigests,
   notificationPreferences,
   notifications,
+  documentTemplates,
   outboundMessages,
   outreachDrafts,
   payments,
@@ -99,6 +102,8 @@ import { getUploadsDir } from "../server/jobPhotos";
 import { ensureBidLead } from "../server/pipeline";
 import { draftSocialPost } from "../server/socialPosts";
 import { draftReviewResponse } from "../server/reviewResponses";
+import { approveJobDocument, generateJobDocument } from "../server/jobDocuments";
+import { generateNightlyDigest, todayKeyInZone } from "../server/nightlyDigest";
 import { assemblePacket, fillFormFromProfile } from "../server/bidForms";
 import { draftOutreach } from "../server/bidOutreach";
 import { completeCall } from "../server/receptionist";
@@ -135,6 +140,12 @@ import {
 // campaignDeliveries -> campaigns/clients, automationRuns -> rules)
 // are cleared before their parents.
 const TABLES_TO_CLEAR: { table: any; sqlName: string }[] = [
+  // Phase 10E children (jobDocuments -> serviceRequests) are cleared
+  // before their parents; documentTemplates / nightlyDigests are
+  // tenant rows with no FKs.
+  { table: jobDocuments, sqlName: "jobDocuments" },
+  { table: documentTemplates, sqlName: "documentTemplates" },
+  { table: nightlyDigests, sqlName: "nightlyDigests" },
   // Phase 10D children (socialPosts -> serviceRequests;
   // reviewResponses -> clientReviews) are cleared before their parents.
   { table: socialPosts, sqlName: "socialPosts" },
@@ -1155,6 +1166,74 @@ async function main(): Promise<void> {
   }
   await ensureBidLead(1, wayneOppId);
 
+  // --- 9h. Phase 10E: paperwork + nightly digest seed.
+  // (a) One default template per document kind for b1 (the
+  // {{placeholders}} are real — generate substitutes them from job
+  // data, unknown ones stay verbatim + needsReview). (b) One job
+  // document of each kind on the completed faucet job (job 1,
+  // Marcus): a draft contract (from EST-DEMO-0006, the job-linked
+  // converted estimate), an APPROVED change order (v1, shut-off
+  // valve, $45), a draft pay app (from the real ledger:
+  // INV-DEMO-0001 paid in full, $174.90 billed / $174.90 paid /
+  // $0.00 due), and a draft material order (cartridge + supply
+  // lines at the $75 snapshot price). Nothing is sent or signed.
+  // (c) One stored nightly digest for today (business timezone).
+  const defaultTemplates: { kind: "contract" | "change_order" | "pay_app" | "material_order"; name: string; bodyTemplate: string }[] = [
+    {
+      kind: "contract",
+      name: "Standard service contract",
+      bodyTemplate:
+        "This agreement is between {{businessName}} and {{clientName}} for the work at {{jobAddress}} ({{jobTitle}}). Total contract value: {{total}}.",
+    },
+    {
+      kind: "change_order",
+      name: "Standard change order",
+      bodyTemplate: "Change order for {{jobTitle}} at {{jobAddress}} for {{clientName}}.",
+    },
+    {
+      kind: "pay_app",
+      name: "Standard payment application",
+      bodyTemplate: "Payment application for {{jobTitle}} — {{clientName}}.",
+    },
+    {
+      kind: "material_order",
+      name: "Standard material order",
+      bodyTemplate: "Material order for {{jobTitle}} at {{jobAddress}}.",
+    },
+  ];
+  for (const template of defaultTemplates) {
+    await conn.insert(documentTemplates).values({
+      businessId: 1,
+      kind: template.kind,
+      name: template.name,
+      bodyTemplate: template.bodyTemplate,
+      isDefault: true,
+    });
+  }
+  await generateJobDocument(1, { jobId: faucetJobId, kind: "contract" }, ownerUserId);
+  const seedChangeOrder = await generateJobDocument(
+    1,
+    {
+      jobId: faucetJobId,
+      kind: "change_order",
+      changes: [{ description: "Add shut-off valve replacement", quantity: 1, unitPrice: 45 }],
+      reason: "Shut-off valve seized during cartridge replacement",
+    },
+    ownerUserId,
+  );
+  if (seedChangeOrder) await approveJobDocument(1, seedChangeOrder.id, ownerUserId);
+  await generateJobDocument(1, { jobId: faucetJobId, kind: "pay_app" }, ownerUserId);
+  await generateJobDocument(
+    1,
+    {
+      jobId: faucetJobId,
+      kind: "material_order",
+      lines: [{ description: "Faucet cartridge + supply lines", quantity: 1, unitPrice: 75 }],
+    },
+    ownerUserId,
+  );
+  await generateNightlyDigest(1, todayKeyInZone("America/New_York"), { generatedByUserId: ownerUserId });
+
   // --- 10. Client rollups: totalJobs / totalSpent (paid invoices only). ---
   for (let i = 0; i < clientIds.length; i++) {
     const jobCount = data.requests.filter((r) => r.clientIndex === i).length;
@@ -1381,6 +1460,12 @@ async function main(): Promise<void> {
       .where(eq(clients.id, b2ClientIds[i]));
   }
 
+  // Phase 10E — business 2 gets one draft contract on its deck job
+  // (b2RequestIds[2], client 2 — the client of EST-HC-0001, so the
+  // contract generates from that estimate's real lines). Minimal by
+  // design: no templates, no other documents, no digest.
+  await generateJobDocument(2, { jobId: b2RequestIds[2], kind: "contract" }, b2OwnerUserId);
+
   // --- 10b. Phase 8 — platform admin (DEV-ONLY). No business: businessId
   // null, role platform_admin. The platform console only. Password is a
   // documented demo login — never use outside this local dev database.
@@ -1461,6 +1546,10 @@ async function main(): Promise<void> {
     // Phase 10D — CRM automation + marketing tables.
     { label: "socialPosts", table: socialPosts, sqlName: "socialPosts" },
     { label: "reviewResponses", table: reviewResponses, sqlName: "reviewResponses" },
+    // Phase 10E — paperwork + nightly digest tables.
+    { label: "jobDocuments", table: jobDocuments, sqlName: "jobDocuments" },
+    { label: "documentTemplates", table: documentTemplates, sqlName: "documentTemplates" },
+    { label: "nightlyDigests", table: nightlyDigests, sqlName: "nightlyDigests" },
   ];
   console.log("[seed] Demo data seeded. Row counts:");
   let mismatch = false;
@@ -1500,6 +1589,7 @@ async function main(): Promise<void> {
   console.log(`[seed]   Phase 10B: 1 solicitation document + 3 takeoffs + 3 checklist items + 1 draft bid form + 1 outreach draft + 1 draft packet on the Wayne County opp, 4 company docs (b1) + 1 (b2, metadata only)`);
   console.log(`[seed]   Phase 10C: receptionist settings for both businesses (approval gate on), 3 calls (1 emergency Marcus / 1 new-lead phone lead / 1 missed), 5 call details, 2 caller profiles, 4 outbound messages (draft / pending_approval / approved / declined — none sent)`);
   console.log(`[seed]   Phase 10D: 1 bid lead (Wayne County opp, source bid, stage bid), 2 job photos on the faucet job, 1 social post draft (facebook + instagram, from the real photos), 1 review-response draft (5-star thank-you) — both drafts, nothing posted or sent`);
+  console.log(`[seed]   Phase 10E: 4 default document templates (b1), 5 job documents (b1: draft contract / approved change order v1 / draft pay app / draft material order on the faucet job; b2: 1 draft contract on its deck job), 1 stored nightly digest for today (b1) — nothing sent or signed`);
 }
 
 // Run only when invoked directly (`pnpm seed` / `tsx scripts/seed-demo.ts`),
