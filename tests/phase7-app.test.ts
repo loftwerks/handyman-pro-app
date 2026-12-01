@@ -24,13 +24,14 @@ import {
 } from "../lib/phase7-utils";
 
 describe("integration catalogue", () => {
-  it("has exactly the five Phase 7 integrations", () => {
+  it("has exactly the six integrations (Phase 7 five + Phase 10D google_business)", () => {
     expect(INTEGRATIONS.map((m) => m.id)).toEqual([
       "quickbooks",
       "google_calendar",
       "twilio",
       "sendgrid",
       "google_maps",
+      "google_business",
     ]);
   });
 

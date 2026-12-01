@@ -1,6 +1,7 @@
 /**
  * Phase 7 — Integrations (APP side): QuickBooks, Google Calendar,
- * Twilio SMS, SendGrid email, Google Maps routing.
+ * Twilio SMS, SendGrid email, Google Maps routing — plus Google
+ * Business (Phase 10D, the 6th integration).
  *
  * BACKEND STATUS (2026-11-30): the backend router HAS landed —
  * server/integrations/router.ts, wired as `integrations` in
@@ -15,7 +16,8 @@
  * LANDED SHAPES (verified against server/integrations/router.ts +
  * service.ts + config.ts + drizzle/schema.ts):
  * - Integration ids are the backend keys: "quickbooks" |
- *   "google_calendar" | "twilio" | "sendgrid" | "google_maps".
+ *   "google_calendar" | "twilio" | "sendgrid" | "google_maps" |
+ *   "google_business" (Phase 10D).
  * - integrations.statusAll (ADMIN ONLY, no input) ->
  *   IntegrationStatus[] — one row per integration: { integration,
  *   status: "not_configured"|"configured"|"error", configured,

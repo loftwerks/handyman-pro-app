@@ -28,7 +28,8 @@ export type IntegrationId =
   | "google_calendar"
   | "twilio"
   | "sendgrid"
-  | "google_maps";
+  | "google_maps"
+  | "google_business";
 
 export type IntegrationStatusValue = "not_configured" | "configured" | "error";
 
@@ -86,6 +87,17 @@ export const INTEGRATIONS: IntegrationMeta[] = [
       "Orders a technician's day into a driving route with travel times, and validates job addresses.",
     neededToConnect:
       "A Google Maps API key with the Routes / Geocoding APIs enabled. The key lives in server env — never entered here.",
+  },
+  {
+    // Phase 10D — the 6th integration (server/integrations/config.ts
+    // INTEGRATION_KEYS). The backend reports it in statusAll; without
+    // this entry the integrations screen never renders its card.
+    id: "google_business",
+    name: "Google Business",
+    description:
+      "Keeps the Google Business listing current — business name, address, phone, hours, services and job photos — and replies to Google reviews.",
+    neededToConnect:
+      "A Google Business Profile connected via OAuth. The client id/secret and location id live in server env — never entered here. No OAuth connect flow exists in the app yet.",
   },
 ];
 

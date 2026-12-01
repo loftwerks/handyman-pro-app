@@ -238,6 +238,20 @@ export default function IntegrationsScreen() {
                   {meta.neededToConnect}
                 </Text>
 
+                {/* Phase 10D — Google Business has a dedicated status +
+                    listing-check screen (dry run, never a live read). */}
+                {meta.id === "google_business" && (
+                  <Pressable
+                    onPress={() => router.push("/integrations/google-business" as never)}
+                    style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+                    className="mt-3"
+                  >
+                    <Text className="text-base text-primary font-medium">
+                      View listing check →
+                    </Text>
+                  </Pressable>
+                )}
+
                 {testResult ? (
                   <View
                     className="rounded-xl p-3 mt-3 border"
