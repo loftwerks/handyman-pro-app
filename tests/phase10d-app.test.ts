@@ -312,7 +312,14 @@ describe("schedule form validation", () => {
     expect(validateScheduleForm({ date: "2026-12-05", time: "09:30" })).toEqual([]);
     const parsed = parseScheduleDateTime({ date: "2026-12-05", time: "09:30" });
     expect(parsed).not.toBeNull();
-    expect(parsed?.toISOString().slice(0, 16)).toBe("2026-12-05T09:30");
+    // Wall-clock assertion: the parsed instant is 09:30 in the operator's
+    // local timezone. The old toISOString() check only passed under TZ=UTC
+    // (09:30 EST is 14:30Z) and failed deterministically in America/New_York.
+    expect(parsed?.getFullYear()).toBe(2026);
+    expect(parsed?.getMonth()).toBe(11);
+    expect(parsed?.getDate()).toBe(5);
+    expect(parsed?.getHours()).toBe(9);
+    expect(parsed?.getMinutes()).toBe(30);
   });
 
   it("rejects bad dates and times", () => {
