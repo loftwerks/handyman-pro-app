@@ -6,7 +6,14 @@ must be configured before it serves real traffic. Adapted Dec 14, 2026.
 ## Shape
 
 - **Web app** — `vercel.json` buildCommand runs
-  `npx expo export --platform web`; the static export in `dist/` is the
+  `npx expo export --platform web`, pre-creating
+  `node_modules/react-native-css-interop/.cache/web.css` first:
+  NativeWind's `forceWriteFileSystem` (metro.config.js) writes that
+  file mid-bundle, and on a fresh install Metro's haste map has never
+  seen it, failing the export with "Failed to get the SHA-1 for
+  .../.cache/web.css" (first Vercel build, Dec 14 2026). Locally the
+  cache file already exists from dev, so it only bites on clean CI.
+  The static export in `dist/` is the
   output directory. Non-`/api/` paths rewrite to `/index.html` (SPA
   fallback); the filesystem (static files + functions) takes precedence
   over rewrites, so real exported pages and the API still win.
