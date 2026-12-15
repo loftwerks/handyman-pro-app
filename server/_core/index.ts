@@ -8,7 +8,7 @@ import { initializeScheduler } from "../recurring-scheduler";
  * Long-running server entrypoint (local dev via `pnpm dev:server`,
  * production via `pnpm build && pnpm start`). The Express app itself
  * lives in ./app.ts so the Vercel serverless function
- * (api/[...path].ts) can serve the same routes without listen() or
+ * (api/index.ts) can serve the same routes without listen() or
  * the scheduler.
  */
 

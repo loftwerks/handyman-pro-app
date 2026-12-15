@@ -25,7 +25,7 @@ import { parse as parseCookieHeader } from "cookie";
  *
  * - server/_core/index.ts — long-running server (local dev, `pnpm start`):
  *   adds initializeScheduler() + listen().
- * - api/[...path].ts — Vercel serverless function: exports the app as the
+ * - api/index.ts — Vercel serverless function: exports the app as the
  *   request handler. The recurring scheduler deliberately does NOT run
  *   there (see docs/vercel.md).
  */
@@ -216,6 +216,12 @@ export function createApp() {
       createContext,
     }),
   );
+
+  // Unknown API routes get an app-level JSON 404 (not Express's HTML
+  // default, and distinguishable from a platform routing 404).
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ error: "Not found" });
+  });
 
   return app;
 }

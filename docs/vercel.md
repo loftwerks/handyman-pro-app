@@ -17,11 +17,27 @@ must be configured before it serves real traffic. Adapted Dec 14, 2026.
   output directory. Non-`/api/` paths rewrite to `/index.html` (SPA
   fallback); the filesystem (static files + functions) takes precedence
   over rewrites, so real exported pages and the API still win.
-- **API** — `api/[...path].ts` is a catch-all serverless function that
-  exports the Express app from `server/_core/app.ts` (`createApp()`).
-  The same app factory backs the long-running server
+- **API** — `api/index.ts` is the serverless function that exports the
+  Express app from `server/_core/app.ts` (`createApp()`), reached via
+  the `vercel.json` rewrite `{ source: "/api/:path*", destination:
+  "/api/index" }` (listed before the SPA rewrite, which excludes
+  `/api/`). Do not rename it back to `api/[...path].ts`: that is a
+  Next.js convention, and plain Vercel functions treat it as a
+  single-segment dynamic route — `/api/health` worked but nested
+  paths (`/api/trpc/*`, `/api/stripe/webhook`) 404'd at the platform
+  (Dec 14, 2026). The same app factory backs the long-running server
   (`server/_core/index.ts`, `pnpm dev:server` / `pnpm start`), which
   additionally starts the scheduler and listens on a port.
+- **ESM-only dependencies must be lazy-loaded.** The serverless bundle
+  is CommonJS; a static value import of an ESM-only package becomes
+  `require()` and crashes every `/api/*` request at module load with
+  `ERR_REQUIRE_ESM`. Known cases: `expo-server-sdk` (lazy in
+  `server/db.ts`) and `jose` (lazy via `server/_core/jose.ts`, used by
+  session + portal JWTs, failing closed). All other server imports
+  (`@trpc/server`, `axios`, `cookie`, `drizzle-orm`, `express`,
+  `mysql2`, `stripe`, `superjson`, `zod`) ship a require/CJS entry.
+  Check any new server dependency's `exports` for a `require`
+  condition before importing it statically.
 - The web client calls the API same-origin (`getApiBaseUrl()` returns
   `""` on web when `EXPO_PUBLIC_API_BASE_URL` is unset), so no API base
   URL needs baking into the web build.
@@ -95,7 +111,7 @@ flow, which creates the first business and owner account.
    404. The auth checks are unchanged — this is a durability gap, not
    a security one. Follow-up: object storage (e.g. Vercel Blob or S3)
    behind `server/jobPhotos.ts` / `server/bidDocs.ts`.
-3. **Function duration.** `api/[...path].ts` is capped at 60s
+3. **Function duration.** `api/index.ts` is capped at 60s
    (`maxDuration` in `vercel.json`). Long operations (large PDF/report
    generation, bulk imports) must finish inside that.
 4. **Deployment protection.** The project has Vercel SSO protection on

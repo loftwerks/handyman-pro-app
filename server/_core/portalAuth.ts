@@ -1,5 +1,5 @@
-import { SignJWT, jwtVerify } from "jose";
 import { ENV } from "./env";
+import { loadJose } from "./jose";
 
 /**
  * Customer-portal JWT helpers (Phase 0).
@@ -21,6 +21,7 @@ function getSecret(): Uint8Array {
 export async function signPortalToken(clientId: number): Promise<string> {
   const issuedAt = Date.now();
   const expirationSeconds = Math.floor((issuedAt + PORTAL_TOKEN_TTL_MS) / 1000);
+  const { SignJWT } = await loadJose();
   return new SignJWT({ purpose: PORTAL_PURPOSE })
     .setProtectedHeader({ alg: "HS256", typ: "JWT" })
     .setSubject(String(clientId))
@@ -33,6 +34,7 @@ export async function signPortalToken(clientId: number): Promise<string> {
 export async function verifyPortalToken(token: string | undefined | null): Promise<number | null> {
   if (!token) return null;
   try {
+    const { jwtVerify } = await loadJose();
     const { payload } = await jwtVerify(token, getSecret(), { algorithms: ["HS256"] });
     if (payload.purpose !== PORTAL_PURPOSE) return null;
     if (typeof payload.sub !== "string") return null;

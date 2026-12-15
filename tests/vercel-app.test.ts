@@ -5,7 +5,7 @@ import { createApp } from "../server/_core/app";
 
 /**
  * Vercel adaptation: the Express app must be constructible without
- * listen() or the recurring scheduler (api/[...path].ts exports it as
+ * listen() or the recurring scheduler (api/index.ts exports it as
  * the serverless handler), and /api/health must answer without a
  * database — it is the deployment smoke check.
  */
