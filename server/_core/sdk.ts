@@ -22,6 +22,8 @@ export type SessionPayload = {
   openId: string;
   appId: string;
   name: string;
+  /** Bumped on password reset; stale tokens are rejected in authenticateRequest. */
+  tokenVersion?: number;
 };
 
 const EXCHANGE_TOKEN_PATH = `/webdev.v1.WebDevAuthPublicService/ExchangeToken`;
@@ -147,13 +149,14 @@ class SDKServer {
    */
   async createSessionToken(
     openId: string,
-    options: { expiresInMs?: number; name?: string } = {},
+    options: { expiresInMs?: number; name?: string; tokenVersion?: number } = {},
   ): Promise<string> {
     return this.signSession(
       {
         openId,
         appId: ENV.appId,
         name: options.name || "",
+        tokenVersion: options.tokenVersion ?? 0,
       },
       options,
     );
@@ -173,6 +176,7 @@ class SDKServer {
       openId: payload.openId,
       appId: payload.appId,
       name: payload.name,
+      tv: payload.tokenVersion ?? 0,
     })
       .setProtectedHeader({ alg: "HS256", typ: "JWT" })
       .setExpirationTime(expirationSeconds)
@@ -181,7 +185,7 @@ class SDKServer {
 
   async verifySession(
     cookieValue: string | undefined | null,
-  ): Promise<{ openId: string; appId: string; name: string } | null> {
+  ): Promise<{ openId: string; appId: string; name: string; tokenVersion: number } | null> {
     if (!cookieValue) {
       console.warn("[Auth] Missing session cookie");
       return null;
@@ -193,17 +197,24 @@ class SDKServer {
       const { payload } = await jwtVerify(cookieValue, secretKey, {
         algorithms: ["HS256"],
       });
-      const { openId, appId, name } = payload as Record<string, unknown>;
+      const { openId, appId, name, tv } = payload as Record<string, unknown>;
 
-      if (!isNonEmptyString(openId) || !isNonEmptyString(appId) || !isNonEmptyString(name)) {
-        console.warn("[Auth] Session payload missing required fields");
+      // Only openId is required. appId/name are informational: tokens
+      // signed while VITE_APP_ID was unset carry appId:"" (and users
+      // without a display name carry name:""), and rejecting those
+      // bounced every production login back to the login screen
+      // (Dec 14, 2026). The signature + expiry above are the security
+      // check; openId identifies the account.
+      if (!isNonEmptyString(openId)) {
+        console.warn("[Auth] Session payload missing openId");
         return null;
       }
 
       return {
         openId,
-        appId,
-        name,
+        appId: typeof appId === "string" ? appId : "",
+        name: typeof name === "string" ? name : "",
+        tokenVersion: typeof tv === "number" && Number.isFinite(tv) ? tv : 0,
       };
     } catch (error) {
       console.warn("[Auth] Session verification failed", String(error));
@@ -280,6 +291,12 @@ class SDKServer {
     // this check for callers that build ctx without the SDK.)
     if (user.isActive === false) {
       throw ForbiddenError("Account deactivated");
+    }
+
+    // Password reset bumps users.tokenVersion, revoking every session
+    // token issued before it (stateless JWTs otherwise live a year).
+    if ((session.tokenVersion ?? 0) !== (user.tokenVersion ?? 0)) {
+      throw ForbiddenError("Session revoked");
     }
 
     await db.upsertUser({

@@ -163,6 +163,9 @@ function makeUser(overrides: Partial<UserRow>): UserRow {
     updatedAt: new Date("2026-01-01T00:00:00Z"),
     lastSignedIn: new Date("2026-01-01T00:00:00Z"),
     passwordHash: null,
+    resetTokenHash: null,
+    resetTokenExpiresAt: null,
+    tokenVersion: 0,
     ...overrides,
   } as UserRow;
 }
@@ -266,6 +269,7 @@ describe("auth roles — unauthenticated access", () => {
     const { ctx } = makeCtx(null);
     const caller = appRouter.createCaller(ctx);
     // Public procedures that must stay open: auth.me, auth.logout, auth.login,
+    // auth.requestPasswordReset, auth.resetPassword (staff password reset),
     // portal.login, portal.requestReset, portal.resetPassword (portal has its
     // own auth flow; the rest of the portal router requires a portal token),
     // booking.services, booking.submit (public online booking form),
@@ -278,6 +282,8 @@ describe("auth roles — unauthenticated access", () => {
       "auth.me",
       "auth.logout",
       "auth.login",
+      "auth.requestPasswordReset",
+      "auth.resetPassword",
       "portal.login",
       "portal.requestReset",
       "portal.resetPassword",

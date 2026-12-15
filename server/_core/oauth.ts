@@ -74,10 +74,11 @@ export function registerOAuthRoutes(app: Express) {
     try {
       const tokenResponse = await sdk.exchangeCodeForToken(code, state);
       const userInfo = await sdk.getUserInfo(tokenResponse.accessToken);
-      await syncUser(userInfo);
+      const synced = await syncUser(userInfo);
       const sessionToken = await sdk.createSessionToken(userInfo.openId!, {
         name: userInfo.name || "",
         expiresInMs: ONE_YEAR_MS,
+        tokenVersion: (synced as { tokenVersion?: number }).tokenVersion ?? 0,
       });
 
       const cookieOptions = getSessionCookieOptions(req);
@@ -113,6 +114,7 @@ export function registerOAuthRoutes(app: Express) {
       const sessionToken = await sdk.createSessionToken(userInfo.openId!, {
         name: userInfo.name || "",
         expiresInMs: ONE_YEAR_MS,
+        tokenVersion: (user as { tokenVersion?: number }).tokenVersion ?? 0,
       });
 
       const cookieOptions = getSessionCookieOptions(req);

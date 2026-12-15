@@ -92,10 +92,10 @@ Vercel directly — never committed.
 | `JWT_SECRET` | Session/portal token signing (`cookieSecret`). Still required — generate a long random value and enter it in Vercel env directly. |
 | `APP_URL` | Public base URL, used in links (portal, booking, quotes). Still required — set to the production URL (custom domain once attached, else the `*.vercel.app` alias). |
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PUBLISHABLE_KEY` | Payments. The webhook endpoint must be repointed to `https://<domain>/api/stripe/webhook` in Stripe when going live — a deliberate, separate step. |
-| `SENDGRID_API_KEY`, `SENDGRID_FROM_EMAIL`, `SENDGRID_FROM_NAME` | Email delivery (adapter reports `not_configured` without them). |
+| `SENDGRID_API_KEY`, `SENDGRID_FROM_EMAIL`, `SENDGRID_FROM_NAME` | Email delivery (adapter reports `not_configured` without them). **Required for staff password-reset emails**: `SENDGRID_API_KEY` + `SENDGRID_FROM_EMAIL` must be set (Production) or reset links are never emailed — the request still returns success (enumeration-safe) and logs `not_configured` without the token. `SENDGRID_FROM_NAME` optional. Reset links are built from `APP_URL` + `/reset-password?token=...`. |
 | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER` | SMS / voice receptionist webhooks. |
 | `GOOGLE_MAPS_API_KEY` | Maps (build-time for the web bundle). |
-| `OAUTH_SERVER_URL`, `OWNER_OPEN_ID`, `VITE_APP_ID`, `BUILT_IN_FORGE_API_URL`, `BUILT_IN_FORGE_API_KEY` | Legacy Manus OAuth/Forge wiring; only needed if that login path is used. |
+| `OAUTH_SERVER_URL`, `OWNER_OPEN_ID`, `VITE_APP_ID`, `BUILT_IN_FORGE_API_URL`, `BUILT_IN_FORGE_API_KEY` | Legacy Manus OAuth/Forge wiring; only needed if that login path is used. `VITE_APP_ID` is **not** load-bearing for staff sessions: `ENV.appId` falls back to `"handypro"` when unset/empty, and `verifySession` requires only a non-empty `openId` (tokens signed with `appId: ""` while it was unset bounced every login on Dec 14, 2026 — do not re-tighten that check). |
 | `QUICKBOOKS_CLIENT_ID/SECRET/REALM_ID`, `GOOGLE_CLIENT_ID/SECRET`, `GOOGLE_CALENDAR_ID`, `GOOGLE_BUSINESS_CLIENT_ID/SECRET/LOCATION_ID`, `SAM_API_KEY`, `FACEBOOK_PAGE_ACCESS_TOKEN`, `INSTAGRAM_ACCESS_TOKEN` | Phase 7/10 integration adapters; each reports `not_configured` until its credentials exist. |
 
 Without `DATABASE_URL`, `/api/health` answers and the web shell loads,

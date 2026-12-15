@@ -99,6 +99,14 @@ export default function LoginScreen() {
       </Pressable>
 
       <Pressable
+        onPress={() => router.push("/forgot-password" as any)}
+        style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
+        className="mt-4 items-center"
+      >
+        <Text className="text-base text-primary font-medium">Forgot password?</Text>
+      </Pressable>
+
+      <Pressable
         onPress={() => router.push("/signup" as any)}
         style={({ pressed }) => [{ opacity: pressed ? 0.7 : 1 }]}
         className="mt-4 items-center"

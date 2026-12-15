@@ -1,4 +1,4 @@
-import { eq, desc, and, gte, lte, gt, sql, like, or, isNull, inArray, ne } from "drizzle-orm";
+import { eq, desc, and, gte, lte, gt, sql, like, or, isNull, isNotNull, inArray, ne } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import type { MySqlTable } from "drizzle-orm/mysql-core";
 import mysql from "mysql2";
@@ -325,6 +325,54 @@ export async function setUserPasswordHash(userId: number, passwordHash: string) 
   if (!db) throw new Error("Database not available");
 
   await db.update(users).set({ passwordHash }).where(eq(users.id, userId));
+}
+
+// ============ STAFF PASSWORD RESET ============
+// Mirrors the portal reset (server/portalDb.ts): the raw token is
+// emailed to the user, only its scrypt hash is stored, verification
+// scans the small set of users with a live reset token.
+
+export async function setUserResetToken(userId: number, tokenHash: string, expiresAt: Date): Promise<void> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  await db
+    .update(users)
+    .set({ resetTokenHash: tokenHash, resetTokenExpiresAt: expiresAt })
+    .where(eq(users.id, userId));
+}
+
+/** Find the user holding a given raw reset token (hash-verified, unexpired). */
+export async function verifyUserResetToken(token: string) {
+  const db = await getDb();
+  if (!db) return null;
+  const candidates = await db
+    .select()
+    .from(users)
+    .where(and(isNotNull(users.resetTokenHash), gt(users.resetTokenExpiresAt, new Date())));
+  for (const user of candidates) {
+    if (user.resetTokenHash && (await verifyPassword(token, user.resetTokenHash))) {
+      return user;
+    }
+  }
+  return null;
+}
+
+/**
+ * Set a new password, clear the reset token (single-use), and bump
+ * tokenVersion so every session JWT issued before the reset is revoked.
+ */
+export async function updateUserPasswordAndRevokeSessions(userId: number, passwordHash: string): Promise<void> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  await db
+    .update(users)
+    .set({
+      passwordHash,
+      resetTokenHash: null,
+      resetTokenExpiresAt: null,
+      tokenVersion: sql`${users.tokenVersion} + 1`,
+    })
+    .where(eq(users.id, userId));
 }
 
 // ============ CLIENT FUNCTIONS ============

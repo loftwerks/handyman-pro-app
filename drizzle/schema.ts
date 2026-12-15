@@ -9,6 +9,12 @@ export const users = mysqlTable("users", {
   name: text("name"),
   email: varchar("email", { length: 320 }),
   passwordHash: varchar("passwordHash", { length: 255 }),
+  // Staff password reset (mirrors portalAccounts): raw token is emailed,
+  // only its scrypt hash is stored; single-use, 1-hour expiry.
+  resetTokenHash: varchar("resetTokenHash", { length: 255 }),
+  resetTokenExpiresAt: timestamp("resetTokenExpiresAt"),
+  // Bumped on password reset to revoke outstanding session JWTs.
+  tokenVersion: int("tokenVersion").default(0).notNull(),
   loginMethod: varchar("loginMethod", { length: 64 }),
   businessId: int("businessId"),
   isActive: boolean("isActive").default(true).notNull(),

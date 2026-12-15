@@ -36,7 +36,9 @@ export const unstable_settings = {
  * no session at all; a public page that bounces to login is a fail),
  * /quote (the public instant-quote page, Phase 9 — same rule as book),
  * /signup and /invite (public Phase 8 flows — creating a business and
- * accepting a team invitation), and /legal/* (public Privacy/Terms).
+ * accepting a team invitation), /forgot-password and /reset-password
+ * (staff password reset — by definition used while signed out), and
+ * /legal/* (public Privacy/Terms).
  */
 function AuthGate({ children }: { children: ReactNode }) {
   const { user, loading, refresh } = useAuth();
@@ -53,6 +55,8 @@ function AuthGate({ children }: { children: ReactNode }) {
     segment === "book" ||
     segment === "quote" ||
     segment === "signup" ||
+    segment === "forgot-password" ||
+    segment === "reset-password" ||
     segment === "invite" ||
     segment === "legal";
 

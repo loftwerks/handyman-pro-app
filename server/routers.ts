@@ -3,7 +3,7 @@ import { TRPCError } from "@trpc/server";
 import { COOKIE_NAME, NOT_ADMIN_ERR_MSG, ONE_YEAR_MS } from "../shared/const.js";
 import type { InsertEstimate, User } from "../drizzle/schema";
 import { getSessionCookieOptions } from "./_core/cookies";
-import { verifyPassword } from "./_core/passwords";
+import { hashPassword, verifyPassword } from "./_core/passwords";
 import { sdk } from "./_core/sdk";
 import { systemRouter } from "./_core/systemRouter";
 import { tenancyRouter, businessesRouter, teamRouter } from "./tenancyRouter";
@@ -88,6 +88,8 @@ import {
 } from "./phase10eRouters";
 import * as pipeline from "./pipeline";
 import { sendEstimateEmail, sendInvoiceEmail } from "./integrations/delivery";
+import { sendEmail } from "./integrations/sendgrid";
+import { randomBytes } from "node:crypto";
 import { getGoogleCalendarWarnings } from "./integrations/service";
 
 // ---------- Phase 5 — public booking rate limit ----------
@@ -123,6 +125,72 @@ function checkBookingRateLimit(ip: string): boolean {
   recent.push(now);
   bookingSubmissionsByIp.set(ip, recent);
   return true;
+}
+
+// ---------- Staff password reset ----------
+// Enumeration-safe: requestPasswordReset always returns the same success
+// response whether or not the email has an account, is rate-limited, or
+// email delivery is unconfigured. The raw token is only ever emailed to
+// the account holder — never logged, never returned (unlike the portal
+// owner-handoff flow, staff reset has no admin list to hand links over).
+const RESET_RATE_LIMIT_MAX = 5;
+const RESET_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
+const resetRequestsByKey = new Map<string, number[]>();
+
+export function __resetPasswordResetRateLimits(): void {
+  resetRequestsByKey.clear();
+}
+
+function checkResetRateLimit(key: string): boolean {
+  const now = Date.now();
+  const recent = (resetRequestsByKey.get(key) ?? []).filter(
+    (t) => now - t < RESET_RATE_LIMIT_WINDOW_MS,
+  );
+  if (recent.length >= RESET_RATE_LIMIT_MAX) {
+    resetRequestsByKey.set(key, recent);
+    return false;
+  }
+  recent.push(now);
+  resetRequestsByKey.set(key, recent);
+  return true;
+}
+
+const STAFF_RESET_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
+
+async function sendStaffResetEmail(toEmail: string, token: string): Promise<void> {
+  const apiKey = process.env.SENDGRID_API_KEY;
+  const fromEmail = process.env.SENDGRID_FROM_EMAIL;
+  if (!apiKey || !fromEmail) {
+    // Honest not_configured: the request still succeeds to the client
+    // (enumeration safety), but no email leaves and the token/link is
+    // never written to logs. Set SENDGRID_API_KEY + SENDGRID_FROM_EMAIL
+    // in Vercel env to enable delivery (docs/vercel.md).
+    console.warn("[Auth] Password reset email not sent: SendGrid not_configured");
+    return;
+  }
+  const appUrl = (process.env.APP_URL ?? "http://localhost:8081").replace(/\/$/, "");
+  const resetLink = `${appUrl}/reset-password?token=${token}`;
+  await sendEmail({
+    apiKey,
+    fromEmail,
+    fromName: process.env.SENDGRID_FROM_NAME ?? "HandyPro",
+    toEmail,
+    message: {
+      subject: "Reset your HandyPro password",
+      text: [
+        "A password reset was requested for your HandyPro staff account.",
+        "",
+        `Reset your password: ${resetLink}`,
+        "",
+        "This link works once and expires in 1 hour. If you did not request it, ignore this email — your password is unchanged.",
+      ].join("\n"),
+      html: [
+        "<p>A password reset was requested for your HandyPro staff account.</p>",
+        `<p><a href="${resetLink}">Reset your password</a></p>`,
+        "<p>This link works once and expires in 1 hour. If you did not request it, ignore this email — your password is unchanged.</p>",
+      ].join(""),
+    },
+  });
 }
 
 // ---------- Auth scoping helpers (Phase 0) ----------
@@ -681,7 +749,13 @@ export const appRouter = router({
   jobFolders: jobFoldersRouter,
   nightlyDigest: nightlyDigestRouter,
   auth: router({
-    me: publicProcedure.query((opts) => opts.ctx.user),
+    me: publicProcedure.query((opts) => {
+      const user = opts.ctx.user;
+      if (!user) return null;
+      // Never expose credential material to the client.
+      const { passwordHash: _ph, resetTokenHash: _rt, resetTokenExpiresAt: _re, ...safe } = user;
+      return safe;
+    }),
     login: publicProcedure
       .input(z.object({ email: z.string().email(), password: z.string().min(1) }))
       .mutation(async ({ ctx, input }) => {
@@ -692,7 +766,7 @@ export const appRouter = router({
         if (!user || !valid) {
           throw new TRPCError({ code: "UNAUTHORIZED", message: "Invalid email or password" });
         }
-        const token = await sdk.createSessionToken(user.openId, { name: user.name ?? "" });
+        const token = await sdk.createSessionToken(user.openId, { name: user.name ?? "", tokenVersion: user.tokenVersion ?? 0 });
         const cookieOptions = getSessionCookieOptions(ctx.req);
         ctx.res.cookie(COOKIE_NAME, token, { ...cookieOptions, maxAge: ONE_YEAR_MS });
         await db.upsertUser({ openId: user.openId, lastSignedIn: new Date() });
@@ -713,6 +787,45 @@ export const appRouter = router({
       ctx.res.clearCookie(COOKIE_NAME, { ...cookieOptions, maxAge: -1 });
       return { success: true } as const;
     }),
+    requestPasswordReset: publicProcedure
+      .input(z.object({ email: z.string().trim().email().max(320) }))
+      .mutation(async ({ ctx, input }) => {
+        // Always the same response: never reveal whether the email has
+        // a staff account, whether it was rate-limited, or whether
+        // email delivery is configured.
+        try {
+          // Emails are stored as entered at signup (no case folding),
+          // so look up exactly what was typed; only the rate-limit key
+          // is case-folded.
+          const email = input.email;
+          if (checkResetRateLimit(`${getRequestIp(ctx)}:${email.toLowerCase()}`)) {
+            const user = await db.getUserByEmail(email);
+            if (user && user.isActive !== false) {
+              const token = randomBytes(32).toString("hex");
+              const tokenHash = await hashPassword(token);
+              await db.setUserResetToken(user.id, tokenHash, new Date(Date.now() + STAFF_RESET_TOKEN_TTL_MS));
+              await sendStaffResetEmail(email, token);
+            }
+          }
+        } catch (error) {
+          // Delivery/DB failures must not leak account existence either.
+          console.error("[Auth] Password reset request failed:", error instanceof Error ? error.message : "unknown");
+        }
+        return { success: true } as const;
+      }),
+    resetPassword: publicProcedure
+      .input(z.object({ token: z.string().min(1), newPassword: z.string().min(8).max(200) }))
+      .mutation(async ({ input }) => {
+        const user = await db.verifyUserResetToken(input.token);
+        if (!user) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid or expired reset link" });
+        }
+        const passwordHash = await hashPassword(input.newPassword);
+        // Clears the token (single-use) and bumps tokenVersion, revoking
+        // every session issued before the reset.
+        await db.updateUserPasswordAndRevokeSessions(user.id, passwordHash);
+        return { success: true } as const;
+      }),
   }),
 
   // Dashboard
