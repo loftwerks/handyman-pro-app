@@ -50,6 +50,7 @@ import { ScreenContainer } from "@/components/screen-container";
 import { IconSymbol } from "@/components/ui/icon-symbol";
 import { useColors } from "@/hooks/use-colors";
 import { trpc } from "@/lib/trpc";
+import { isGoogleMapsConfigured } from "@/lib/maps";
 
 const DETROIT_REGION: Region = {
   latitude: 42.3314,
@@ -213,6 +214,11 @@ export default function GPSTrackingScreen() {
           }
         : DETROIT_REGION);
 
+  // No Google Maps API key is configured yet (see lib/maps.ts): creating
+  // a MapView without one throws IllegalStateException and kills the app,
+  // so render the placeholder instead. The lists below still work.
+  const mapsAvailable = MapView != null && isGoogleMapsConfigured();
+
   return (
     <ScreenContainer edges={["top", "left", "right", "bottom"]}>
       {/* Header */}
@@ -235,7 +241,7 @@ export default function GPSTrackingScreen() {
         }
       >
         {/* Real map (native only — react-native-maps has no web build) */}
-        {MapView ? (
+        {mapsAvailable ? (
           <View className="mx-4 mt-4 rounded-xl border border-border overflow-hidden" style={{ height: 320 }}>
             <MapView
               style={{ flex: 1 }}
@@ -280,10 +286,17 @@ export default function GPSTrackingScreen() {
         ) : (
           <View className="mx-4 mt-4 bg-surface rounded-xl p-4 border border-border">
             <Text className="text-base font-semibold text-foreground">Map View</Text>
-            <Text className="text-sm text-muted mt-1">
-              The live map is available on the mobile app. Technician and job
-              locations are listed below.
-            </Text>
+            {Platform.OS === "web" ? (
+              <Text className="text-sm text-muted mt-1">
+                The live map is available on the mobile app. Technician and job
+                locations are listed below.
+              </Text>
+            ) : (
+              <Text className="text-sm text-muted mt-1">
+                Maps unavailable — a Google Maps API key is needed. Technician
+                and job locations are listed below.
+              </Text>
+            )}
           </View>
         )}
 

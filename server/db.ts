@@ -353,11 +353,36 @@ export async function deleteClient(businessId: number, id: number) {
 }
 
 // ============ TECHNICIAN FUNCTIONS ============
+// MariaDB has no native JSON type: Drizzle json() columns are stored as
+// LONGTEXT, so mysql2 returns them as strings and Drizzle's MySqlJson
+// column has no mapFromDriverValue to parse them back — it relies on the
+// MySQL driver's native JSON parsing, which never fires for LONGTEXT.
+// A pool-level typeCast does NOT fix this: Drizzle sets its own
+// per-query typeCast on every query (TIMESTAMP/DATETIME/DATE only) and
+// mysql2 ignores the pool-level one when a query specifies its own, so
+// every read must normalise here, in the db accessors — the same pattern
+// the rest of this file already uses (normalizeInvoiceRow,
+// normalizeEstimateRow, normalizeSocialPostRow, ...). Invalid JSON never
+// throws — it falls back to []. Full audit of drizzle/schema.ts json()
+// columns, 2026-12-06 (21 tables, 27 columns): everything except
+// technicians.skills/certifications, serviceRequests.photos and
+// auditLog.details already had a normalizer (phase9, bidBoard, bidDocs,
+// bidForms, receptionist, portalRouter); auditLog.details is only dumped
+// in the tenant export, never read as an object by a screen.
+function normalizeTechnicianRow(row: Technician): Technician {
+  return {
+    ...row,
+    skills: parseJsonStringArray(row.skills),
+    certifications: parseJsonStringArray(row.certifications),
+  };
+}
+
 export async function getTechnicians(businessId: number, ) {
   const db = await getDb();
   if (!db) return [];
 
-  return db.select().from(technicians).where(eq(technicians.businessId, businessId)).orderBy(technicians.name);
+  const rows = await db.select().from(technicians).where(eq(technicians.businessId, businessId)).orderBy(technicians.name);
+  return rows.map(normalizeTechnicianRow);
 }
 
 export async function getTechnicianById(businessId: number, id: number) {
@@ -365,7 +390,7 @@ export async function getTechnicianById(businessId: number, id: number) {
   if (!db) return undefined;
 
   const result = await db.select().from(technicians).where(and(eq(technicians.businessId, businessId), eq(technicians.id, id))).limit(1);
-  return result.length > 0 ? result[0] : null;
+  return result.length > 0 ? normalizeTechnicianRow(result[0]) : null;
 }
 
 export async function getTechnicianByUserId(businessId: number, userId: number) {
@@ -373,7 +398,7 @@ export async function getTechnicianByUserId(businessId: number, userId: number) 
   if (!db) return undefined;
 
   const result = await db.select().from(technicians).where(and(eq(technicians.businessId, businessId), eq(technicians.userId, userId))).limit(1);
-  return result.length > 0 ? result[0] : null;
+  return result.length > 0 ? normalizeTechnicianRow(result[0]) : null;
 }
 
 export async function createTechnician(data: InsertTechnician) {
@@ -436,6 +461,13 @@ export async function updateServiceCategory(businessId: number, id: number, data
 }
 
 // ============ SERVICE REQUEST FUNCTIONS ============
+// serviceRequests.photos is a Drizzle json() column — same MariaDB
+// LONGTEXT behaviour as technicians.skills above: normalise it to an
+// array on every read so no caller ever sees a JSON string.
+function normalizeServiceRequestRow(row: ServiceRequest): ServiceRequest {
+  return { ...row, photos: parseJsonStringArray(row.photos) };
+}
+
 export async function getServiceRequests(businessId: number, filters?: { status?: string; clientId?: number; technicianId?: number }) {
   const db = await getDb();
   if (!db) return [];
@@ -454,14 +486,16 @@ export async function getServiceRequests(businessId: number, filters?: { status?
   }
 
   if (conditions.length > 0) {
-    return db
+    const rows = await db
       .select()
       .from(serviceRequests)
       .where(and(eq(serviceRequests.businessId, businessId), and(...conditions)))
       .orderBy(desc(serviceRequests.createdAt));
+    return rows.map(normalizeServiceRequestRow);
   }
 
-  return db.select().from(serviceRequests).where(eq(serviceRequests.businessId, businessId)).orderBy(desc(serviceRequests.createdAt));
+  const rows = await db.select().from(serviceRequests).where(eq(serviceRequests.businessId, businessId)).orderBy(desc(serviceRequests.createdAt));
+  return rows.map(normalizeServiceRequestRow);
 }
 
 export async function getServiceRequestById(businessId: number, id: number) {
@@ -469,7 +503,7 @@ export async function getServiceRequestById(businessId: number, id: number) {
   if (!db) return undefined;
 
   const result = await db.select().from(serviceRequests).where(and(eq(serviceRequests.businessId, businessId), eq(serviceRequests.id, id))).limit(1);
-  return result.length > 0 ? result[0] : null;
+  return result.length > 0 ? normalizeServiceRequestRow(result[0]) : null;
 }
 
 export async function getServiceRequestsByDate(businessId: number, date: Date) {
@@ -481,11 +515,12 @@ export async function getServiceRequestsByDate(businessId: number, date: Date) {
   const endOfDay = new Date(date);
   endOfDay.setHours(23, 59, 59, 999);
 
-  return db
+  const rows = await db
     .select()
     .from(serviceRequests)
     .where(and(eq(serviceRequests.businessId, businessId), and(gte(serviceRequests.scheduledDate, startOfDay), lte(serviceRequests.scheduledDate, endOfDay))))
     .orderBy(serviceRequests.scheduledStartTime);
+  return rows.map(normalizeServiceRequestRow);
 }
 
 /**
@@ -503,11 +538,12 @@ export async function getServiceRequestsInRange(businessId: number, start: Date,
     conditions.push(eq(serviceRequests.technicianId, technicianId));
   }
 
-  return db
+  const rows = await db
     .select()
     .from(serviceRequests)
     .where(and(eq(serviceRequests.businessId, businessId), and(...conditions)))
     .orderBy(serviceRequests.scheduledDate, serviceRequests.scheduledStartTime);
+  return rows.map(normalizeServiceRequestRow);
 }
 
 /**
@@ -520,7 +556,7 @@ export async function getUnassignedServiceRequests(businessId: number, ) {
   const db = await getDb();
   if (!db) return [];
 
-  return db
+  const rows = await db
     .select()
     .from(serviceRequests)
     .where(and(eq(serviceRequests.businessId, businessId), 
@@ -530,6 +566,7 @@ export async function getUnassignedServiceRequests(businessId: number, ) {
       ),
     ))
     .orderBy(serviceRequests.createdAt);
+  return rows.map(normalizeServiceRequestRow);
 }
 
 export async function createServiceRequest(data: InsertServiceRequest) {

@@ -1,0 +1,1 @@
+{"build":{"development":{"android":{"buildType":"apk"},"developmentClient":true,"distribution":"internal","env":{"EXPO_PUBLIC_API_BASE_URL":"https://mqdhwaw-anonymous-8081.exp.direct"}},"preview":{"android":{"buildType":"apk"},"distribution":"internal","env":{"EXPO_PUBLIC_API_BASE_URL":"https://mqdhwaw-anonymous-8081.exp.direct"}}},"cli":{"version":">= 5.0.0"}}

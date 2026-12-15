@@ -82,8 +82,13 @@ export default function EditTechnicianScreen() {
       setPhone(technician.phone || "");
       setHourlyRate(technician.hourlyRate || "");
       setStatus(technician.status);
-      setSelectedSkills(technician.skills || []);
-      setCertifications((technician.certifications || []).join(", "));
+      // Defensive: skills/certifications must be arrays. The server now
+      // parses JSON columns on read, but a string value here used to crash
+      // (.join is not a function on a string).
+      setSelectedSkills(Array.isArray(technician.skills) ? technician.skills : []);
+      setCertifications(
+        (Array.isArray(technician.certifications) ? technician.certifications : []).join(", "),
+      );
       setInitialized(true);
     }
   }, [technician, initialized]);

@@ -300,23 +300,26 @@ export default function TechnicianDetailScreen() {
         </View>
 
         {/* Skills */}
-        {technician.skills && technician.skills.length > 0 && (
-          <View className="px-4 py-4 border-b border-border">
-            <Text className="text-sm font-semibold text-muted uppercase tracking-wide mb-3">
-              Skills
-            </Text>
-            <View className="flex-row flex-wrap gap-2">
-              {technician.skills.map((skill) => (
-                <View
-                  key={skill}
-                  className="bg-primary/10 px-4 py-2 rounded-full"
-                >
-                  <Text className="text-sm text-primary font-medium">{skill}</Text>
-                </View>
-              ))}
+        {(() => {
+          // Defensive: skills must be an array for .map below. The server
+          // now parses JSON columns on read, but a string value here used
+          // to crash this screen (TypeError: undefined is not a function).
+          const skills = Array.isArray(technician.skills) ? technician.skills : [];
+          return skills.length > 0 ? (
+            <View className="px-4 py-4 border-b border-border">
+              <Text className="text-sm font-semibold text-muted uppercase tracking-wide mb-3">
+                Skills
+              </Text>
+              <View className="flex-row flex-wrap gap-2">
+                {skills.map((skill) => (
+                  <View key={skill} className="bg-primary/10 px-4 py-2 rounded-full">
+                    <Text className="text-sm text-primary font-medium">{skill}</Text>
+                  </View>
+                ))}
+              </View>
             </View>
-          </View>
-        )}
+          ) : null;
+        })()}
 
         {/* Assigned Jobs */}
         <View className="px-4 py-4 border-b border-border">

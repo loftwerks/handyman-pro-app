@@ -29,6 +29,16 @@ const config: ExpoConfig = {
   orientation: "portrait",
   icon: "./assets/images/icon.png",
   scheme: env.scheme,
+  extra: {
+    eas: {
+      projectId: "c2061e63-d77b-4c9c-916c-a37da14341a4",
+    },
+    // Dec 6, 2026: no Google Maps API key exists yet. Map screens read
+    // this build-time flag (see lib/maps.ts) and render a placeholder
+    // instead of a MapView when false — creating a MapView without a key
+    // throws IllegalStateException and kills the whole app.
+    googleMapsApiKeyConfigured: Boolean(process.env.GOOGLE_MAPS_API_KEY),
+  },
   userInterfaceStyle: "automatic",
   ios: {
     supportsTablet: true,
@@ -43,6 +53,16 @@ const config: ExpoConfig = {
     },
     predictiveBackGestureEnabled: false,
     package: env.androidPackage,
+    // Google Maps key for react-native-maps, from the build environment.
+    // None is configured (no key exists) — Expo's config plugin only
+    // writes the manifest meta-data when the key is non-empty, so an
+    // unset key leaves the manifest clean. Set GOOGLE_MAPS_API_KEY at
+    // build time to enable maps; never commit a real key here.
+    config: {
+      googleMaps: {
+        apiKey: process.env.GOOGLE_MAPS_API_KEY ?? "",
+      },
+    },
     permissions: [
       "POST_NOTIFICATIONS",
       // Phase 3 (field operations): foreground location only. No
@@ -120,6 +140,18 @@ const config: ExpoConfig = {
       {
         android: {
           buildArchs: ["armeabi-v7a", "arm64-v8a"],
+          // Dec 6, 2026: the first standalone release APK crashed on every
+          // launch before any JS ran — R8 minification stripped Room's
+          // generated WorkDatabase_Impl (loaded reflectively), so
+          // WorkManager init (androidx.startup) threw
+          // "Failed to create an instance of class
+          // androidx.work.impl.WorkDatabase" and the app died at the splash
+          // (bug report: 30+ identical crashes on Galaxy S25 Ultra,
+          // Android 17). Disabling release minification fixes it; the JS
+          // bundle is already minified by Metro, so the only cost is a
+          // slightly larger APK. Do not re-enable without adding ProGuard
+          // keep rules for androidx.work / androidx.room first.
+          enableMinifyInReleaseBuilds: false,
         },
       },
     ],

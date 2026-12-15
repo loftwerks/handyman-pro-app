@@ -50,6 +50,7 @@ import {
   type DispatchBoardResult,
 } from "@/lib/schedule";
 import { JobIntegrationBadges } from "@/components/integration-status-badge";
+import { isGoogleMapsConfigured } from "@/lib/maps";
 
 // react-native-maps has no web implementation: its native codegen specs
 // crash the web SSR route validation. Load it only on native; on web
@@ -150,6 +151,11 @@ export default function DispatchBoardScreen() {
 
   const openJob = (job: { id: number }) => router.push(`/requests/${job.id}` as any);
 
+  // No Google Maps API key is configured yet (see lib/maps.ts): creating
+  // a MapView without one throws IllegalStateException and kills the app,
+  // so render the placeholder instead. The boards below still work.
+  const mapsAvailable = MapView != null && isGoogleMapsConfigured();
+
   return (
     <ScreenContainer edges={["top", "left", "right", "bottom"]}>
       {/* Header */}
@@ -236,7 +242,7 @@ export default function DispatchBoardScreen() {
           </View>
 
           {/* Real map (native only) */}
-          {MapView ? (
+          {mapsAvailable ? (
             <View className="mx-4 mt-4 rounded-xl border border-border overflow-hidden" style={{ height: 320 }}>
               <MapView style={{ flex: 1 }} initialRegion={initialRegion} showsMyLocationButton>
                 {techDays
@@ -284,10 +290,17 @@ export default function DispatchBoardScreen() {
           ) : (
             <View className="mx-4 mt-4 bg-surface rounded-xl p-4 border border-border">
               <Text className="text-base font-semibold text-foreground">Map View</Text>
-              <Text className="text-sm text-muted mt-1">
-                The live map is available on the mobile app. Technician and job locations are
-                listed below.
-              </Text>
+              {Platform.OS === "web" ? (
+                <Text className="text-sm text-muted mt-1">
+                  The live map is available on the mobile app. Technician and job locations are
+                  listed below.
+                </Text>
+              ) : (
+                <Text className="text-sm text-muted mt-1">
+                  Maps unavailable — a Google Maps API key is needed. Technician and job locations
+                  are listed below.
+                </Text>
+              )}
             </View>
           )}
 
