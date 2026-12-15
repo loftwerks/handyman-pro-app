@@ -25,6 +25,27 @@ must be configured before it serves real traffic. Adapted Dec 14, 2026.
 - The web client calls the API same-origin (`getApiBaseUrl()` returns
   `""` on web when `EXPO_PUBLIC_API_BASE_URL` is unset), so no API base
   URL needs baking into the web build.
+- **Database migrations run inside the build** (`scripts/migrate.mjs`,
+  first step of `buildCommand`, before the web export). The production
+  `DATABASE_URL` is entered by the owner directly in Vercel env
+  settings and never passes through chat, this repo, or a dev machine,
+  so the build is the only place the schema can be applied. Behavior:
+  - `DATABASE_URL` unset → logs and exits 0 (builds keep passing
+    before the database is configured).
+  - `VERCEL_ENV` set and not `production` → logs and exits 0, so a
+    preview deployment can never apply its branch's migrations to the
+    production database.
+  - Otherwise → creates the target database if it does not exist yet
+    (a fresh TiDB Starter cluster has no app database), then applies
+    the `drizzle/` migrations via drizzle-orm's mysql2 migrator.
+    Applied migrations are recorded in `__drizzle_migrations`, so
+    re-running every deploy is a no-op once current. A migration
+    failure fails the build — shipping code against an unmigrated
+    schema is worse than a red deploy.
+  - Plain JS using only runtime dependencies (`drizzle-orm`, `mysql2`);
+    no reliance on devDependencies like `tsx` on a fresh install.
+    Also runnable by hand as `pnpm db:migrate` anywhere
+    `DATABASE_URL` is set.
 
 ## Required environment variables (Vercel project settings)
 
@@ -33,9 +54,9 @@ Vercel directly — never committed.
 
 | Variable | Purpose |
 | --- | --- |
-| `DATABASE_URL` | Hosted MySQL/MariaDB connection string. TLS params `sslaccept=strict` / `ssl-mode=...` are translated to mysql2's `ssl` option in `server/db.ts`. On Vercel the per-instance pool is capped at 2 connections. |
-| `JWT_SECRET` | Session/portal token signing (`cookieSecret`). |
-| `APP_URL` | Public base URL, used in links (portal, booking, quotes). |
+| `DATABASE_URL` | Hosted MySQL connection string — production is TiDB Cloud Starter (free, AWS us-east-1, cluster `handypro`), format: `mysql://<user>:<password>@gateway01.us-east-1.prod.aws.tidbcloud.com:4000/handypro?sslaccept=strict`. Generate the password in the TiDB console (Connect → Generate Password) and paste the full string into Vercel env (Production scope) yourself; it must never be committed or sent through chat. TLS params `sslaccept=strict` / `ssl-mode=...` are translated to mysql2's `ssl` option in `server/db.ts` and `scripts/migrate.mjs`. On Vercel the per-instance pool is capped at 2 connections. Setting this variable is what turns on migrate-on-deploy (see Shape above). |
+| `JWT_SECRET` | Session/portal token signing (`cookieSecret`). Still required — generate a long random value and enter it in Vercel env directly. |
+| `APP_URL` | Public base URL, used in links (portal, booking, quotes). Still required — set to the production URL (custom domain once attached, else the `*.vercel.app` alias). |
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_PUBLISHABLE_KEY` | Payments. The webhook endpoint must be repointed to `https://<domain>/api/stripe/webhook` in Stripe when going live — a deliberate, separate step. |
 | `SENDGRID_API_KEY`, `SENDGRID_FROM_EMAIL`, `SENDGRID_FROM_NAME` | Email delivery (adapter reports `not_configured` without them). |
 | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER` | SMS / voice receptionist webhooks. |
@@ -44,9 +65,17 @@ Vercel directly — never committed.
 | `QUICKBOOKS_CLIENT_ID/SECRET/REALM_ID`, `GOOGLE_CLIENT_ID/SECRET`, `GOOGLE_CALENDAR_ID`, `GOOGLE_BUSINESS_CLIENT_ID/SECRET/LOCATION_ID`, `SAM_API_KEY`, `FACEBOOK_PAGE_ACCESS_TOKEN`, `INSTAGRAM_ACCESS_TOKEN` | Phase 7/10 integration adapters; each reports `not_configured` until its credentials exist. |
 
 Without `DATABASE_URL`, `/api/health` answers and the web shell loads,
-but every data-backed tRPC call fails. That is the expected state
-until a hosted database is provisioned and the schema migrated
-(`pnpm db:push` against it) and seeded.
+but every data-backed tRPC call fails. Once `DATABASE_URL` is set in
+Vercel (Production) and the next production deployment runs, the build
+creates the `handypro` database on the TiDB cluster if needed and
+applies all `drizzle/` migrations automatically — no manual
+`pnpm db:push` against production, and the connection string never
+leaves Vercel.
+
+Production starts **empty**: the demo seed (`pnpm seed`) has a safety
+guard that refuses to run against a remote `DATABASE_URL`, and it is
+not part of the deploy. First use is the normal signup/onboarding
+flow, which creates the first business and owner account.
 
 ## Known limitations on Vercel
 
