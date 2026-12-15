@@ -2,8 +2,12 @@ import { eq, desc, and, gte, lte, gt, sql, like, or, isNull, inArray, ne } from 
 import { drizzle } from "drizzle-orm/mysql2";
 import type { MySqlTable } from "drizzle-orm/mysql-core";
 import mysql from "mysql2";
-import { Expo } from "expo-server-sdk";
-import type { ExpoPushMessage, ExpoPushTicket } from "expo-server-sdk";
+// expo-server-sdk is ESM-only: a static value import becomes require()
+// in Vercel's CommonJS serverless bundle and crashes the whole API at
+// module load (ERR_REQUIRE_ESM). Type-only import here (erased at
+// compile time); the real class is loaded lazily via dynamic import()
+// in deliverExpoPush below.
+import type { Expo, ExpoPushMessage, ExpoPushTicket } from "expo-server-sdk";
 import {
   InsertUser,
   User,
@@ -1750,10 +1754,14 @@ export async function deactivatePushToken(token: string) {
 const PERMANENT_PUSH_ERRORS = new Set(["DeviceNotRegistered", "InvalidCredentials"]);
 
 let _expoClient: Expo | null = null;
+let _expoClass: typeof Expo | null = null;
 
-function getExpoClient(): Expo {
-  if (!_expoClient) _expoClient = new Expo();
-  return _expoClient;
+async function loadExpoClass(): Promise<typeof Expo> {
+  if (!_expoClass) {
+    const sdk = await import("expo-server-sdk");
+    _expoClass = sdk.Expo;
+  }
+  return _expoClass;
 }
 
 async function deliverExpoPush(
@@ -1762,14 +1770,24 @@ async function deliverExpoPush(
   body: string,
   data: Record<string, unknown>,
 ): Promise<void> {
+  let ExpoClass: typeof Expo;
+  try {
+    ExpoClass = await loadExpoClass();
+  } catch (error) {
+    // Push delivery must never fail the notification record itself.
+    console.error("[Push] Failed to load expo-server-sdk:", error);
+    return;
+  }
+
   const validTokens = tokens.filter((token) => {
-    if (Expo.isExpoPushToken(token)) return true;
+    if (ExpoClass.isExpoPushToken(token)) return true;
     console.warn(`[Push] Skipping invalid Expo push token: ${token}`);
     return false;
   });
   if (validTokens.length === 0) return;
 
-  const expo = getExpoClient();
+  if (!_expoClient) _expoClient = new ExpoClass();
+  const expo = _expoClient;
   const messages: ExpoPushMessage[] = validTokens.map((token) => ({
     to: token,
     title,
