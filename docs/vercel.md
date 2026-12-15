@@ -138,6 +138,16 @@ flow, which creates the first business and owner account.
    custom domain is attached or protection settings change. That is a
    project-settings decision for the owner, not changed in code.
 
+## Session cookies
+
+Session/portal cookies are host-only (`server/_core/cookies.ts` sets no
+`Domain`) except on `*.manuspre.computer` preview hosts, where the
+parent domain is shared across preview subdomains. Never derive a
+parent domain generically: from `handyman-pro-app.vercel.app` that
+produced `Domain=.vercel.app`, a public suffix browsers reject, so
+signup appeared to succeed but the session cookie was dropped
+(Dec 14, 2026). Guarded by `tests/cookies.test.ts`.
+
 ## Local behavior is unchanged
 
 `pnpm dev` (Metro + API on :3000), `pnpm build && pnpm start`
