@@ -40,7 +40,6 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
 import { and, asc, desc, eq } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
@@ -53,6 +52,7 @@ import {
   type InsertCompanyDocument,
 } from "../drizzle/schema";
 import { getDb } from "./db";
+import { getUploadsBaseDir } from "./uploadsDir";
 
 // ---------------------------------------------------------------------------
 // Storage
@@ -68,9 +68,7 @@ const ALLOWED_CONTENT_TYPES: Record<string, string> = {
 };
 
 export function getBidDocsDir(businessId: number): string {
-  const base = process.env.HANDYPRO_UPLOADS_DIR
-    ? process.env.HANDYPRO_UPLOADS_DIR
-    : path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), "uploads");
+  const base = getUploadsBaseDir();
   return path.join(base, String(businessId), "bid-docs");
 }
 

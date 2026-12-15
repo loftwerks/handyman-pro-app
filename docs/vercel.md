@@ -38,6 +38,24 @@ must be configured before it serves real traffic. Adapted Dec 14, 2026.
   `mysql2`, `stripe`, `superjson`, `zod`) ship a require/CJS entry.
   Check any new server dependency's `exports` for a `require`
   condition before importing it statically.
+- **No `import.meta` in `server/` or `api/`.** Vercel compiles the
+  function per-file to CommonJS `.js` (no `type: module` in
+  package.json); a file containing `import.meta` fails to load in
+  production ("Failed to load ES module ... set type module or use
+  .mjs") and 500s every `/api/*` request — `server/jobPhotos.ts` and
+  `server/bidDocs.ts` did exactly this on Dec 14, 2026, after the
+  routing fix let nested paths reach the function. Path resolution
+  goes through `server/uploadsDir.ts` (`__dirname` in CJS, cwd
+  walk-up to package.json in ESM/tsx, `HANDYPRO_UPLOADS_DIR`
+  override). `tests/no-import-meta.test.ts` guards this. Verify
+  boot fixes with a per-file CJS compile (`tsc --module commonjs`
+  to a temp dir, boot `api/index.js` with plain node) — an esbuild
+  bundle rewrites `import.meta` and hides this class of failure.
+- **`trailingSlash: false`** in `vercel.json`: `/api/:path*` does
+  not match a trailing-slash path, so `/api/health/` platform-404'd
+  while `/api/health` worked. With `trailingSlash: false` Vercel
+  308-redirects `/api/health/` → `/api/health` (method/body
+  preserved) before rewrites run.
 - The web client calls the API same-origin (`getApiBaseUrl()` returns
   `""` on web when `EXPO_PUBLIC_API_BASE_URL` is unset), so no API base
   URL needs baking into the web build.

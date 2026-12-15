@@ -33,9 +33,9 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { TRPCError } from "@trpc/server";
 import * as db from "./db";
+import { getUploadsBaseDir } from "./uploadsDir";
 
 /** Max decoded photo size: 5 MiB. */
 export const MAX_JOB_PHOTO_BYTES = 5 * 1024 * 1024;
@@ -55,9 +55,7 @@ export type PhotoStage = "before" | "during" | "after";
  * env var before calling.
  */
 export function getUploadsDir(businessId?: number): string {
-  const base = process.env.HANDYPRO_UPLOADS_DIR
-    ? process.env.HANDYPRO_UPLOADS_DIR
-    : path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), "uploads");
+  const base = getUploadsBaseDir();
   // Per-business layout (Phase 8); no businessId = legacy flat layout.
   return businessId === undefined ? path.join(base, "job-photos") : path.join(base, String(businessId), "job-photos");
 }

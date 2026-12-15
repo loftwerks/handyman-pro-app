@@ -16,5 +16,6 @@
       "destination": "/index.html",
       "source": "/:path((?!api/).*)"
     }
-  ]
+  ],
+  "trailingSlash": false
 }
