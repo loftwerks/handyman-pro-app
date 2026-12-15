@@ -55,7 +55,19 @@ ALTER TABLE `invoiceReceipts` DROP INDEX `invoiceReceipts_receiptNumber_unique`;
 --> statement-breakpoint
 ALTER TABLE `invoices` DROP INDEX `invoices_invoiceNumber_unique`;
 --> statement-breakpoint
-ALTER TABLE `counters` DROP PRIMARY KEY;
+CREATE TABLE `counters_new` (
+	`businessId` int NOT NULL,
+	`name` varchar(64) NOT NULL,
+	`value` int NOT NULL DEFAULT 0,
+	`updatedAt` timestamp NOT NULL DEFAULT (now()) ON UPDATE CURRENT_TIMESTAMP,
+	CONSTRAINT `counters_businessId_name_pk` PRIMARY KEY(`businessId`,`name`)
+);
+--> statement-breakpoint
+INSERT INTO `counters_new` (`businessId`, `name`, `value`, `updatedAt`) SELECT 1, `name`, `value`, `updatedAt` FROM `counters`;
+--> statement-breakpoint
+DROP TABLE `counters`;
+--> statement-breakpoint
+RENAME TABLE `counters_new` TO `counters`;
 --> statement-breakpoint
 ALTER TABLE `users` MODIFY COLUMN `role` enum('user','admin','technician','customer','owner','office','platform_admin') NOT NULL DEFAULT 'user';
 --> statement-breakpoint
@@ -74,8 +86,6 @@ ALTER TABLE `clientTagLinks` ADD `businessId` int;
 ALTER TABLE `clientTags` ADD `businessId` int;
 --> statement-breakpoint
 ALTER TABLE `clients` ADD `businessId` int;
---> statement-breakpoint
-ALTER TABLE `counters` ADD `businessId` int;
 --> statement-breakpoint
 ALTER TABLE `estimateTemplates` ADD `businessId` int;
 --> statement-breakpoint
@@ -153,8 +163,6 @@ UPDATE `clientTags` SET `businessId` = 1;
 --> statement-breakpoint
 UPDATE `clients` SET `businessId` = 1;
 --> statement-breakpoint
-UPDATE `counters` SET `businessId` = 1;
---> statement-breakpoint
 UPDATE `estimateTemplates` SET `businessId` = 1;
 --> statement-breakpoint
 UPDATE `estimates` SET `businessId` = 1;
@@ -229,8 +237,6 @@ ALTER TABLE `clientTags` MODIFY COLUMN `businessId` int NOT NULL;
 --> statement-breakpoint
 ALTER TABLE `clients` MODIFY COLUMN `businessId` int NOT NULL;
 --> statement-breakpoint
-ALTER TABLE `counters` MODIFY COLUMN `businessId` int NOT NULL;
---> statement-breakpoint
 ALTER TABLE `estimateTemplates` MODIFY COLUMN `businessId` int NOT NULL;
 --> statement-breakpoint
 ALTER TABLE `estimates` MODIFY COLUMN `businessId` int NOT NULL;
@@ -284,8 +290,6 @@ ALTER TABLE `serviceCategories` MODIFY COLUMN `businessId` int NOT NULL;
 ALTER TABLE `serviceRequests` MODIFY COLUMN `businessId` int NOT NULL;
 --> statement-breakpoint
 ALTER TABLE `technicians` MODIFY COLUMN `businessId` int NOT NULL;
---> statement-breakpoint
-ALTER TABLE `counters` ADD PRIMARY KEY(`businessId`,`name`);
 --> statement-breakpoint
 ALTER TABLE `businessSettings` ADD CONSTRAINT `businessSettings_business_unique` UNIQUE(`businessId`);
 --> statement-breakpoint
