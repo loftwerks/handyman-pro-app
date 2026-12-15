@@ -184,9 +184,35 @@ export async function getDb() {
       // in UTC — day-boundary queries (dashboard revenue periods) shift
       // by the offset for part of each day, and TIMESTAMP reads come back
       // shifted the same way. timezone "Z" makes params and reads UTC.
+      // Hosted MySQL (PlanetScale/TiDB/Aiven) requires TLS and documents
+      // it with Prisma-style URL params (sslaccept=strict / ssl-mode=...)
+      // that mysql2 does not understand. Translate those into mysql2's
+      // ssl option and strip them from the URI; a plain local URL is
+      // passed through untouched.
+      let uri: string = process.env.DATABASE_URL;
+      let ssl: { rejectUnauthorized: boolean } | undefined;
+      try {
+        const parsed = new URL(uri);
+        const sslParam =
+          parsed.searchParams.get("sslaccept") ?? parsed.searchParams.get("ssl-mode");
+        if (sslParam) {
+          ssl = { rejectUnauthorized: sslParam !== "accept_invalid_certs" };
+          parsed.searchParams.delete("sslaccept");
+          parsed.searchParams.delete("ssl-mode");
+          uri = parsed.toString();
+        }
+      } catch {
+        // Unparseable URL — hand it to mysql2 as-is and let it report.
+      }
       const pool = mysql.createPool({
-        uri: process.env.DATABASE_URL,
+        uri,
         timezone: "Z",
+        ...(ssl ? { ssl } : {}),
+        // Serverless (Vercel): many short-lived instances each holding a
+        // default 10-connection pool can exhaust the database's
+        // connection limit. Keep the per-instance pool small there;
+        // the long-running server keeps mysql2's default.
+        ...(process.env.VERCEL ? { connectionLimit: 2 } : {}),
       });
       _db = drizzle(pool);
     } catch (error) {
